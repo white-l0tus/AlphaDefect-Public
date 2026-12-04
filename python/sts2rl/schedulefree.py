@@ -16,6 +16,7 @@ import torch
 
 
 class AdamScheduleFree(torch.optim.Optimizer):
+    merge_groups: bool | None = None     # step 是否跨参数组合并多张量调用；None：非 CPU 设备合并（见 step）。只影响调用次数，不影响数值
     def __init__(self, params, lr: float, betas: tuple[float, float] = (0.9, 0.999), eps: float = 1e-5, warmup_steps: int = 0,
                  r: float = 0.0, weight_lr_power: float = 2.0):
         defaults = dict(lr=lr, betas=tuple(betas), eps=eps, warmup_steps=int(warmup_steps), r=r, weight_lr_power=weight_lr_power,
@@ -25,7 +26,15 @@ class AdamScheduleFree(torch.optim.Optimizer):
     @torch.no_grad()
     def step(self, closure=None):
         loss = closure() if closure is not None else None
-        for g in self.param_groups:
+        # 多张量（torch._foreach_*）实现，2026-12-03（run7b 吞吐分析第 5、6 节）：与原来逐参数的循环逐式相同
+        # （每个参数仍是 v←β2·v+(1−β2)·g²、ĝ=g/(√(v/bc2)+eps)、y←lerp(y,z,ckp1)、y←y+lr·(β1·(1−ckp1)−1)·ĝ、z←z−lr·ĝ，参数之间互不依赖），
+        # 只是把同设备同精度、这一步标量（β2、eps、lr、ckp1、y 的步长）完全相同的参数一起发。显卡上各组 k、lr 相同时跨组合并
+        # （merge_groups，默认只在非 CPU 设备上开）：约 180 个参数、二十几个组从每步约 1,800 次小算子调用降到约 10 次。
+        # CPU 上逐组发：CPU 的 _foreach_* 本来就是逐张量循环，跨组合并只会让 9 遍扫过的数据超出缓存、反而更慢（7M 参数实测 0.94 倍）。
+        # CPU 上 _foreach_* 退回逐张量调用同样的算子，与原来逐位相同；显卡上融合核的舍入可能差 1 ulp（测试：20 步内 < 1e-6）。
+        # 状态（z、exp_avg_sq、n、sf_steps）与组里的 k、weight_sum、lr_max 照旧是同样的张量与 Python 数，检查点格式不变。
+        buckets: dict[tuple, tuple[list, list, list, list, list]] = {}
+        for gi, g in enumerate(self.param_groups):
             beta1, beta2 = g["betas"]
             k, warm = g["k"], g["warmup_steps"]
             sched = (k + 1) / warm if k < warm else 1.0
@@ -34,6 +43,7 @@ class AdamScheduleFree(torch.optim.Optimizer):
             weight = ((k + 1) ** g["r"]) * (lr_max ** g["weight_lr_power"])
             g["weight_sum"] = ws = g["weight_sum"] + weight
             ckp1 = weight / ws if ws > 0 else 0.0
+            alpha_y = lr * (beta1 * (1.0 - ckp1) - 1.0)
             for p in g["params"]:
                 if p.grad is None:
                     continue
@@ -42,16 +52,29 @@ class AdamScheduleFree(torch.optim.Optimizer):
                     st["z"] = p.detach().clone()
                     st["exp_avg_sq"] = torch.zeros_like(p)
                     st["n"] = 0
-                z, v = st["z"], st["exp_avg_sq"]
                 st["n"] += 1
                 st["sf_steps"] = st.get("sf_steps", 0) + 1
-                v.mul_(beta2).addcmul_(p.grad, p.grad, value=1.0 - beta2)
-                bc2 = 1.0 - beta2 ** min(st["n"], 100_000)
-                gh = p.grad / (v / bc2).sqrt().add_(g["eps"])
-                p.lerp_(z, ckp1)
-                p.add_(gh, alpha=lr * (beta1 * (1.0 - ckp1) - 1.0))
-                z.sub_(gh, alpha=lr)
+                merge = self.merge_groups if self.merge_groups is not None else p.device.type != "cpu"
+                b = buckets.get(key := (p.device, p.dtype, beta2, g["eps"], lr, ckp1, alpha_y, None if merge else gi))
+                if b is None:
+                    b = buckets[key] = ([], [], [], [], [])
+                b[0].append(p); b[1].append(p.grad); b[2].append(st["z"]); b[3].append(st["exp_avg_sq"])
+                b[4].append(1.0 - beta2 ** min(st["n"], 100_000))
             g["k"] = k + 1
+        for (_, _, beta2, eps, lr, ckp1, alpha_y, _), (ps, gs, zs, vs, bc2) in buckets.items():
+            torch._foreach_mul_(vs, beta2)
+            torch._foreach_addcmul_(vs, gs, gs, value=1.0 - beta2)
+            if all(c == 1.0 for c in bc2):        # 从 Adam 接过来的（n 记为很大）bc2 恰为 1.0：除以 1 不改变数值，省一次调用
+                den = torch._foreach_sqrt(vs)
+            else:
+                den = torch._foreach_div(vs, bc2)
+                torch._foreach_sqrt_(den)
+            torch._foreach_add_(den, eps)
+            gh = torch._foreach_div(gs, den)
+            del den
+            torch._foreach_lerp_(ps, zs, ckp1)
+            torch._foreach_add_(ps, gh, alpha=alpha_y)
+            torch._foreach_sub_(zs, gh, alpha=lr)
         return loss
 
     # ---- 导出与互转

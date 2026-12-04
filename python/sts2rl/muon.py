@@ -24,7 +24,8 @@ from torch import nn
 def select(net: nn.Module, min_dim: int = 64) -> list[tuple[str, nn.Parameter, int]]:
     """交给 Muon 的参数：[(名字, 参数, 按第 0 维切成几块)]。nn.Linear（含注意力的 out_proj）的权重，两维都不小于 min_dim，
     且不是某个 nn.Sequential 头的最后一层（输出层）；注意力的 in_proj_weight 切成 3 块。
-    候选未来读数头（fh_ 开头，model.future_head）有自己的 Adam，不交给 Muon。"""
+    候选未来读数头（fh_ 开头，model.future_head）有自己的 Adam，不交给 Muon；候选注意力头（ca_ 开头，model.cand_attn）清零初始化后
+    单独成一组 Adam（同格式 29 的 _v29），也不交给 Muon：打开它续训时 Muon 管的参数集合与检查点里的完全相同。"""
     last = set()
     for mn, m in net.named_modules():
         if isinstance(m, nn.Sequential):
@@ -35,7 +36,7 @@ def select(net: nn.Module, min_dim: int = 64) -> list[tuple[str, nn.Parameter, i
     for mn, m in net.named_modules():
         if isinstance(m, nn.MultiheadAttention) and m.in_proj_weight is not None and m.in_proj_weight.requires_grad:
             out.append((f"{mn}.in_proj_weight", m.in_proj_weight, 3))
-        elif isinstance(m, nn.Linear) and mn not in last and min(m.weight.shape) >= min_dim and m.weight.requires_grad and not mn.startswith("fh_") and not mn.endswith("_v29"):
+        elif isinstance(m, nn.Linear) and mn not in last and min(m.weight.shape) >= min_dim and m.weight.requires_grad and not mn.startswith(("fh_", "ca_")) and not mn.endswith("_v29"):
             out.append((f"{mn}.weight", m.weight, 1))
     return out
 
@@ -61,13 +62,32 @@ class Muon:
         self.items = items
         self.params = [p for _, p, _ in items]
         self.lr, self.momentum, self.nesterov, self.ns_steps, self.rms = lr, momentum, nesterov, ns_steps, rms
-        self.buf = {n: torch.zeros_like(p, dtype=torch.float32) for n, p, _ in items}
         self.sf, self.sf_beta, self.sf_warmup, self.sf_power, self.sf_r = sf, sf_beta, int(sf_warmup), sf_power, sf_r
         self.sf_k, self.sf_weight_sum, self.sf_lr_max = 0, 0.0, -1.0
-        self.z = {n: p.detach().float().clone() for n, p, _ in items} if sf else {}
         self.by_shape: dict[tuple[int, int], list[tuple[str, nn.Parameter, int]]] = defaultdict(list)
         for n, p, k in items:
             self.by_shape[(p.shape[0] // k, p.shape[1])].append((n, p, k))
+        # 按形状分组连续存放（2026-12-03，Vast 4×4090 吞吐分析：Muon.step 占学习一遍的 12%，大半是逐参数的小算子调用）：
+        # 每组（同一设备）的动量与 z 各是一张 [Σk, m, n] 的 fp32 张量，self.buf[名字] / self.z[名字] 是它按参数切出的视图（形状同参数），
+        # 所以 state_dict / load_state_dict / init_from_adam 与检查点格式都不变；step 对整组一次算（见 _step_group）
+        self.buf, self.z = {}, {}
+        self._stk: dict[tuple, dict] = {}       # (m, n, 设备) → {"its", "buf", "z"}
+        dev_groups: dict[tuple, list] = defaultdict(list)
+        for (m, n), its in self.by_shape.items():
+            for it in its:
+                dev_groups[(m, n, it[1].device)].append(it)
+        for (m, n, dev), its in dev_groups.items():
+            tot = sum(k for _, _, k in its)
+            st = {"its": its, "buf": torch.zeros(tot, m, n, dtype=torch.float32, device=dev)}
+            if sf:
+                st["z"] = torch.cat([p.detach().float().reshape(k, m, n) for _, p, k in its])
+            off = 0
+            for name, p, k in its:
+                self.buf[name] = st["buf"][off:off + k].view(p.shape)
+                if sf:
+                    self.z[name] = st["z"][off:off + k].view(p.shape)
+                off += k
+            self._stk[(m, n, dev)] = st
 
     def init_from_adam(self, opt: torch.optim.Optimizer) -> int:
         """动量接着 Adam 的一阶矩（同为 μ = 0.9 左右的梯度滑动平均）；返回接上的个数，没有状态的从零开始。"""
@@ -93,8 +113,12 @@ class Muon:
             self.sf_weight_sum += w
             ckp1 = w / self.sf_weight_sum if self.sf_weight_sum > 0 else 0.0
             self.sf_k = k + 1
-        for (m, n), its in self.by_shape.items():
-            its = [x for x in its if x[1].grad is not None]
+        for (m, n, _), st in self._stk.items():
+            its = st["its"]
+            if all(x[1].grad is not None for x in its) and len({(x[1].grad.dtype, x[1].dtype) for x in its}) == 1:
+                self._step_group(st, m, n, okf, mu, lr if self.sf else None, ckp1 if self.sf else None)
+                continue
+            its = [x for x in its if x[1].grad is not None]     # 只有一部分有梯度（只训价值一侧等）：照原来逐参数做（视图上原地改，同样写进分组张量）
             if not its:
                 continue
             us = []
@@ -119,6 +143,41 @@ class Muon:
             for name, p, k in its:
                 p.add_(o[off:off + k].reshape(p.shape).to(p.dtype) * step)
                 off += k
+
+    def _step_group(self, st: dict, m: int, n: int, okf: torch.Tensor, mu: float, lr: float | None, ckp1: float | None) -> None:
+        """一个形状组（全部有梯度）的一步，与上面逐参数的写法逐式相同、逐元素同一个算子（只是整组一次发）：
+        g = nan_to_num(梯度)；buf ← lerp(buf, g, ok·(1−μ))；u = lerp(g, buf, μ)（Nesterov）或 buf；o = 正交化(u)；
+        免调度：d = o·rms·√max(m, n)，y ← lerp(y, z, ok·c)，y ← y + d·(ok·lr·(β(1−c) − 1))，z ← z − d·(ok·lr)；否则 p ← p + o·(ok·(−lr·rms·√max))。
+        参数各自是独立的 nn.Parameter：免调度时先拼成一张整组的张量算完再 _foreach_copy_ 写回（lerp 没有带显卡标量权重的多张量版本），
+        不开免调度时直接 _foreach_add_。逐元素算子在显卡上与张量大小、切法无关，CPU 单线程同样逐位相同（测试见 tests/test_muon_opt.py）。"""
+        its = st["its"]
+        ps = [p for _, p, _ in its]
+        pv = [p.view(k, m, n) for _, p, k in its]
+        g = torch.cat([p.grad.reshape(k, m, n) for _, p, k in its]).float()       # cat 总是新分配，下面原地改它不碰梯度本身
+        torch.nan_to_num_(g, nan=0.0, posinf=0.0, neginf=0.0)
+        buf = st["buf"]
+        buf.lerp_(g, okf * (1.0 - mu))
+        o = orthogonalize(g.lerp(buf, mu) if self.nesterov else buf, self.ns_steps)
+        del g
+        sizes = [k for _, _, k in its]
+        if self.sf:
+            d = o.float() * (self.rms * max(m, n) ** 0.5)
+            del o
+            z = st["z"]
+            dt = ps[0].dtype
+            y = torch.cat(pv)
+            y.lerp_(z.to(dt), (okf * ckp1).to(dt))
+            y.add_((d * (okf * lr * (self.sf_beta * (1.0 - ckp1) - 1.0))).to(dt))
+            z.sub_(d * (okf * lr))
+            ys = y.split(sizes)
+            if hasattr(torch, "_foreach_copy_"):
+                torch._foreach_copy_(pv, list(ys))
+            else:       # 旧版 PyTorch 没有 _foreach_copy_
+                for a, b in zip(pv, ys):
+                    a.copy_(b)
+            return
+        step = okf * (-self.lr * self.rms * max(m, n) ** 0.5)
+        torch._foreach_add_(pv, list((o.to(ps[0].dtype) * step).split(sizes)))
 
     @torch.no_grad()
     def x_of(self, name: str, p: torch.Tensor) -> torch.Tensor:
@@ -145,9 +204,10 @@ class Muon:
         return n
 
     def state_dict(self) -> dict:
-        sd = {"buf": {n: b.detach().cpu() for n, b in self.buf.items()}, "lr": self.lr, "momentum": self.momentum}
+        # 各自复制成独立的 CPU 张量（分组存放后它们是同一张量的视图；原来在 CPU 上也是活的张量本身）：存进检查点的大小、格式与原来相同
+        sd = {"buf": {n: b.detach().to("cpu", copy=True) for n, b in self.buf.items()}, "lr": self.lr, "momentum": self.momentum}
         if self.sf:
-            sd["sf"] = {"z": {n: z.detach().cpu() for n, z in self.z.items()}, "k": self.sf_k, "weight_sum": self.sf_weight_sum,
+            sd["sf"] = {"z": {n: z.detach().to("cpu", copy=True) for n, z in self.z.items()}, "k": self.sf_k, "weight_sum": self.sf_weight_sum,
                         "lr_max": self.sf_lr_max}
         return sd
 
