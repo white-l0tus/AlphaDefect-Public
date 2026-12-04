@@ -1,0 +1,250 @@
+"""Single-host, two-rank learner communication. Actors never join this group."""
+
+import contextlib
+import io
+import mmap
+import multiprocessing as mp
+import os
+import tempfile
+from pathlib import Path
+from typing import NamedTuple
+
+import numpy as np
+import torch
+import torch.distributed as dist
+
+from sts2env.protocol import DecisionKind
+
+
+class FlatGradSync:
+    def __init__(self, params, grad_dtype=None):
+        self.params = [p for p in params if p.requires_grad]
+        device = self.params[0].device
+        sizes = [p.numel() for p in self.params]
+        if grad_dtype is None:
+            grad_dtype = (torch.bfloat16 if device.type == "cuda" and dist.get_backend() == "nccl"
+                          and torch.cuda.is_bf16_supported() else torch.float32)
+        self.flat = torch.empty(sum(sizes), device=device, dtype=grad_dtype)
+        self.flags = torch.empty(len(sizes), device=device, dtype=torch.int32)
+        self.slots = [slot.view_as(p) for slot, p in zip(self.flat.split(sizes), self.params)]
+
+    @torch.no_grad()
+    def sync(self):
+        active_slots, local_grads, unused_slots = [], [], []
+        for slot, p in zip(self.slots, self.params):
+            if p.grad is None:
+                unused_slots.append(slot)
+            else:
+                active_slots.append(slot)
+                local_grads.append(p.grad)
+        if unused_slots:
+            self.flags.copy_(torch.tensor([p.grad is not None for p in self.params]), non_blocking=True)
+            torch._foreach_zero_(unused_slots)
+        else:
+            self.flags.fill_(1)
+        if active_slots:
+            torch._foreach_copy_(active_slots, local_grads)
+        dist.all_reduce(self.flat, op=dist.ReduceOp.SUM)
+        dist.all_reduce(self.flags, op=dist.ReduceOp.SUM)
+        self.flat.mul_(1 / dist.get_world_size())
+        if active_slots:
+            torch._foreach_copy_(local_grads, active_slots)
+        if unused_slots:
+            for p, slot, count in zip(self.params, self.slots, self.flags.tolist()):
+                if p.grad is None and count:
+                    p.grad = torch.empty_like(p)
+                    p.grad.copy_(slot)
+
+
+def learner_devices(spec):
+    if spec == "cpu,cpu":
+        return [torch.device("cpu")] * 2
+    parts = spec.split(",")
+    if len(parts) != 2 or not parts[0].startswith("cuda:"):
+        raise ValueError(f"expected cuda:i,j or cpu,cpu, got {spec}")
+    devices = [torch.device(parts[0]), torch.device("cuda:" + parts[1])]
+    if devices[0] == devices[1]:
+        raise ValueError("learner GPUs must be distinct")
+    return devices
+
+
+def _run(cfg, rank, devices, rendezvous, pipe):
+    from .train import main
+
+    dev = devices[rank]
+    if dev.type == "cuda":
+        torch.cuda.set_device(dev)
+    backend = "gloo" if dev.type == "cpu" else cfg.ddp_backend
+    dist.init_process_group(backend, init_method=rendezvous, rank=rank, world_size=2)
+    try:
+        with contextlib.ExitStack() as stack:
+            if rank:
+                stack.enter_context(contextlib.redirect_stdout(stack.enter_context(open(os.devnull, "w"))))
+            main(cfg=cfg, device=dev, rank=rank, pipe=pipe)
+    finally:
+        pipe.close()
+        dist.destroy_process_group()
+
+
+def launch(cfg):
+    devices = learner_devices(cfg.learner_device)
+    ctx = mp.get_context("spawn")
+    parent, child = ctx.Pipe()
+    with tempfile.TemporaryDirectory() as tmp:
+        url = (Path(tmp) / "rendezvous").as_uri()
+        peer = ctx.Process(target=_run, args=(cfg, 1, devices, url, child))
+        peer.start()
+        child.close()
+        try:
+            _run(cfg, 0, devices, url, parent)
+        finally:
+            parent.close()
+            peer.join(5)
+            if peer.is_alive():
+                peer.terminate()
+                peer.join(5)
+            if peer.is_alive():
+                peer.kill()
+                peer.join()
+        if peer.exitcode:
+            raise RuntimeError(f"learner rank 1 exited with status {peer.exitcode}")
+
+
+def shard_indices(indices, rank):
+    cut = (len(indices) + 1) // 2
+    return indices[:cut] if rank == 0 else indices[cut:]
+
+
+def total(t):
+    out = t.detach().clone()
+    dist.all_reduce(out)
+    return out
+
+
+def shard_mean(local, solo):
+    # Numerators were scaled by world size before local backward.
+    return (local if solo else total(local)) * 0.5
+
+
+@torch.no_grad()
+def broadcast_module(module):
+    for tensor in (*module.parameters(), *module.buffers()):
+        dist.broadcast(tensor.detach(), src=0)
+
+
+def read_fields(meta):
+    from .train import _shm_restore
+
+    buf = None
+    if meta["shm"] is not None:
+        with open(Path("/dev/shm") / meta["shm"], "rb") as f:
+            if os.fstat(f.fileno()).st_size != meta["size"]:
+                raise ValueError("shared batch size changed")
+            buf = mmap.mmap(f.fileno(), meta["size"], access=mmap.ACCESS_READ)
+    views = {}
+    return {k: _shm_restore(v, buf, meta["offs"], views) for k, v in meta["fields"].items()}
+
+
+def share_batch(batch):
+    from .train import pack_fields
+
+    keys = ("data", "per_step", "use")
+    if hasattr(batch, "_manifest"):
+        return batch._manifest
+    meta, batch._shm = pack_fields(
+        {k: getattr(batch, k) for k in keys}, f"sts2ddp_{os.getpid()}_{batch.version_ref}_data"
+    )
+    return meta
+
+
+def side_updates(pipe, rank, net, opt, muon, device, full=False, phi=False):
+    """Only non-PPO writes require copying optimizer state. Detached phi has its own Adam."""
+    if rank == 0:
+        pipe.send((full, phi))
+    else:
+        full, phi = pipe.recv()
+    if full:
+        if rank == 0:
+            buf = io.BytesIO()
+            torch.save((opt.state_dict(), muon.state_dict() if muon else None), buf)
+            pipe.send_bytes(buf.getbuffer())
+        else:
+            main, momentum = torch.load(
+                io.BytesIO(pipe.recv_bytes()), map_location=device, weights_only=False
+            )
+            opt.load_state_dict(main)
+            if muon:
+                muon.load_state_dict(momentum)
+    if full or phi:
+        for p in (net if full else net.phi_mlp).parameters():
+            dist.broadcast(p.detach(), 0)
+    if net.cfg.value_hl:
+        dist.broadcast(net.hl_beta, 0)
+
+
+def co_inputs(g, per_step, global_idx, rank):
+    """Collect only labelled embeddings in original minibatch order on rank zero."""
+    shards = [shard_indices(global_idx, r) for r in range(2)]
+    g = g.detach().float()
+    masks = [per_step["co_m"][idx].astype(bool) for idx in shards]
+    peer_rows = int(masks[1].sum())
+    if rank:
+        if peer_rows:
+            dist.send(g[masks[1]].contiguous(), dst=0)
+        return None, None
+    embeddings = g[masks[0]]
+    if peer_rows:
+        peer = g.new_empty((peer_rows, g.shape[-1]))
+        dist.recv(peer, src=1)
+        embeddings = torch.cat((embeddings, peer))
+    selected = np.concatenate([idx[mask] for idx, mask in zip(shards, masks)])
+    labels = {
+        key: torch.as_tensor(per_step[key][selected], device=g.device)
+        for key in ("co_m", "co_hp", "co_vid", "co_y")
+    }
+    return embeddings, labels
+
+
+class BatchCounts(NamedTuple):
+    weight: torch.Tensor
+    keep: torch.Tensor
+    macro: torch.Tensor
+    map_rows: torch.Tensor
+    aux: torch.Tensor
+    rows: torch.Tensor
+
+    def anchor(self, scope):
+        if scope == "macro":
+            return self.macro
+        if scope == "combat":
+            return self.rows - self.macro
+        return self.rows
+
+
+def batch_counts(b, solo):
+    weight = b["ppo_w"]
+    counts = torch.stack(
+        (
+            weight.sum(),
+            b["ppo_klw"].sum(),
+            b["macro"].sum(),
+            (b["decision"] == int(DecisionKind.MAP)).sum(),
+            b["aux_m"].sum() if "aux_m" in b else weight.new_zeros(()),
+            weight.new_tensor(len(weight)),
+        )
+    )
+    if not solo:
+        dist.all_reduce(counts)
+    return BatchCounts(*counts.unbind())
+
+
+def check_layout(net, own_clip):
+    groups = {id(p): i for i, group in enumerate(own_clip or [], 1) for p in group}
+    layout = [
+        (name, tuple(p.shape), str(p.dtype), p.requires_grad, groups.get(id(p), 0))
+        for name, p in net.named_parameters()
+    ]
+    layouts = [None, None]
+    dist.all_gather_object(layouts, layout)
+    if layouts[0] != layouts[1]:
+        raise ValueError("learners have different parameter or clipping layouts")

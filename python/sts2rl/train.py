@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 import multiprocessing as mp
 import os
@@ -14,6 +15,7 @@ import signal
 import sys
 import time
 from collections import deque
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -29,9 +31,11 @@ from .resources import start_sampler
 from .solver_pool import LabelStats
 from .config import TrainConfig
 from .distill import DistillBuffer
-from .features import Ragged, collate_ragged
+from .features import Ragged, collate_ragged, dedup_mode, dedup_rows, set_dedup
+from .greedy import rep_actions
 from .catalog import Catalog
-from .model import CO_POT_SLOTS, CombatOutcomeHeads, PolicyValueNet, checkpoint_content_names, load_state, packed_meta, use_tf32, zero_new_vocab
+from . import features as _features
+from .model import CO_POT_SLOTS, CombatOutcomeHeads, ModelConfig, PolicyValueNet, batch_tensors, batch_to, cand_attn_meta, checkpoint_content_names, load_state, packed_learner_layout, packed_meta, unified_packed_meta, use_tf32, zero_new_vocab
 from .content import CATALOG_VERSION, remap_columns
 from .muon import Muon, select as muon_select
 from .search_kl import kl_loss as search_kl_loss
@@ -113,10 +117,12 @@ def ppg_aux_phase(net, fwd, opt, buf: list[dict], cfg, device, own_clip, hl_coef
             per[k] = np.concatenate([x[k] for x in buf])
     size = cfg.minibatch
     perm = np.concatenate([np.sort(c) for c in np.array_split(np.random.permutation(n), max(1, -(-n // size)))])
+    needs = batch_needs(cfg.model)      # 辅助阶段只有学生读这些小批
     old = []
     net.eval()
     with torch.no_grad():
-        for _, b in minibatches(data, perm, size, device, None, per, packed=net.fast, workers=cfg.collate_workers):
+        for _, b in minibatches(data, perm, size, device, None, per, packed=net.fast,
+                                workers=cfg.collate_workers, cand_attn=cfg.model.cand_attn, unified_cand=cfg.model.unified_cand, **needs):
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=cfg.learner_bf16 and device.type == "cuda"):
                 lg = fwd(b)[0]
             old.append(F.log_softmax(lg.float(), -1).cpu())
@@ -125,7 +131,8 @@ def ppg_aux_phase(net, fwd, opt, buf: list[dict], cfg, device, own_clip, hl_coef
     sums = torch.zeros(3, device=device); cnt = 0; skipped = 0
     for _ in range(cfg.ppg_epochs):
         k_mb = 0
-        for j, (_, b) in enumerate(minibatches(data, perm, size, device, None, per, packed=net.fast, workers=cfg.collate_workers)):
+        for j, (_, b) in enumerate(minibatches(data, perm, size, device, None, per, packed=net.fast,
+                                workers=cfg.collate_workers, cand_attn=cfg.model.cand_attn, unified_cand=cfg.model.unified_cand, **needs)):
             R = b["ppo_ret"]
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=cfg.learner_bf16 and device.type == "cuda"):
                 logits, v, _phi, ex = fwd(b)
@@ -145,7 +152,8 @@ def ppg_aux_phase(net, fwd, opt, buf: list[dict], cfg, device, own_clip, hl_coef
                 opt.zero_grad(set_to_none=True); g_size = min(acc_n, n_mb - k_mb)
             (loss / g_size).backward(); k_mb += 1
             if k_mb % acc_n == 0 or k_mb >= n_mb:
-                skipped += int(guarded_step(net, opt, cfg.max_grad_norm, own_clip).item())
+                bad = guarded_step(net, opt, cfg.max_grad_norm, own_clip)
+                skipped += int(guarded_step.last_bad_host if guarded_step.last_bad_host is not None else bad.item())
             with torch.no_grad():
                 sums += torch.stack([F.mse_loss(v, R), kl, loss.detach()]); cnt += 1
     net.eval()
@@ -358,7 +366,8 @@ def macro_defer(item: dict, pending: dict, version: int, cfg) -> dict | None:
         piece = {"ragged": item["ragged"].select(idx), "actions": item["actions"][idx], "logp": item["logp"][idx],
                  "logp_mu": (item["logp_mu"] if mu_ok else item["logp"])[idx], "forced": forced[idx], "anc": anc[idx],
                  "values": item["values"][idx], "R": cs[np.append(idx[1:], item["len"])] - cs[idx], "vers": item["vers"][idx],
-                 "sig": item["sig"][idx] if item.get("sig") is not None and len(item["sig"]) == item["len"] else np.zeros(len(idx), np.int64)}
+                 "sig": item["sig"][idx] if item.get("sig") is not None and len(item["sig"]) == item["len"] else np.zeros(len(idx), np.int64),
+                 "dedup_mode": item.get("dedup_mode")}
         if cfg.macro_seg_adv:       # 按段自举（决策记录 269）：这一段的局外优势现在就按不跨段的办法算好，最后一段的 boot 为 0
             a_ = np.zeros(len(idx), np.float32); r_ = np.zeros(len(idx), np.float32)
             gae_macro(piece["values"], piece["R"].astype(np.float32), np.ones(len(idx), bool), cfg.macro_lam, a_, r_, piece["forced"],
@@ -385,7 +394,9 @@ def macro_defer(item: dict, pending: dict, version: int, cfg) -> dict | None:
         adv = np.zeros(n, np.float32); ret = np.zeros(n, np.float32)
         gae_macro(v, R.astype(np.float32), np.ones(n, bool), cfg.macro_lam, adv, ret, forced, 0.0)
     vers = cat("vers")
-    return {"deferred": True, "segment": True, "mode": MODE_RUN, "remote": item.get("remote", False), "len": n,
+    # 采样时的去重模式（actor._DEDUP_MODE）：各段一致才沿用，否则（或有段没有）记 None，学习端对这条轨迹照旧跑 rep_actions
+    dms = {p.get("dedup_mode") for p in pieces}
+    return {"deferred": True, "dedup_mode": dms.pop() if len(dms) == 1 else None, "segment": True, "mode": MODE_RUN, "remote": item.get("remote", False), "len": n,
             "ragged": Ragged.concat([p["ragged"] for p in pieces]), "actions": cat("actions"), "logp": cat("logp"), "logp_mu": cat("logp_mu"),
             "forced": forced, "anc": cat("anc"), "values": v, "rewards": R.astype(np.float32), "vers": vers, "macro": np.ones(n, bool),
             "adv": adv, "ret": ret, "boot": 0.0, "sig": cat("sig"),
@@ -445,34 +456,174 @@ def save_checkpoint(path: Path, net, opt, cfg, version: int, progress: float, to
     os.replace(tmp, path)
 
 
+# 排在最后的几组可开关的参数：（组名, ModelConfig 的开关），顺序即参数组的顺序（train 里 groups 的末尾几组）
+SWITCH_GROUPS = (("fut", "future_content"), ("hl", "value_hl"), ("aux", "combat_aux"), ("att", "macro_attend"), ("orc", "oracle"),
+                 ("v26", "obs_v26"), ("v27", "obs_v27"), ("rcy", "recycle"), ("v29", "obs_v29"), ("ca", "cand_attn"),
+                 ("uc", "unified_cand"))
+
+
+def switch_groups_of(model_cfg: dict) -> list[str]:
+    """模型配置（字典）里打开了的可开关参数组名，按组的顺序。"""
+    return [n for n, k in SWITCH_GROUPS if model_cfg.get(k)]
+
+
+def align_opt_groups(sd: dict, old_x: list[str], new_x: list[str], sizes: list[int], fresh: dict | None = None, tag: str = "") -> dict:
+    """优化器状态字典（Adam 或免调度 Adam）按现在的参数组对齐：检查点与现在可开关组（SWITCH_GROUPS）的开关不同时，按名字把检查点的组
+    对到现在的组上，关掉的组连同状态去掉，参数编号按新顺序重排；新开的组从零开始（没有状态，组的超参数抄第 0 组，再用 fresh 覆盖，
+    免调度时是这一组自己的步数与平均权重）。sizes 为现在各组的参数个数。原有参数的状态（矩、步数、z）一律原样保留。"""
+    nb = len(sd["param_groups"]) - len(old_x)
+    if old_x != new_x and nb == len(sizes) - len(new_x):
+        names = [f"b{i}" for i in range(nb)] + old_x
+        byname = dict(zip(names, sd["param_groups"]))
+        pgs, state, nid = [], {}, 0
+        for n in [f"b{i}" for i in range(nb)] + [x for x in new_x if x in byname]:
+            g = dict(byname[n]); ids = []
+            for pid in g["params"]:
+                if pid in sd["state"]:
+                    state[nid] = sd["state"][pid]
+                ids.append(nid); nid += 1
+            g["params"] = ids; pgs.append(g)
+        sd = {"state": state, "param_groups": pgs}
+        print(f"{tag or '优化器'}：可开关参数组 {old_x} → {new_x}，状态按名字对齐（去掉 {[x for x in old_x if x not in new_x]}）", flush=True)
+        # 新开的组若排在保留的组之前，要等补组后按新顺序排：只有 new_x 里新开的都排在保留的之后时才能直接补在末尾
+        kept = [x for x in new_x if x in byname]
+        if new_x[:len(kept)] != kept:
+            raise SystemExit(f"可开关参数组的新顺序 {new_x} 不能在保留的 {kept} 之后直接补齐，需要手工迁移优化器状态")
+    else:
+        sd = {"state": dict(sd["state"]), "param_groups": [dict(g) for g in sd["param_groups"]]}
+    while len(sd["param_groups"]) < len(sizes):
+        g = dict(sd["param_groups"][0]); n0 = sum(len(x["params"]) for x in sd["param_groups"])
+        g["params"] = list(range(n0, n0 + sizes[len(sd["param_groups"])]))
+        g.update(fresh or {})
+        sd["param_groups"].append(g)
+    return sd
+
+
 def params_finite(net) -> bool:
     return bool(torch.stack([p.detach().isfinite().all() for p in net.parameters()]).all())
 
 
-def guarded_step(net, opt, max_norm: float, own: list | None = None) -> torch.Tensor:
+def teacher_model_config(tb: dict, student_mcfg: ModelConfig) -> ModelConfig:
+    """老师检查点自己的网络配置（tb["config"]["model"]，只取 ModelConfig 现有的字段）；检查点里没有时退回学生的配置。
+    跨架构的老师 KL（架构 1+2 的学生用旧架构的老师热启动）靠它：老师按自己练出来时的结构建网，而不是按学生的。"""
+    mc = ((tb.get("config") or {}).get("model")) if isinstance(tb, dict) else None
+    if not mc:
+        return student_mcfg
+    names = {f.name for f in dataclasses.fields(ModelConfig)}
+    return ModelConfig(**{k: v for k, v in mc.items() if k in names})
+
+
+def build_teacher(tb: dict, student_mcfg: ModelConfig, device) -> PolicyValueNet:
+    """战斗锚定 / 跨架构老师 KL 的冻结老师网络：按老师检查点自己的配置建网（teacher_model_config），
+    建网前后保存、恢复 features.ATTEND（PolicyValueNet.__init__ 会改这个全局开关，不能让老师改了学生的组批）；
+    局外注意力扩展（macro_attend）必须与学生相同（同一批数据喂两个网络，组批的 attend 只有一个）。
+    权重取滑动平均（ema / ema_state，盖在 state 上：滑动平均里没有的 hl_beta 等取 state 的），没有滑动平均时取 state。"""
+    t_mcfg = teacher_model_config(tb, student_mcfg)
+    if bool(t_mcfg.macro_attend) != bool(student_mcfg.macro_attend):
+        raise SystemExit(f"老师检查点的 macro_attend={t_mcfg.macro_attend} 与学生的 macro_attend={student_mcfg.macro_attend} 不同："
+                         "两者吃同一批数据，组批的局外注意力扩展只能有一种（决策记录 262）")
+    saved = _features.ATTEND
+    try:
+        teacher = PolicyValueNet(t_mcfg)
+    finally:
+        _features.ATTEND = saved
+    if teacher.cfg.macro_attend != student_mcfg.macro_attend:
+        raise SystemExit(f"老师网络 macro_attend={teacher.cfg.macro_attend} 与学生 {student_mcfg.macro_attend} 不一致")
+    ema = tb.get("ema") or tb.get("ema_state")
+    t_state = {**tb["state"], **ema} if ema else tb["state"]
+    load_state(teacher, t_state, tb.get("content_names"))
+    return teacher.to(device).eval()
+
+
+def guarded_step(net, opt, max_norm: float, own: list | None = None, *, distributed=False) -> torch.Tensor:
     """裁剪梯度后更新一步；梯度范数不是有限值（NaN、inf）时跳过，参数和 Adam 状态都不变（决策记录 173）。
     融合的 Adam 靠 found_inf 跳过（与混合精度 GradScaler 同一机制），主机不用等显卡；不融合的（CPU 上调试）同步判断。
     own：各自单独裁剪的几组参数（分类价值头、战斗辅助头，决策记录 261 补记二），不算进全局范数：它们自身的梯度大，
     算进去会让全局裁剪几乎每个小批都把策略的梯度一起缩小。返回显卡上的 1.0（跳过）或 0.0。
     opt.muon（储君决策记录第 25 条）：有时先由 Muon 更新它管的二维权重（同样按 bad 跳过），再清掉这些参数的梯度，融合 Adam 跳过它们。"""
     sep = {id(p) for g in (own or []) for p in g}
-    gn = torch.nn.utils.clip_grad_norm_([p for p in net.parameters() if id(p) not in sep] if sep else net.parameters(), max_norm)
-    for g in own or []:
-        gn = gn + 0.0 * torch.nn.utils.clip_grad_norm_(g, max_norm)       # 只为让非有限值也算作跳过
+    gn = clip_groups_([[p for p in net.parameters() if id(p) not in sep] if sep else list(net.parameters()), *(own or [])], max_norm)
     guarded_step.last_gn = gn.detach()      # 裁剪前的梯度范数（训练健康统计用，决策记录 220）
     bad = (~torch.isfinite(gn)).float()
+    if distributed:
+        torch.distributed.all_reduce(bad, op=torch.distributed.ReduceOp.MAX)
     muon = getattr(opt, "muon", None)
     if muon is not None:
         muon.step(1.0 - bad)
         for p in muon.params:
             p.grad = None
-    if opt.defaults.get("fused"):
+    guarded_step.last_bad_host = skip_step(opt, bad)
+    return bad
+
+
+guarded_step.last_bad_host = None      # 上一次 guarded_step 若同步了主机，为那一步的 bad（Python 布尔）；没同步为 None（skip_step 的 bad_host 用）
+
+
+def clip_groups_(groups: list[list], max_norm: float) -> torch.Tensor:
+    """逐组裁剪梯度：与对每组依次调 torch.nn.utils.clip_grad_norm_(组, max_norm) 逐位相同（2026-12-03，Vast 4×4090 吞吐分析）。
+    返回第一组（全局）裁剪前的范数 gn0 + Σ 0.0 × gn_i：其余组的范数只为让非有限值也算作跳过（与原来 gn = gn + 0.0 × 各组范数逐位相同）。
+    原来每组各走一遍 _foreach_norm、stack、vector_norm、除、加、clamp、_foreach_mul_，另加每组两次求和；这里全部梯度同设备同精度时
+    （常见情形）只走一次 _foreach_norm，各组照 clip_grad_norm_ 同序 stack 后求总范数（各自新分配的张量：显卡归约按地址对齐分头尾，
+    不在一张大张量的切片上算，免得差 1 ulp），裁剪系数一次对所有组逐元素算，每组仍各一次 _foreach_mul_。不满足（混合精度、设备，或组之间有重叠的参数）时退回逐组 clip_grad_norm_。
+    CPU 上 _foreach_* 退回逐张量的同一个算子（与 clip_grad_norm_ 不走多张量时一样）；显卡上 _foreach_norm 每张量的结果与同批其他张量无关。"""
+    grads = [[p.grad for p in g if p.grad is not None] for g in groups]
+    flat = [t for gs in grads for t in gs]
+    ids = {id(t) for t in flat}
+    if not flat or len(ids) != len(flat) or any(t.device != flat[0].device or t.dtype != flat[0].dtype for t in flat):
+        gn = torch.nn.utils.clip_grad_norm_(groups[0], max_norm)
+        for g in groups[1:]:
+            gn = gn + 0.0 * torch.nn.utils.clip_grad_norm_(g, max_norm)
+        return gn
+    norms = torch._foreach_norm(flat, 2.0)
+    gns, off = [], 0
+    for gs in grads:
+        gns.append(torch.linalg.vector_norm(torch.stack(norms[off:off + len(gs)]), 2.0) if gs else flat[0].new_zeros(()))     # 空组：clip_grad_norm_ 给 0
+        off += len(gs)
+    gnv = torch.stack(gns) if len(gns) > 1 else gns[0]
+    coef = torch.clamp(float(max_norm) / (gnv + 1e-6), max=1.0)
+    for i, gs in enumerate(grads):
+        if gs:
+            torch._foreach_mul_(gs, coef[i] if len(gns) > 1 else coef)
+    if len(gns) == 1:
+        return gnv
+    return gnv[0] + (0.0 * gnv[1:]).sum()
+
+
+def skip_step(opt, bad: torch.Tensor, bad_host: bool | None = None) -> bool | None:
+    """bad（显卡上的 1.0 / 0.0）为 1 时跳过这一步：参数、Adam 的矩与步数都不变。
+    融合的 Adam 靠 found_inf 跳过（与混合精度 GradScaler 同一机制），主机不用等显卡；不融合的（CPU 上调试）同步判断。
+    免调度 Adam（AdamScheduleFree）也走同步判断：它这一步的 lr（预热）、平均系数 ckp1、各参数的偏差修正都由主机上的计数
+    （组的 k、weight_sum、lr_max，各参数的 n、sf_steps，均为 Python 数、原样存进检查点）算出，跳过的一步这些计数都不能前进；
+    不同步就得把计数搬到显卡上（检查点格式随之变）或按 bad 在显卡上逐张量择值（没有 _foreach_where，逐参数调用又回来了），
+    为每小批省一次同步不值得冒计数漂移的风险（2026-12-03）。
+    bad_host：调用方已经同步取到的 bad（Python 布尔，guarded_step.last_bad_host），给了就不再 .item()：每小批至多同步一次。
+    返回这次用到的主机值（同步判断时），走 found_inf（没同步）时为 None。"""
+    if opt.defaults.get("fused") and all(g.get("fused") for g in opt.param_groups):     # 载入的组可能带 fused=None（免调度存的 adam_state_dict）：那时 found_inf 不起作用，改为同步判断
         opt.found_inf = bad
         try: opt.step()
         finally: del opt.found_inf
-    elif not bad.item():
+        return None
+    b = bool(bad.item()) if bad_host is None else bool(bad_host)
+    if not b:
         opt.step()
-    return bad
+    return b
+
+
+def chosen_cand_rows(cand_step: torch.Tensor, a: torch.Tensor, n_steps: int, cand_slot: torch.Tensor | None = None,
+                     width: int | None = None) -> torch.Tensor:
+    """每步所选动作 a 在候选行（cand_step / cand_slot 的行序）里的下标，没有这个候选时为 −1。
+    候选按步连续、步内序号 0..n−1（collate_ragged 的 step_c / loc_c），所以 = 本步第一行 + a：
+    与先铺 [步数, 宽度] 的行号表再按 a 取值相同，少一张整表的填充、写入与取值，也不同步主机。
+    动作去重（组批的 dedup 不是 "off"）时重复候选不在候选行里、步内序号不连续，要给 cand_slot 与 width：改用行号表。"""
+    if cand_slot is not None:
+        W = int(width) if width is not None else int(cand_slot.max().item()) + 1 if cand_slot.numel() else 1
+        tbl = torch.full((n_steps, max(W, 1)), -1, dtype=torch.long, device=a.device)
+        tbl = tbl.index_put((cand_step, cand_slot), torch.arange(cand_step.shape[0], device=a.device))
+        ok = (a >= 0) & (a < tbl.shape[1])
+        return torch.where(ok, tbl[torch.arange(n_steps, device=a.device), a.clamp(0, tbl.shape[1] - 1)], -1)
+    n_c = torch.zeros(n_steps, dtype=torch.long, device=a.device).index_add_(0, cand_step, torch.ones_like(cand_step))
+    first = torch.cumsum(n_c, 0) - n_c
+    return torch.where(a < n_c, first + a, -1)
 
 
 def _health_groups(net) -> dict[str, list[torch.nn.Parameter]]:
@@ -497,60 +648,133 @@ def explained_variance(v: np.ndarray, r: np.ndarray) -> float | None:
     return round(1.0 - float(np.var(r - v)) / float(np.var(r)), 4)
 
 
+@torch.no_grad()
+def future_label_stats(labels, mask, reduce):
+    # FP64 accumulation keeps small label spreads accurate across shards.
+    values = labels.double()
+    weights = mask.double()[:, None]
+    n = weights.sum()
+    mean = (values * weights).sum(0) / n.clamp_min(1)
+    m2 = ((values - mean).square() * weights).sum(0)
+    if reduce:
+        # Merge two centered moments (Chan), including a completely empty shard.
+        from torch import distributed as dist
+        local = torch.cat((n.view(1), mean, m2))
+        pair = local.new_zeros(2, local.numel())
+        pair[dist.get_rank()].copy_(local)
+        dist.all_reduce(pair)
+        # Same operand order on both ranks, even for asymmetric masks.
+        n, other_n = pair[:, 0].unbind()
+        mean, m2 = pair[0, 1:].chunk(2)
+        other_mean, other_m2 = pair[1, 1:].chunk(2)
+        total = n + other_n
+        m2 = m2 + other_m2 + (other_mean - mean).square() * n * other_n / total.clamp_min(1)
+        n = total
+    return n.float(), (m2 / n.clamp_min(1)).clamp_min(0).sqrt().float().clamp_min(1e-3)
+
+
+def batch_needs(mcfg: ModelConfig, teacher_cfg: ModelConfig | None = None) -> dict:
+    """minibatches / SearchKL 组批时要附的下标（2026-12-03 run8_v2 剖析第 4 节）：按读这一批的全部网络（学生，及活着的老师 teacher_cfg）合起来。
+    need_pk：有读 pk_* 的网络（打包时 unified_cand 关的）；need_upk：有读 upk_* 的网络（unified_cand 开的）；
+    cand_attn_cross：候选桶要不要按核心记录数分、带 core_idx / core_mask（有打开 cand_attn 且 cand_attn_cross 的网络）。
+    只在 packed（打包注意力）时 pk / upk 才有用；ca_groups 是否附上仍按学生的 cand_attn。"""
+    cfgs = [mcfg] + ([teacher_cfg] if teacher_cfg is not None else [])
+    return {"need_pk": any(not c.unified_cand for c in cfgs), "need_upk": any(c.unified_cand for c in cfgs),
+            "cand_attn_cross": any(c.cand_attn and c.cand_attn_cross for c in cfgs)}
+
+
 def minibatches(data: Ragged, perm: np.ndarray, size: int, device, timing: dict | None = None, per_step: dict | None = None, packed: bool = False,
-                workers: int = 1):
+                workers: int = 1, cand_attn: bool = False, unified_cand: bool = False, need_pk: bool | None = None, need_upk: bool | None = None,
+                cand_attn_cross: bool = True, shard_rank=None):
     """后台线程组批并拷到显卡，与当前小批的计算重叠（组批约占学习时间的 12%）。
     timing["wait"] 累计主线程等组批的时间：明显大于 0 说明组批跟不上显卡。
-    per_step：逐步的数组（动作、旧对数概率、优势等），按同样的下标切好随整批一起送；packed：附上打包注意力的偏移（model.packed_meta）。
+    per_step：逐步的数组（动作、旧对数概率、优势等），按同样的下标切好随整批一起送；packed：附上打包注意力的偏移（model.packed_meta）；
+    cand_attn：附上候选注意力头的分桶下标（model.cand_attn_meta，"ca_groups"），学习端的 _cand_attn 按桶算，不再整批铺到最宽。
+    unified_cand：packed 时另附架构 1 的打包下标（model.unified_packed_meta 的 upk_*）。
+    need_pk / need_upk（2026-12-03）：packed 时分别是否附 pk_* / upk_*（batch_needs 按读这一批的全部网络给）；None 时按原来的行为：
+    pk_* 总附上、upk_* 跟 unified_cand。没人读的那份不算、不拷（B = 4096 时 pk_* ≈ 1.9 MB、≈ 1.7 ms CPU）。
+    cand_attn_cross：cand_attn_meta 的 cross（False 时只按候选数分桶、不带 core_idx / core_mask）。
     显卡上（2026-10-28，决策记录 158）：先拷进锁页内存，在单独的拷贝流上异步拷，主线程用事件等它拷完，不占计算流、不让主机等显卡。
     workers > 1 时几个线程轮流组批（第 j 个小批归第 j % workers 个线程），主线程按原顺序取：去同步之后学习快了，单线程组批跟不上。"""
     starts = list(range(0, len(perm), size))
     workers = max(1, min(workers, len(starts)))
     qs = [queue.Queue(maxsize=2) for _ in range(workers)]
     cuda = device.type == "cuda"
+    want_pk = packed and (True if need_pk is None else bool(need_pk))
+    want_upk = packed and (bool(unified_cand) if need_upk is None else bool(need_upk))
 
     def to_dev(v: np.ndarray):
         t = torch.from_numpy(np.ascontiguousarray(v))
         return t.pin_memory().to(device, non_blocking=True) if cuda else t.to(device)
 
+    cancelled = threading.Event()
+
+    def enqueue(q, item):
+        while not cancelled.is_set():
+            try:
+                q.put(item, timeout=0.1)
+                return
+            except queue.Full:
+                pass
+
     def work(w: int):
         q = qs[w]
-        stream = torch.cuda.Stream(device) if cuda else None
         try:
+            if cuda and shard_rank is not None:
+                torch.cuda.set_device(device)
+            stream = torch.cuda.Stream(device) if cuda else None
             for s in starts[w::workers]:
+                if cancelled.is_set():
+                    break
                 idx = perm[s:s + size]
-                bt = collate_ragged(data.select(idx))
+                if shard_rank is not None:
+                    from .ddp import shard_indices
+                    idx = shard_indices(idx, shard_rank)
+                    if len(idx) == 0:
+                        enqueue(q, (idx, None, None))
+                        continue
+                bt = collate_ragged(data.select(idx), dense_candidates=not cand_attn)
                 d = dict(bt.__dict__)
-                if packed:
+                if want_pk:     # 打包时 unified_cand 关的网络（旧架构学生、旧架构老师）读 pk_*
                     d.update(packed_meta(bt.core_idx, bt.core_mask))
+                if want_upk:    # 架构 1（model.unified_cand）：候选也进打包序列，读 upk_*
+                    d.update(unified_packed_meta(bt.core_idx, bt.core_mask, bt.cand_step))
+                if cand_attn:
+                    d.update(cand_attn_meta(bt.core_idx, bt.core_mask, bt.cand_step, bt.cand_slot, bt.width, cross=cand_attn_cross))
+                    del d["ca_dense_flat"], d["ca_dense_W"]
+                if packed and cuda:
+                    packed_learner_layout(d, cand_attn_cross)
                 for k, v in (per_step or {}).items():
                     d[k] = v[idx]
                 with torch.cuda.stream(stream) if cuda else contextlib.nullcontext():
-                    out = {k: (to_dev(v) if isinstance(v, np.ndarray) else [(to_dev(i), kg) for i, kg in v] if k == "groups" else v) for k, v in d.items()}
+                    out = {k: batch_to(k, v, to_dev) for k, v in d.items()}
                     ev = None
                     if cuda:
                         ev = torch.cuda.Event(); ev.record(stream)
-                q.put((idx, out, ev))
+                enqueue(q, (idx, out, ev))
         except Exception as e:      # 交给主线程抛出
-            q.put(e)
-    for w in range(workers):
-        threading.Thread(target=work, args=(w,), daemon=True).start()
-    for j in range(len(starts)):
-        t0 = time.time(); item = qs[j % workers].get()
-        if timing is not None:
-            timing["wait"] = timing.get("wait", 0.0) + time.time() - t0
-        if isinstance(item, Exception):
-            raise item
-        idx, b, ev = item
-        if ev is not None:      # 计算流等拷贝完成；张量是在拷贝流上分配的，记一下在计算流上用过，免得被缓存分配器提前回收
-            cur = torch.cuda.current_stream(device); cur.wait_event(ev)
-            for v in b.values():
-                if torch.is_tensor(v):
-                    v.record_stream(cur)
-                elif isinstance(v, list):
-                    for t, _ in v:
+            enqueue(q, e)
+    threads = [threading.Thread(target=work, args=(w,), daemon=True) for w in range(workers)]
+    for thread in threads:
+        thread.start()
+    try:
+        for j in range(len(starts)):
+            t0 = time.time(); item = qs[j % workers].get()
+            if timing is not None:
+                timing["wait"] = timing.get("wait", 0.0) + time.time() - t0
+            if isinstance(item, Exception):
+                raise item
+            idx, b, ev = item
+            if ev is not None:      # 计算流等拷贝完成；张量是在拷贝流上分配的，记一下在计算流上用过，免得被缓存分配器提前回收
+                cur = torch.cuda.current_stream(device); cur.wait_event(ev)
+                for v in b.values():
+                    for t in batch_tensors(v):
                         t.record_stream(cur)
-        yield idx, b
+            yield idx, b
+    finally:
+        cancelled.set()
+        for thread in threads:
+            thread.join()
 
 
 REMOTE_RANK0 = 100     # 远程采集机上采集进程的编号起点（tools/remote/remote_actors.py），与本机的 0…actors−1 不重叠，随机数种子也就不同
@@ -584,6 +808,744 @@ class Feeder:
         return self.buf.get(timeout=timeout)
 
 
+class PrepCancelled(Exception):
+    """后台组批线程收到停止信号（学习进程退出）时中止收集。"""
+
+
+@dataclass
+class PrepState:
+    """收集 + 组批独占的跨批状态。async_prep 时只有后台组批线程读写它（主线程只读 PreparedBatch 里的快照），所以没有竞争。"""
+    macro_pending: dict = field(default_factory=dict)    # 局外优势跨段计算（决策记录 255）：局编号 → [最后收到的时刻, 各段的局外决策]
+    group_pending: dict = field(default_factory=dict)    # 同种子成组采集（决策记录 267）：种子 → [第一局到的时刻, 组大小, 各局的延后局外轨迹]
+    group_c: float = 0.0       # 同组基线的控制变量系数（逐版滑动平均，从 0 起）
+    got_any: bool = False      # 收到过轨迹没有（之前多等一会，等引擎初始化）
+
+
+@dataclass
+class PreparedBatch:
+    """一批组好的学习数据（collect_and_prep 的结果）：PPO 更新与更新后的记录要用的全部数组与统计快照。
+    new_wp、phi_fresh、ended 由主线程追加进 wp_buf、phi_buf、recent（组批线程不碰共享缓冲）。"""
+    version_ref: int
+    trajs: list
+    ended: list
+    run_items: list
+    n_steps: int
+    dropped: int
+    stale: int
+    n_deferred: int
+    long_kept: int
+    grp_acc: dict
+    lag_split: dict
+    rank_lag: dict
+    cur: dict
+    phi_fresh: list
+    new_wp: list
+    group_c: float
+    n_macro_pending: int
+    n_group_pending: int
+    luck: list
+    fight_end: dict
+    data: Ragged
+    actions: np.ndarray
+    old_logp: np.ndarray
+    beh_logp: np.ndarray
+    adv: np.ndarray
+    ret: np.ndarray
+    macro: np.ndarray
+    fresh: np.ndarray
+    forced: np.ndarray
+    legacy: np.ndarray
+    det: np.ndarray
+    use: np.ndarray
+    adv_n: np.ndarray
+    w_pi: np.ndarray
+    det_used: int
+    N: int
+    dec: np.ndarray
+    multi: np.ndarray
+    macro_eff: dict
+    per_step: dict
+    health_ev: dict
+    t_collect: float
+    t_prep: float
+    # 组批进程（async_prep_proc）才填：主进程不再拿得到整份轨迹，局外入训统计与远程步数在组批进程里算好送回；None 时主线程照原样自己算
+    intake: dict | None = None
+    remote_used: int | None = None
+
+    def release(self) -> None:
+        """组批进程（async_prep_proc）送来的批：解除 /dev/shm 共享内存块的名字并关闭映射。同步、线程组批的批没有共享内存，什么也不做。
+        主线程在这一轮用完（PPO、记录之后）、换下一批之前调用；可重复调用。"""
+        h = self.__dict__.pop("_shm", None)
+        if h is not None:
+            _shm_release(h)
+
+
+def _get_item(src, wait: float, stop: threading.Event | None):
+    """从轨迹来源取一条。stop 为 None 时（同步组批）与原来相同：直接 get(timeout=wait)；
+    给了 stop（后台组批线程）时分小段等，收到停止信号就抛 PrepCancelled，学习进程退出时不会卡在这里。"""
+    if stop is None:
+        return src.get(timeout=wait)
+    deadline = time.time() + wait
+    while True:
+        if stop.is_set():
+            raise PrepCancelled()
+        rem = deadline - time.time()
+        if rem <= 0:
+            raise queue.Empty()
+        try:
+            return src.get(timeout=min(0.5, rem))
+        except queue.Empty:
+            continue
+
+
+def dedup_fix_actions(trajs: list[dict], data: Ragged, actions: np.ndarray, dd: str) -> tuple[np.ndarray, int]:
+    """动作换成同类的代表（rep_actions），只对不可信的轨迹做：标了 dedup_mode == dd 的轨迹（同一去重模式的采集端，actor._DEDUP_MODE）
+    动作已经都是代表候选，重算等价类（整批 np.unique、附加记录排序）是白算，跳过。没有标注（旧采集端）、模式不同、跨段拼接时各段不一致的轨迹
+    仍按原办法换。等价类逐步独立，只对一部分步算与整批算在这些步上逐位相同。返回 (动作 int64, 改了几步)。"""
+    trusted = np.fromiter((t.get("dedup_mode") == dd for t in trajs), bool, len(trajs))
+    if trusted.all():
+        return np.asarray(actions, np.int64), 0
+    on = dedup_rows(data, dd)
+    if trusted.any():
+        on = on & np.repeat(~trusted, np.fromiter((t["len"] for t in trajs), np.int64, len(trajs)))
+    return rep_actions(data, actions, on)
+
+
+def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "off", run_dir: Path | None = None, want_wp: bool = False,
+                     want_fh: bool = False, want_co: bool = False, stop: threading.Event | None = None) -> PreparedBatch:
+    """收集一批轨迹并组好学习数据（优势、目标、拼接、标准化优势、各类标签）。version_ref 为这一批实际入训的版本（判过旧、算落后版本数用）：
+    同步时就是当前版本；async_prep 在第 k 批的 PPO 开始时提交第 k+1 批，传 version + 1。
+    只读写 st 与自己的局部变量，不碰网络、优化器与主线程的缓冲，可以放在后台线程里跑。"""
+    version = version_ref
+    # ---- 收集
+    # 按步判断过旧：只把用太旧权重做出的那几步排除在学习之外，整局照常保留（优势按整局算）。
+    # 以前按开局版本整局丢弃，打得越深的局越容易被丢，学不到 Boss 和后几幕。
+    # 全部过旧的局不参与学习，但结局照样计入统计（ended），统计才不偏向短局。
+    trajs, ended, run_items, n_steps, dropped, stale, n_deferred = [], [], [], 0, 0, 0, 0
+    long_kept = 0       # 超长局里本该判过旧、照样入训的步数（long_keep_steps）
+    grp_acc: dict = {}
+    if cfg.macro_cross_segment:      # 太久等不到最后一段的整局（采集端重启、连接断开）丢掉
+        for g in [g for g, v in st.macro_pending.items() if time.time() - v[0] > cfg.macro_defer_ttl]:
+            del st.macro_pending[g]
+    for g in [g for g, v in st.group_pending.items() if time.time() - v[0] > cfg.group_ttl]:     # 等不齐的组按已到的局放行
+        for d in group_release(st.group_pending.pop(g)[2], version, cfg, grp_acc, st.group_c):
+            trajs.append(d); n_steps += int(d["fresh"].sum()); n_deferred += int(d["fresh"].sum())
+    # 落后版本数的拆分（决策记录 196，只统计）：actor 为送出时采集进程已落后几版（v_send − 该步版本），queue 为送出到收到之间又过了几版
+    # （收到时版本 − v_send，含采集进程在队列满时的阻塞）；按步计数。rank 为各采集进程 [收到步数, 过旧步数, 等待秒数合计（按步）]
+    lag_split = {k: {"actor": np.zeros(LAG_BINS, np.int64), "queue": np.zeros(LAG_BINS, np.int64)} for k in ("local", "remote")}
+    rank_lag: dict[int, list[float]] = {}
+    # 各类练习这一批的 [结束局数, 收到步数, 入训步数, 胜场, 战损合计（战斗练习：血量变化占最大生命，负为掉血）]（决策记录 197，只统计）
+    cur: dict[str, list[float]] = {}
+    phi_fresh = []      # 这一批新到的打分标签：训练打分头之前先打一次分，看它在没见过的局面上的区分能力
+    new_wp = []         # 这一批新到的胜率势能样本（主线程按顺序追加进 wp_buf）
+    t_collect = time.time()
+    while n_steps < cfg.batch_steps:
+        # 刚启动时引擎要一起初始化（v0.111.0 起 192 个引擎同时启动要 60 多秒），收到第一条轨迹之前多等一会
+        wait = 60 if st.got_any else 600
+        try:
+            kind, rank, item = _get_item(src, wait, stop)
+        except queue.Empty:
+            raise RuntimeError(f"{wait} 秒没有收到轨迹，采集进程可能已退出")
+        st.got_any = True
+        if kind == "error":
+            raise RuntimeError(f"采集进程 {rank} 出错：\n{item}")
+        item["remote"] = rank >= REMOTE_RANK0       # 远程采集机（bridge.py）的采集进程编号从 REMOTE_RANK0 起
+        if item["mode"] == MODE_RUN:
+            run_items.append(item)
+        if not item.get("segment"):     # 整局中途送出的段只用来学习，不算一局
+            ended.append(item)
+        if item.get("wp") and want_wp:
+            new_wp.extend(item["wp"])
+        if item.get("phi_label"):
+            phi_fresh.append(item["phi_label"])
+        # 版本差为负（回退之后作废时间线上的轨迹，版本号比现在大）也算过旧（决策记录 196）
+        item["fresh"] = (version - item["vers"] >= 0) & (version - item["vers"] <= cfg.max_policy_lag)
+        if cfg.long_keep_steps and item["len"] >= cfg.long_keep_steps:      # 超长局整份入训，不按过旧丢（用户，2026-11-07）
+            long_kept += int((~item["fresh"] & (version - item["vers"] >= 0)).sum())
+            item["fresh"] = version - item["vers"] >= 0
+        if "v_send" in item:
+            src_k = "remote" if item["remote"] else "local"
+            lag_split[src_k]["actor"] += np.bincount(np.clip(item["v_send"] - item["vers"], 0, LAG_BINS - 1), minlength=LAG_BINS)
+            lag_split[src_k]["queue"][int(np.clip(version - item["v_send"], 0, LAG_BINS - 1))] += item["len"]
+            rl = rank_lag.setdefault(int(rank), [0, 0, 0.0])
+            rl[0] += item["len"]; rl[1] += int(item["len"] - item["fresh"].sum()); rl[2] += item["len"] * (time.time() - item["t_send"])
+        if item["mode"] == MODE_RUN:
+            item["lag"] = version - item["vers"]
+        k = int(item["fresh"].sum()); stale += item["len"] - k
+        if cfg.macro_cross_segment and item["mode"] == MODE_RUN and item.get("gid"):
+            deferred = macro_defer(item, st.macro_pending, version, cfg)
+            if cfg.run_group > 1 and item.get("grp") and not item.get("segment"):
+                seed, gk = item["grp"][0], int(item["grp"][1])
+                ent = st.group_pending.setdefault(seed, [time.time(), gk, []]); ent[2].append(deferred)
+                if len(ent[2]) >= ent[1]:
+                    for d in group_release(st.group_pending.pop(seed)[2], version, cfg, grp_acc, st.group_c):
+                        trajs.append(d); n_steps += int(d["fresh"].sum()); n_deferred += int(d["fresh"].sum())
+            elif deferred is not None:
+                trajs.append(deferred); n_steps += int(deferred["fresh"].sum()); n_deferred += int(deferred["fresh"].sum())
+            k = int(item["fresh"].sum())        # 这一段的局外步已挪走，只剩战斗步按段训练
+        c = cur.setdefault(cur_key(item), [0, 0, 0, 0, 0.0])
+        c[1] += item["len"]; c[2] += k
+        if not item.get("segment"):
+            c[0] += 1; c[3] += int(bool(item.get("win"))); c[4] += float(item.get("hp_delta") or 0.0) if item["mode"] == MODE_COMBAT else 0.0
+        if k == 0:
+            dropped += 1
+            continue
+        trajs.append(item); n_steps += k
+    t_collect = time.time() - t_collect; t_prep = time.time()
+    if grp_acc.get("mm", 0.0) > 0:     # 这一版放行的组估出的最优系数，滑动平均进下一版用
+        st.group_c = 0.9 * st.group_c + 0.1 * float(np.clip(grp_acc["am"] / grp_acc["mm"], 0.0, 1.0))
+
+    # ---- 优势与目标
+    # 强制探索改过的步（actor.explore_choice）：没有这个字段的旧轨迹视为全部未改
+    for t in trajs:
+        if t.get("forced") is None or len(t["forced"]) != t["len"]:
+            t["forced"] = np.zeros(t["len"], bool)
+        # 改选纳入行为分布（决策记录 197）：带 logp_mu 的轨迹，比率用 π_新 / μ，改选的步正常进策略梯度、价值目标用实际回报；
+        # 没有 logp_mu 的（旧代码的采集端）照原来的办法：改选的步不进策略梯度、价值目标取原值。两种都在改选处截断前面的优势
+        t["mu_ok"] = bool(cfg.explore_offpolicy) and t.get("logp_mu") is not None and len(t["logp_mu"]) == t["len"]
+        t["legacy"] = t["forced"] if not t["mu_ok"] else np.zeros(t["len"], bool)
+    # 优势只在局外改选处截断；战斗定向探索改选的战斗步不截断（战斗价值头可靠，截断会让前面的步少看到后果，决策记录 238），combat_explore_cut 时也截断
+    def step_cut(t):        # 优势截断处：强制探索的步；combat_fight_boot 时另加每场战斗打完处（决策记录 270，只对整局）
+        c = t["forced"] if cfg.combat_explore_cut else t["forced"] & t["macro"]
+        if cfg.combat_fight_boot and t["mode"] == MODE_RUN:
+            c = c | fight_cuts(t["ragged"].header, at_map=cfg.combat_fight_boot_map)
+        return c
+    cuts = [None if t.get("deferred") else step_cut(t) for t in trajs]
+    luck = [0, 0.0, 0.0, 0.0, 0.0]     # 运气校正（config.luck_cv）：[步数, Σ运气, Σ运气², Σδ², Σδ'²]
+    advs, rets = zip(*((t["adv"].copy(), t["ret"].copy()) if t.get("deferred") else      # 跨段算好的局外优势（决策记录 255）
+                       gae(t["values"], t["rewards"], cfg.gamma, cfg.lam, c, t.get("boot", 0.0),
+                           t.get("nv") if cfg.luck_cv_apply else None, luck) for t, c in zip(trajs, cuts)))
+    if not cfg.luck_cv_apply:      # 只量不用：照样统计运气有多大，优势不改
+        for t in trajs:
+            if not t.get("deferred") and t.get("nv") is not None:
+                v_ = t["values"]; nx = np.append(v_[1:], t.get("boot", 0.0)); nv_ = t["nv"]
+                if len(nv_) == len(v_) and (m_ := np.isfinite(nv_)).any():
+                    lk = nx[m_] - nv_[m_]; d0 = t["rewards"][m_] + cfg.gamma * nx[m_] - v_[m_]
+                    luck[0] += int(m_.sum()); luck[1] += float(lk.sum()); luck[2] += float((lk * lk).sum())
+                    luck[3] += float((d0 * d0).sum()); luck[4] += float(((d0 - cfg.gamma * lk) ** 2).sum())
+    for t, a_, r_ in zip(trajs, advs, rets):
+        if not t.get("deferred"):
+            gae_macro(t["values"], t["rewards"], t["macro"], cfg.macro_lam, a_, r_, t["forced"], t.get("boot", 0.0))
+        r_[t["legacy"]] = t["values"][t["legacy"]]      # 价值目标取原值：这一步的回报是被改选的动作的，不是策略的（只对旧办法的轨迹）
+    # 战斗收尾落差按幕去均值（愚者决策记录第 8 条）：只动战斗步，局外步的优势已由 gae_macro 改写
+    fight_end = fight_end_center(trajs, advs, rets, cuts, cfg.gamma * cfg.lam) \
+        if cfg.combat_fight_boot and cfg.combat_fight_boot_map and cfg.combat_fight_center else {}
+    data = Ragged.concat([t["ragged"] for t in trajs])
+    actions = np.concatenate([t["actions"] for t in trajs]); old_logp = np.concatenate([t["logp"] for t in trajs])
+    if dd != "off":     # 动作去重：动作若是重复候选（采集端没按同一设置去重时才会有），换成同类的代表，免得新策略的对数概率为 −inf
+        actions, n_fix = dedup_fix_actions(trajs, data, actions, dd)
+        if n_fix:
+            print(f"动作去重：第 {version} 版有 {n_fix} 步的动作是重复候选，已换成代表（采集端的 action_dedup 设置与学习端不一致？）", flush=True)
+    beh_logp = np.concatenate([t["logp_mu"] if t["mu_ok"] else t["logp"] for t in trajs])    # 算比率用的行为概率
+    adv = np.concatenate(advs); ret = np.concatenate(rets)
+    macro = np.concatenate([t["macro"] for t in trajs])
+    fresh = np.concatenate([t["fresh"] for t in trajs])
+    forced = np.concatenate([t["forced"] for t in trajs])
+    legacy = np.concatenate([t["legacy"] for t in trajs])
+    # 照部署方式确定性出手的步（search_collect，sts2rl/actor_search.py）：动作不是策略采样的，不进策略梯度、不参与战斗优势的标准化；回报与价值照常
+    det = np.concatenate([t["det"] if t.get("det") is not None and len(t["det"]) == t["len"] else np.zeros(t["len"], bool) for t in trajs])
+    use = np.flatnonzero(fresh)
+    if cfg.combat_value_frac < 1:       # 只训局外（决策记录 267）：战斗步只抽一部分训价值头与辅助头
+        use = use[macro[use] | (np.random.random(len(use)) < cfg.combat_value_frac)]
+    # 非战斗决策与战斗步的优势尺度不同，分开标准化；策略损失里非战斗决策加权
+    adv_n = np.zeros_like(adv)
+    for grp in (fresh & macro & ~legacy, fresh & ~macro & ~det):
+        if grp.any():
+            adv_n[grp] = (adv[grp] - adv[grp].mean()) / (adv[grp].std() + 1e-8)
+    w_pi = np.where(legacy, 0.0, np.where(macro, 0.0 if cfg.combat_only_pi else cfg.macro_pi_coef, 0.0 if cfg.macro_only_pi else 1.0)).astype(np.float32)   # 旧办法：强制探索的步不进策略梯度
+    w_pi[det] = 0.0
+    det_used = int(det[use].sum())
+    N = len(use)
+    # 局外有效样本（决策记录 197，只统计）：按决策类型 [入训步数, 其中多选, 其中改选, 多选步 |标准化优势| 合计, 多选步 策略权重 × |优势| 合计]
+    dec = data.header[:, 1].astype(np.int64); multi = np.diff(data.cand_off) > 1
+    macro_eff = {}
+    for d in np.unique(dec[fresh & macro]):
+        m = fresh & macro & (dec == d); mm = m & multi
+        macro_eff[DecisionKind(int(d)).name] = [int(m.sum()), int(mm.sum()), int((m & forced).sum()),
+                                                round(float(np.abs(adv_n[mm]).sum()), 1), round(float((w_pi[mm] * np.abs(adv_n[mm])).sum()), 1)]
+    if run_dir is not None and (run_dir / "DUMP").exists():     # 调优用：把这一批学习数据存下来离线测速，存完删掉标记
+        import pickle
+        (run_dir / "DUMP").unlink()
+        with open(run_dir / "batch_dump.pkl", "wb") as f:
+            pickle.dump(data.select(use), f)
+    # ---- 逐步的 PPO 输入与标签（纯 numpy，原来在 PPO 计时里；挪到这里好与上一批的 PPO 重叠）
+    # ppo_olp 为行为概率（算比率），ppo_klp 为策略自己的概率（算 KL，改选的步不计：那是策略本来很少选的动作）
+    # ppo_g：局外学习诊断（决策记录 200，只统计）的分组：多选的局外决策按 决策类型 × 2 + 是否改选，战斗步 DIAG_COMBAT，单选的局外决策 DIAG_SINGLE（不统计）
+    anc = np.concatenate([t["anc"] if t.get("anc") is not None and len(t["anc"]) == t["len"] else np.zeros(t["len"], bool) for t in trajs])
+    diag_g = np.where(macro & multi, np.where(anc, DIAG_ANCIENT + forced, dec * 2 + forced),
+                      np.where(macro, DIAG_SINGLE, np.where(forced, DIAG_COMBAT_F, DIAG_COMBAT))).astype(np.int64)
+    per_step = {"ppo_a": actions, "ppo_olp": beh_logp, "ppo_adv": adv_n, "ppo_ret": ret, "ppo_w": w_pi,
+                "ppo_klp": old_logp, "ppo_klw": (~forced).astype(np.float32), "ppo_g": diag_g}
+    if cfg.model.combat_aux:     # 战斗辅助头的标签（决策记录 261）：旧采集端、跨段的局外轨迹没有，按没有标签算
+        aux_get = lambda t, k, dt: t[k] if t.get(k) is not None and len(t[k]) == t["len"] else np.zeros(t["len"], dt)
+        per_step["aux_m"] = np.concatenate([aux_get(t, "aux_m", bool) for t in trajs]).astype(np.float32) * (~macro)
+        per_step["aux_win"] = np.concatenate([aux_get(t, "aux_win", np.float32) for t in trajs])
+        per_step["aux_hp"] = np.concatenate([aux_get(t, "aux_hp", np.float32) for t in trajs])
+    if want_fh:      # 候选未来读数头的标签：旧采集端、局外步没有，按没有标签算
+        fh_get = lambda t, k, shape, dt: (t[k] if t.get(k) is not None and len(t[k]) == t["len"] else np.zeros((t["len"],) + shape, dt))
+        per_step["fh_m"] = np.concatenate([fh_get(t, "fh_m", (), bool) for t in trajs]).astype(np.float32) * (~macro)
+        per_step["fh_y"] = np.concatenate([fh_get(t, "fh_y", (cfg.model.fh_dims,), np.float32) for t in trajs]).astype(np.float32)
+    if want_co:      # 跳过稳赢战斗的结果头的标签：旧采集端、练习战、跨段的局外轨迹没有，按没有标签算
+        co_get = lambda t, k, shape, dt, fill: (t[k] if t.get(k) is not None and len(t[k]) == t["len"]
+                                                else np.full((t["len"],) + shape, fill, dt))
+        per_step["co_m"] = np.concatenate([co_get(t, "co_m", (), bool, False) for t in trajs]).astype(np.float32)
+        per_step["co_hp"] = np.concatenate([co_get(t, "co_hp", (), np.float32, 0.0) for t in trajs]).astype(np.float32)
+        per_step["co_vid"] = np.concatenate([co_get(t, "co_vid", (CO_POT_SLOTS,), np.int64, 0) for t in trajs]).astype(np.int64)
+        per_step["co_y"] = np.concatenate([co_get(t, "co_y", (CO_POT_SLOTS,), np.float32, -1.0) for t in trajs]).astype(np.float32)
+    # 训练健康统计（决策记录 220，只统计）：这一批开始时的价值对回报的解释方差（分战斗、局外）
+    vals_all = np.concatenate([t["values"] for t in trajs]).astype(np.float64)
+    health_ev = {"combat": explained_variance(vals_all[fresh & ~macro], ret[fresh & ~macro].astype(np.float64)),
+                 "macro": explained_variance(vals_all[fresh & macro & ~legacy], ret[fresh & macro & ~legacy].astype(np.float64))}
+    t_prep = time.time() - t_prep
+    return PreparedBatch(
+        version_ref=version_ref, trajs=trajs, ended=ended, run_items=run_items, n_steps=n_steps, dropped=dropped, stale=stale,
+        n_deferred=n_deferred, long_kept=long_kept, grp_acc=grp_acc, lag_split=lag_split, rank_lag=rank_lag, cur=cur,
+        phi_fresh=phi_fresh, new_wp=new_wp, group_c=st.group_c, n_macro_pending=len(st.macro_pending), n_group_pending=len(st.group_pending),
+        luck=luck, fight_end=fight_end, data=data, actions=actions, old_logp=old_logp, beh_logp=beh_logp, adv=adv, ret=ret, macro=macro,
+        fresh=fresh, forced=forced, legacy=legacy, det=det, use=use, adv_n=adv_n, w_pi=w_pi, det_used=det_used, N=N, dec=dec, multi=multi,
+        macro_eff=macro_eff, per_step=per_step, health_ev=health_ev, t_collect=t_collect, t_prep=t_prep)
+
+
+class PrepPipeline:
+    """1 深的收集 + 组批流水线（config.async_prep）：一个专用后台线程只跑 fn(version_ref, stop)（即 collect_and_prep），
+    主线程在 PPO 开始时 submit 下一批、下一轮开头 result() 取走。同一时刻最多一批在做（req/res 队列容量 1），
+    组批线程出错时异常原样交给主线程的 result() 抛出；close() 置停止信号并等线程退出（收集里每 0.5 秒查一次信号，不会卡住）。"""
+
+    def __init__(self, fn, name: str = "prep"):
+        self.fn, self.stop = fn, threading.Event()
+        self.req: queue.Queue = queue.Queue(maxsize=1); self.res: queue.Queue = queue.Queue(maxsize=1)
+        self.pending = False
+        self.thread = threading.Thread(target=self._run, daemon=True, name=name)
+        self.thread.start()
+
+    def _run(self) -> None:
+        while not self.stop.is_set():
+            try:
+                v = self.req.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if v is None or self.stop.is_set():     # close() 放的结束标记
+                return
+            try:
+                out = (True, self.fn(v, self.stop))
+            except PrepCancelled:
+                return
+            except BaseException as e:      # 交给主线程抛
+                out = (False, e)
+            self.res.put(out)       # 同时最多一批在做，结果队列一定有空位
+            if not out[0]:
+                return
+
+    def submit(self, version_ref: int) -> None:
+        if self.pending:
+            raise RuntimeError("组批流水线只有 1 深：上一批还没取走")
+        if not self.thread.is_alive():
+            raise RuntimeError("组批线程已退出")
+        self.req.put_nowait(version_ref); self.pending = True
+
+    def result(self) -> PreparedBatch:
+        if not self.pending:
+            raise RuntimeError("没有在做的批")
+        while True:
+            try:
+                ok, val = self.res.get(timeout=0.5); break
+            except queue.Empty:
+                if not self.thread.is_alive():
+                    try:
+                        ok, val = self.res.get_nowait(); break
+                    except queue.Empty:
+                        self.pending = False
+                        raise RuntimeError("组批线程意外退出，没有交回结果") from None
+        self.pending = False
+        if not ok:
+            raise val
+        return val
+
+    def close(self, timeout: float = 30.0) -> bool:
+        """停下组批线程；返回线程是否已退出。"""
+        self.stop.set()
+        try:        # 叫醒在等请求的线程，不必等 req.get 的 0.5 秒超时
+            self.req.put_nowait(None)
+        except queue.Full:
+            pass
+        self.thread.join(timeout)
+        return not self.thread.is_alive()
+
+
+# ---------------------------------------------------------------- 组批进程（config.async_prep_proc）
+# 线程组批（async_prep）把收集 + 组批的 15.5 秒全藏到 PPO 后面，但与 PPO 主线程争 GIL，PPO 从 18.3 秒拖到 27.7 秒（Vast 4×4090 run7b）。
+# 这里把 collect_and_prep 挪进单独的进程：大数组（> SHM_MIN_BYTES）整批放进一块 /dev/shm 共享内存，结果队列上只传清单（偏移、形状、类型）
+# 和瘦身后的统计字段，主进程按清单直接建 numpy 视图，不拷贝、不反序列化大数组，也就不再与 PPO 争 GIL。
+
+SHM_MIN_BYTES = 4096        # 不小于这么大的数组放进共享内存，更小的随清单直接序列化
+SHM_ALIGN = 64
+SHM_PREFIX = "sts2prep"     # /dev/shm 里的块名：sts2prep_<主进程 pid>_<流水线序号>_<批序号>
+# 主线程从 trajs 读的逐步数组（value_probe.observe 与 remote_used）与标量字段；其余（ragged、动作、概率……）已拼进 PreparedBatch
+TRAJ_STEP_KEYS = ("values", "vers", "macro", "anc", "fresh")
+TRAJ_FLAG_KEYS = ("remote", "segment", "stuck")
+_pipe_seq = 0
+
+
+class _ShmRef(tuple):
+    """清单里代替大数组的占位：(第几块, 形状, dtype.str)。"""
+    __slots__ = ()
+
+
+def slim_summary(t: dict) -> dict:
+    """ended / run_items 里的一局送回主进程时只留主线程读的东西：去掉逐步数组（ragged、values、rewards、actions、logp、vers、fresh、forced、
+    macro、nv、det、logp_mu……）与胜率势能样本 wp（另在 new_wp 里），vers 只留最后一个（记录里的 lag 用 t["vers"][-1]），
+    phi_label 只留幕（标签本身另在 phi_fresh 里）。其余标量、小字典（choices、cards、bosses……）原样保留，主线程的统计照旧。"""
+    # 键与短字符串值驻留（sys.intern）：各局共用同一个字符串对象，序列化时只写一次、其余是 2 字节的引用（上万局的战斗练习也只有几 MB）
+    out = {(sys.intern(k) if type(k) is str else k): (sys.intern(v) if type(v) is str and len(v) < 64 else v)
+           for k, v in t.items() if k != "wp" and not isinstance(v, (np.ndarray, Ragged))}
+    if isinstance(t.get("vers"), np.ndarray):
+        out["vers"] = np.array(t["vers"][-1:])
+    if t.get("phi_label"):
+        out["phi_label"] = {"act": t["phi_label"]["act"]}
+    return out
+
+
+def slim_traj(t: dict) -> dict:
+    """trajs 里的一局在主进程里的样子：主线程（value_probe.observe、remote_used）读的标量与逐步数组（共享内存里的视图）。"""
+    out = {"len": int(t["len"]), "mode": int(t["mode"]), **{k: bool(t.get(k)) for k in TRAJ_FLAG_KEYS}}
+    for k in ("probe_terminated", "value_probe"):
+        if k in t:
+            out[k] = t[k]
+    for k in TRAJ_STEP_KEYS:
+        v = t.get(k)
+        if isinstance(v, np.ndarray) and len(v) == t["len"]:
+            out[k] = v
+    return out
+
+
+def _encode_trajs(trajs: list[dict]) -> dict:
+    """trajs 按列编码：每列一个数组（各局拼接），稀有字段按局号存字典。比逐局的字典小得多（26 万步约 1.6 万局）。"""
+    n = len(trajs)
+    lens = np.fromiter((t["len"] for t in trajs), np.int64, n)
+    enc = {"len": lens, "mode": np.fromiter((t["mode"] for t in trajs), np.int64, n),
+           **{k: np.fromiter((bool(t.get(k)) for t in trajs), bool, n) for k in TRAJ_FLAG_KEYS},
+           "extra": {i: {k: t[k] for k in ("probe_terminated", "value_probe") if k in t}
+                     for i, t in enumerate(trajs) if "probe_terminated" in t or "value_probe" in t}}
+    for k in TRAJ_STEP_KEYS:
+        has = np.fromiter((isinstance(t.get(k), np.ndarray) and len(t[k]) == t["len"] for t in trajs), bool, n)
+        parts = [t[k] for t, h in zip(trajs, has) if h]
+        enc["step_" + k] = (has, np.concatenate(parts) if parts else np.zeros(0, np.float32))
+    return enc
+
+
+class TrajSummaries:
+    """组批进程送回的 trajs（_encode_trajs）：按需逐局还原成 slim_traj 的字典（逐步数组是共享内存里的视图）。
+    只有 value_probe 打开时才会整份遍历，所以不在取批时就建 1.6 万个字典。"""
+
+    def __init__(self, enc: dict):
+        self.enc = enc
+        self.n = len(enc["len"])
+        self.start = np.concatenate([[0], np.cumsum(enc["len"])]).astype(np.int64)
+        self.step = {}
+        for k in TRAJ_STEP_KEYS:      # 各列里第 i 局的起点（没有这一列的局跳过）
+            has, arr = enc["step_" + k]
+            lens = np.where(has, enc["len"], 0)
+            self.step[k] = (has, np.concatenate([[0], np.cumsum(lens)]).astype(np.int64), arr)
+
+    def __len__(self) -> int:
+        return self.n
+
+    def __getitem__(self, i: int) -> dict:
+        if i < 0:
+            i += self.n
+        if not 0 <= i < self.n:
+            raise IndexError(i)
+        e = self.enc; n_i = int(e["len"][i])
+        out = {"len": n_i, "mode": int(e["mode"][i]), **{k: bool(e[k][i]) for k in TRAJ_FLAG_KEYS}, **e["extra"].get(i, {})}
+        for k in TRAJ_STEP_KEYS:
+            has, off, arr = self.step[k]
+            if has[i]:
+                out[k] = arr[off[i]:off[i] + n_i]
+        return out
+
+    def __iter__(self):
+        return (self[i] for i in range(self.n))
+
+
+def _shm_collect(x, arrs: list, seen: dict | None = None, min_bytes=SHM_MIN_BYTES):
+    """把 x 里不小于 SHM_MIN_BYTES 的数组换成 _ShmRef（Ragged 的各字段、字典逐层），数组本身记进 arrs。列表、元组不展开（都是小东西）。
+    seen（id → arrs 下标）：同一个 ndarray 对象出现在几处（如 actions 与 per_step["ppo_a"]）只记一次、拷一次。只认对象本身（id 相同且 is），
+    不同的数组对象哪怕是同一块内存的视图也各记各的。arrs 一直引用着记下的数组，收集期间 id 不会被别的对象复用。"""
+    if seen is None:
+        seen = {}
+    if isinstance(x, np.ndarray):
+        if x.nbytes >= min_bytes and not x.dtype.hasobject:
+            i = seen.get(id(x))
+            if i is None or arrs[i] is not x:
+                arrs.append(x); i = seen[id(x)] = len(arrs) - 1
+            return _ShmRef((i, x.shape, x.dtype.str))
+        return x
+    if isinstance(x, Ragged):
+        r = Ragged.__new__(Ragged)
+        r.__dict__.update({k: _shm_collect(v, arrs, seen, min_bytes) for k, v in x.__dict__.items()})
+        return r
+    if isinstance(x, dict):
+        return {k: _shm_collect(v, arrs, seen, min_bytes) for k, v in x.items()}
+    if isinstance(x, tuple) and type(x) is tuple:
+        return tuple(_shm_collect(v, arrs, seen, min_bytes) for v in x)
+    return x
+
+
+def _shm_restore(x, buf, offs: list[int], views: dict | None = None):
+    """_shm_collect 的反向：按 _ShmRef 在 buf 上建视图。views（下标 → 视图）让同一块（打包时是同一个数组对象）还原成同一个视图对象。"""
+    if views is None:
+        views = {}
+    if isinstance(x, _ShmRef):
+        i, shape, dt = x
+        v = views.get(i)
+        if v is None:
+            v = views[i] = np.ndarray(shape, np.dtype(dt), buffer=buf, offset=offs[i])
+        return v
+    if isinstance(x, Ragged):
+        r = Ragged.__new__(Ragged)
+        r.__dict__.update({k: _shm_restore(v, buf, offs, views) for k, v in x.__dict__.items()})
+        return r
+    if isinstance(x, dict):
+        return {k: _shm_restore(v, buf, offs, views) for k, v in x.items()}
+    if isinstance(x, tuple) and type(x) is tuple:
+        return tuple(_shm_restore(v, buf, offs, views) for v in x)
+    return x
+
+
+def _shm_unlink_name(name: str) -> bool:
+    """按名字删掉一块共享内存（主进程收尾：组批进程建了块、还没交出就被停下）。返回块是否还在。"""
+    from multiprocessing import shared_memory
+    try:
+        h = shared_memory.SharedMemory(name=name)
+    except FileNotFoundError:
+        return False
+    h.close(); h.unlink()
+    return True
+
+
+def _shm_release(h) -> None:
+    """解除名字（/dev/shm 里立即消失）并放下这块的映射。注意不能 h.close()：numpy 2.x 在共享内存上建的视图只引用 mmap 对象、不占缓冲区导出，
+    close() 会照样 munmap，之后主线程的局部变量（data、actions……）或组批线程再读视图就是段错误（实测）。所以这里只放下句柄自己的引用、关掉
+    文件描述符；mmap 对象由视图引用着，最后一个视图释放时（下一轮局部变量换成新批）由引用计数自动 munmap，物理内存随之归还。"""
+    try:
+        h.unlink()
+    except FileNotFoundError:
+        pass
+    if h._buf is not None:
+        h._buf.release()        # 句柄自己的 memoryview（视图不经过它）
+    h._buf = None; h._mmap = None
+    h.close()       # 只剩关文件描述符
+
+
+def pack_batch(B: PreparedBatch, name: str, min_bytes=SHM_MIN_BYTES) -> tuple[dict, object]:
+    """组批进程里：把一批的大数组拷进一块新建的共享内存，返回 (清单, 共享内存句柄)。清单只含小东西，可直接放进结果队列。
+    trajs 按列编码（_encode_trajs），ended / run_items 瘦身（slim_summary），局外入训统计与远程步数在这里算好（主线程拿不到整份轨迹）。"""
+    runs = [t for t in B.ended if t["mode"] == MODE_RUN and not t.get("start_act")]
+    fields = {k: getattr(B, k) for k in PreparedBatch.__dataclass_fields__}
+    fields["intake"] = intake_stats(B.run_items, runs)
+    fields["remote_used"] = int(sum(int(t["fresh"].sum()) for t in B.trajs if t.get("remote")))
+    fields["ended"] = [slim_summary(t) for t in B.ended]
+    fields["run_items"] = [slim_summary(t) for t in B.run_items]
+    fields["trajs"] = _encode_trajs(B.trajs)
+    return pack_fields(fields, name, min_bytes)
+
+
+def pack_fields(fields, name, min_bytes=1):
+    from multiprocessing import shared_memory
+    arrs: list[np.ndarray] = []; seen: dict = {}
+    packed = {k: _shm_collect(v, arrs, seen, min_bytes) if isinstance(v, (np.ndarray, Ragged, dict)) else v for k, v in fields.items()}
+    offs, total = [], 0
+    for a in arrs:
+        offs.append(total); total += -(-a.nbytes // SHM_ALIGN) * SHM_ALIGN
+    h = None
+    if total:
+        h = shared_memory.SharedMemory(name=name, create=True, size=total)
+        try:
+            for a, o in zip(arrs, offs):
+                dst = np.ndarray(a.nbytes, np.uint8, buffer=h.buf, offset=o)
+                dst[:] = np.ascontiguousarray(a).reshape(-1).view(np.uint8)
+                del dst      # 不留视图，组批进程这边才关得掉映射
+        except BaseException:
+            h.close(); h.unlink()
+            raise
+    return {"shm": h.name if h is not None else None, "size": total, "offs": offs, "fields": packed}, h
+
+
+def unpack_batch(meta: dict, *, keep_manifest=False) -> PreparedBatch:
+    """主进程里：按清单在共享内存上建视图（不拷贝），还原成 PreparedBatch；用完调 B.release()。"""
+    from multiprocessing import shared_memory
+    h = shared_memory.SharedMemory(name=meta["shm"]) if meta["shm"] else None
+    buf = h.buf if h is not None else None
+    try:
+        views: dict = {}
+        f = {k: _shm_restore(v, buf, meta["offs"], views) for k, v in meta["fields"].items()}
+        f["trajs"] = TrajSummaries(f["trajs"])
+        B = PreparedBatch(**f)
+    except BaseException:
+        if h is not None:
+            del buf; _shm_release(h)
+        raise
+    if h is not None:
+        if keep_manifest:
+            B._manifest = {**meta, "fields": {k: meta["fields"][k] for k in ("data", "per_step", "use")}}
+        B._shm = h
+    return B
+
+
+def _prep_proc_main(src, cfg, kw: dict, req, res, stop, prefetch_items: int, tag: str, fn, ready=None) -> None:
+    """组批进程的主函数：等主进程的请求 (批序号, version_ref)，跑 fn（默认 collect_and_prep）、打包进共享内存，把清单放进结果队列。
+    出错时把异常（能序列化就原样，否则只带调用栈文字）交回主进程后退出；收到停止信号（stop 或 SIGTERM）就在下一次查信号时退出。"""
+    import traceback
+    import pickle
+    signal.signal(signal.SIGINT, signal.SIG_IGN)       # Ctrl-C 由主进程处理（它会通知这里停下）
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    if ready is not None:
+        ready.set()     # 信号处理已装好（启动、导入 torch 要一两秒，这之前收到 SIGTERM 按默认处理直接结束）
+    set_dedup(kw.get("dd", "off"))
+    st = PrepState()
+    feeder = Feeder(src, prefetch_items) if prefetch_items > 0 else None
+    fn = fn or collect_and_prep
+    try:
+        while not stop.is_set():
+            try:
+                msg = req.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if msg is None or stop.is_set():
+                return
+            seq, version_ref = msg
+            h = None
+            try:
+                B = fn(st, feeder or src, version_ref, cfg, stop=stop, **kw)
+                if isinstance(B, PreparedBatch):
+                    meta, h = pack_batch(B, f"{tag}_{seq}", 1 if "," in cfg.learner_device else SHM_MIN_BYTES)
+                    del B
+                    out = ("ok", seq, meta)
+                else:
+                    out = ("val", seq, B)
+            except PrepCancelled:
+                return
+            except BaseException as e:
+                tb = traceback.format_exc()
+                try:
+                    pickle.loads(pickle.dumps(e)); exc = e
+                except Exception:
+                    exc = None
+                if h is not None:
+                    h.close(); h.unlink(); h = None
+                res.put(pickle.dumps(("err", seq, exc, tb), protocol=5))
+                return
+            if h is not None:
+                h.close()       # 组批进程这边不再要这块；名字留着，由主进程取走后解除（主进程退出时没取走的由 close() 删）
+            try:        # 自己先序列化：队列的后台线程序列化失败只会打印，主进程就一直等下去了
+                raw = pickle.dumps(out, protocol=5)
+            except BaseException:
+                if h is not None:
+                    _shm_unlink_name(h.name)
+                res.put(pickle.dumps(("err", seq, None, traceback.format_exc()), protocol=5))
+                return
+            res.put(raw)
+    finally:
+        if feeder is not None:
+            feeder.stop.set()
+
+
+class PrepProcessPipeline:
+    """1 深的收集 + 组批流水线，组批在单独的进程里（config.async_prep_proc）。接口与 PrepPipeline 相同（submit / result / pending / close），
+    result() 交回的 PreparedBatch 的大数组是共享内存上的视图：主线程用完这一批（PPO 与记录之后、换下一批之前）要调 B.release()。
+    src 为采集队列（multiprocessing 队列，或可序列化的替身）；prefetch_items > 0 时组批进程里另开取数线程（Feeder）。
+    双机协同（bridge_port）要在主进程里放远程轨迹，不能和组批进程一起用（train.main 里直接报错）。"""
+
+    def __init__(self, src, cfg, *, dd: str = "off", run_dir: Path | None = None, want_wp: bool = False, want_fh: bool = False,
+                 want_co: bool = False, prefetch_items: int = 0, ctx=None, fn=None, name: str = "prep-proc"):
+        global _pipe_seq
+        _pipe_seq += 1
+        ctx = ctx or mp.get_context("spawn")
+        self.keep_manifest = "," in cfg.learner_device
+        self.tag = f"{SHM_PREFIX}_{os.getpid()}_{_pipe_seq}"
+        self.stop = ctx.Event(); self.ready = ctx.Event(); self.req = ctx.Queue(); self.res = ctx.Queue()
+        self.pending = False; self.n_sub = 0; self.n_got = 0; self.closed = False; self.last_payload_bytes = 0
+        kw = dict(dd=dd, run_dir=run_dir, want_wp=want_wp, want_fh=want_fh, want_co=want_co)
+        self.proc = ctx.Process(target=_prep_proc_main, args=(src, cfg, kw, self.req, self.res, self.stop, prefetch_items, self.tag, fn, self.ready),
+                                daemon=True, name=name)
+        self.proc.start()
+
+    def submit(self, version_ref: int) -> None:
+        if self.pending:
+            raise RuntimeError("组批流水线只有 1 深：上一批还没取走")
+        if self.closed or not self.proc.is_alive():
+            raise RuntimeError("组批进程已退出")
+        self.req.put((self.n_sub, version_ref)); self.n_sub += 1; self.pending = True
+
+    def _get(self):
+        while True:
+            try:
+                return self._load(self.res.get(timeout=0.5))
+            except queue.Empty:
+                if not self.proc.is_alive():
+                    try:
+                        return self._load(self.res.get(timeout=1.0))     # 退出前放进去的还在管道里
+                    except queue.Empty:
+                        self.pending = False
+                        raise RuntimeError(f"组批进程意外退出（退出码 {self.proc.exitcode}），没有交回结果") from None
+
+    def _load(self, raw: bytes):
+        self.last_payload_bytes = len(raw)      # 结果队列上实际传的字节数（测试与排查用）
+        import pickle
+        return pickle.loads(raw)
+
+    def result(self):
+        if not self.pending:
+            raise RuntimeError("没有在做的批")
+        msg = self._get()
+        self.pending = False; self.n_got += 1
+        if msg[0] == "err":
+            _, _, exc, tb = msg
+            if exc is None:
+                raise RuntimeError(f"组批进程出错：\n{tb}")
+            exc.add_note(f"（组批进程里的调用栈）\n{tb}")
+            raise exc
+        if msg[0] == "val":
+            return msg[2]
+        return unpack_batch(msg[2], keep_manifest=self.keep_manifest)
+
+    def _drain(self) -> None:
+        """取走结果队列里没人要的结果，删掉它们的共享内存块。"""
+        while True:
+            try:
+                msg = self._load(self.res.get_nowait())
+            except (queue.Empty, OSError, ValueError, EOFError):
+                return
+            if msg[0] == "ok" and msg[2]["shm"]:
+                _shm_unlink_name(msg[2]["shm"])
+
+    def close(self, timeout: float = 30.0) -> bool:
+        """停下组批进程并清掉没取走的共享内存块；返回组批进程是否在 timeout 内自己退出（没退出就强行结束）。"""
+        if self.closed:
+            return True
+        self.closed = True
+        self.stop.set()
+        try:
+            self.req.put_nowait(None)
+        except Exception:
+            pass
+        deadline = time.time() + timeout
+        while self.proc.is_alive() and time.time() < deadline:
+            self._drain()       # 组批进程退出前要把结果队列里的东西写完；这边边等边取，免得它卡在写管道上
+            self.proc.join(0.1)
+        ok = not self.proc.is_alive()
+        if not ok:
+            self.proc.terminate(); self.proc.join(5)
+            if self.proc.is_alive():
+                self.proc.kill(); self.proc.join(5)
+        self._drain()
+        for seq in range(self.n_got, self.n_sub):       # 建了块、还没交出就被停下的（强行结束时），按名字删
+            _shm_unlink_name(f"{self.tag}_{seq}")
+        for q in (self.req, self.res):
+            q.close(); q.cancel_join_thread()
+        return ok
+
+
 PHI_BINS = 20
 
 
@@ -604,7 +1566,8 @@ def phi_update(net, opt, items: list[dict], cfg, device):
         model = net
     l_phi = F.binary_cross_entropy_with_logits(z, y)
     opt.zero_grad(set_to_none=True); (cfg.phi_coef * l_phi).backward()
-    skip = int(guarded_step(model, opt, cfg.max_grad_norm).item())
+    bad = guarded_step(model, opt, cfg.max_grad_norm)
+    skip = int(guarded_step.last_bad_host if guarded_step.last_bad_host is not None else bad.item())
     return z, y, l_phi, skip
 
 
@@ -625,8 +1588,19 @@ def phi_holdout(net, items: list[dict], device) -> list[list]:
     return out
 
 
-def main(argv=None):
-    cfg = TrainConfig.from_args(argv)
+def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
+    if cfg is None:
+        cfg = TrainConfig.from_args(argv)
+        if "," in cfg.learner_device:
+            from .ddp import launch, learner_devices
+            if not (cfg.grad_decomp or cfg.search_kl_coef):
+                return launch(cfg)
+            cfg.learner_device = str(learner_devices(cfg.learner_device)[0])
+            print(f"grad_decomp/search_kl uses one learner on {cfg.learner_device}", flush=True)
+        device = torch.device(cfg.learner_device)
+    distributed = pipe is not None
+    if distributed:
+        from . import ddp
     if cfg.value_probe and (cfg.value_probe_every < 1 or cfg.value_probe_grad_every < 1 or cfg.value_probe_samples < 1
                             or not 0 <= cfg.value_probe_episode_frac <= 1 or cfg.value_probe_max_gb <= 0):
         raise SystemExit("价值诊断的频率、样本数、空间上限须为正，整局抽样比例须在 [0,1]")
@@ -634,33 +1608,54 @@ def main(argv=None):
         raise SystemExit("combat_explore 要求 explore_offpolicy 为开（改选的步要按行为分布 μ 算比率，决策记录 238）")
     if format_for(cfg.character) >= 20 and cfg.model.n_zones < 19:
         raise SystemExit(f"{cfg.character} 的帧是观测格式 {format_for(cfg.character)}，已知牌堆顶在区域 16–18：model.n_zones 要不小于 19（现在 {cfg.model.n_zones}）")
+    # 动作去重（config.action_dedup）：本进程（PPO、PPG、搜索 KL、蒸馏、价值诊断）的组批都按这个模式；采集进程、评测进程各自按同一份配置设
+    dd = set_dedup(dedup_mode(cfg.action_dedup, cfg.action_dedup_scope))
+    if dd != "off":
+        print(f"动作去重：打开（范围 {dd}），重复候选不进候选打分、概率为 0", flush=True)
     # kill（SIGTERM）时走 finally：通知采集进程退出并保存检查点
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    complete_version = False
+    terminate_pending = False
+
+    def terminate(*_):
+        nonlocal terminate_pending
+        if complete_version:
+            raise SystemExit(0)
+        terminate_pending = True
+
+    if distributed:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN if rank else terminate)
+    else:
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     run_dir = Path(cfg.run_dir); run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "config.json").write_text(json.dumps(cfg.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+    if rank == 0:
+        (run_dir / "config.json").write_text(json.dumps(cfg.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
     torch.manual_seed(cfg.seed); torch.set_num_threads(cfg.learner_threads); use_tf32()
-    device = torch.device(cfg.learner_device)
     net = PolicyValueNet(cfg.model).to(device)
     net.fast = cfg.learner_fast and device.type == "cuda"
     # PPO 小批循环里的前向（learner_compile 时编译；参数与 net 共用，存检查点、牌组打分仍走 net）
     # forward_all 多给分类价值头、辅助头的输出（决策记录 261）
+    if cfg.learner_compile and device.type == "cuda" and hasattr(torch._dynamo.config, "recompile_limit"):
+        torch._dynamo.config.recompile_limit = 32
     fwd = torch.compile(net.forward_all, dynamic=True) if cfg.learner_compile and device.type == "cuda" else net.forward_all
     teacher = None      # 战斗锚定（决策记录 267）：冻结的老师网络，只做前向
     if cfg.combat_anchor_coef > 0:
         if not cfg.combat_anchor_ckpt:
             raise SystemExit("combat_anchor_coef > 0 要给 combat_anchor_ckpt")
-        if not Path(cfg.combat_anchor_ckpt).exists() and (run_dir / "latest.pt").exists():
+        if rank == 0 and not Path(cfg.combat_anchor_ckpt).exists() and (run_dir / "latest.pt").exists():
             # 第一次打开时把续训的检查点存成老师（就是上线那一刻的网络）；之后重启沿用这份，不再覆盖
             shutil.copyfile(run_dir / "latest.pt", cfg.combat_anchor_ckpt)
             print(f"战斗锚定：老师文件不存在，已把 {run_dir / 'latest.pt'} 存成 {cfg.combat_anchor_ckpt}", flush=True)
+        if distributed:
+            ddp.dist.barrier()
         if not Path(cfg.combat_anchor_ckpt).exists():
             raise SystemExit(f"combat_anchor_ckpt 不存在：{cfg.combat_anchor_ckpt}")
         tb = torch.load(cfg.combat_anchor_ckpt, map_location="cpu", weights_only=False)
-        teacher = PolicyValueNet(cfg.model).to(device).eval()
-        load_state(teacher, tb["state"]); teacher.fast = net.fast
+        teacher = build_teacher(tb, cfg.model, device)
+        teacher.fast = net.fast
         for q in teacher.parameters():
             q.requires_grad_(False)
-        print(f"战斗锚定：老师为 {cfg.combat_anchor_ckpt}（第 {tb.get('version')} 版），系数 {cfg.combat_anchor_coef}", flush=True)
+        print(f"战斗锚定：老师为 {cfg.combat_anchor_ckpt}（第 {tb.get('version')} 版），系数 {cfg.combat_anchor_coef}"
+              f"（老师架构 unified_cand={teacher.cfg.unified_cand}、cand_attn={teacher.cfg.cand_attn}；学生 unified_cand={cfg.model.unified_cand}、cand_attn={cfg.model.cand_attn}）", flush=True)
         del tb
     skl = None      # 搜索标签的 KL 辅助损失（2026-11-17 训练中用搜索的试点，sts2rl/search_kl.py）；默认关
     skl_compiled = [cfg.search_kl_compiled]     # 标签批的前向走编译的 fwd（出错时改成 False，退回 net.forward_all）
@@ -669,7 +1664,8 @@ def main(argv=None):
             raise SystemExit("search_kl_coef > 0 要给 search_kl_dir")
         from .search_kl import SearchKL
         skl = SearchKL(cfg.search_kl_dir, cfg.search_kl_batch, cfg.search_kl_buffer, cfg.search_kl_max_age, cfg.search_kl_min,
-                       packed=net.fast, device=device, seed=cfg.seed)
+                       packed=net.fast, device=device, seed=cfg.seed, cand_attn=cfg.model.cand_attn,
+                       unified_cand=cfg.model.unified_cand, **batch_needs(cfg.model))     # 标签批只有学生读
         print(f"搜索 KL：标签目录 {cfg.search_kl_dir}，系数 {cfg.search_kl_coef}，每小批 {cfg.search_kl_batch} 个，缓冲 {cfg.search_kl_buffer}，"
               f"最长 {cfg.search_kl_max_age} 版，至少 {cfg.search_kl_min} 个才加", flush=True)
     # 后来新增的头各自一个参数组，按新增顺序排在后面：旧检查点的优化器状态只有前几组，缺的组从零开始
@@ -720,17 +1716,22 @@ def main(argv=None):
     v29_params = [p for m in (net.feat_v29, net.cand_v29) for p in m.parameters()] if cfg.model.obs_v29 else []
     # 候选未来读数头（愚者决策记录第 25 条，model.future_head）：单独的 Adam（fh_opt，见下），不进主优化器、免调度与 Muon，单独裁剪
     fh_params = [p for m in (net.fh_pred, net.fh_res) for p in m.parameters()] if cfg.model.future_head else []
-    new_ids |= {id(p) for p in hl_params + aux_params + att_params + orc_params + v26_params + v27_params + rcy_params + v29_params + fh_params}
+    # 候选之间的注意力头（model.cand_attn，2026-12-03）：可开关组，排在 v29 之后；不交给 Muon（muon.select 排除 ca_）
+    ca_params = [p for n, p in net.named_parameters() if n.startswith("ca_")] if cfg.model.cand_attn else []
+    # 架构 1（model.unified_cand）的 uc_ 各层：可开关组，排在 ca 之后（续训时新开的组从零开始，旧检查点的组照常对齐）；
+    # uc_in 的权重（二维、两维都不小于 64 时）另由 Muon 管（muon.select 不排除 uc_），uc_type_emb / uc_mult_emb 是一维，走 Adam
+    uc_params = [p for n, p in net.named_parameters() if n.startswith("uc_")] if cfg.model.unified_cand else []
+    new_ids |= {id(p) for p in hl_params + aux_params + att_params + orc_params + v26_params + v27_params + rcy_params + v29_params + fh_params + ca_params + uc_params}
     own_clip = [g for g in (hl_params, aux_params) if g] if cfg.head_own_clip else None
     if fh_params:
         own_clip = (own_clip or []) + [fh_params]
     main_params = [p for p in net.parameters() if id(p) not in new_ids]
     groups[0] = main_params
-    groups += [g for g in (hl_params, aux_params, att_params, orc_params, v26_params, v27_params, rcy_params, v29_params) if g]
+    groups += [g for g in (hl_params, aux_params, att_params, orc_params, v26_params, v27_params, rcy_params, v29_params, ca_params, uc_params) if g]
     # 显卡上用融合实现（一次内核更新全部参数，结果与逐个张量的实现等价；2026-10-26 起，原来优化器步骤约占学习进程 6%）
     opt = torch.optim.Adam([{"params": g} for g in groups], lr=cfg.lr, eps=1e-5, fused=device.type == "cuda")
     # 打分头独立（cfg.phi_detach，决策记录 179）：只训练打分头自己的参数，用它自己的优化器（状态不存进检查点，重启后从零开始）
-    opt_phi = torch.optim.Adam(phi_params, lr=cfg.lr, eps=1e-5, fused=device.type == "cuda") if cfg.phi_detach else None
+    opt_phi = torch.optim.Adam(phi_params, lr=cfg.lr, eps=1e-5, fused=device.type == "cuda") if cfg.phi_detach and rank == 0 else None
     version, progress, total_steps, phi_steps = 0, cfg.progress_init, 0, 0
     # 专项日程（决策记录 287）：价值一侧的参数（只训价值时只更新它们）与做权重衰减的参数（二维及以上）
     VALUE_SIDE = ("value_mlp", "value_mlp_m", "value_hl", "value_hl_m", "value_aux", "priv_proj", "priv_enc", "priv_roll", "phi_mlp",
@@ -790,34 +1791,10 @@ def main(argv=None):
                 net.kind_emb.weight[int(TokenKind.COMBAT_STAT)].zero_()
             print("观测格式升到版本 11：记录类型 15 的嵌入行已清零", flush=True)
         if "opt" in blob:
-            sd = blob["opt"]
-            # 排在最后的几组可开关的参数（整局预生成内容 fut、分类价值头 hl、战斗辅助头 aux；决策记录 259、261）：检查点与现在开关不同时，
-            # 按名字把检查点的组对到现在的组上，关掉的组连同状态去掉，新开的组从零开始（下面补组），参数编号按新顺序重排
             om = (blob.get("config") or {}).get("model") or {}
-            old_x = [n for n, k in (("fut", "future_content"), ("hl", "value_hl"), ("aux", "combat_aux"), ("att", "macro_attend"), ("orc", "oracle"), ("v26", "obs_v26"), ("v27", "obs_v27"), ("rcy", "recycle"), ("v29", "obs_v29")) if om.get(k)]
-            new_x = [n for n, on in (("fut", bool(fut_params)), ("hl", bool(hl_params)), ("aux", bool(aux_params)), ("att", bool(att_params)), ("orc", bool(orc_params)), ("v26", bool(v26_params)), ("v27", bool(v27_params)), ("rcy", bool(rcy_params)), ("v29", bool(v29_params))) if on]
-            nb = len(sd["param_groups"]) - len(old_x)
-            if old_x != new_x and nb == len(groups) - len(new_x):
-                names = [f"b{i}" for i in range(nb)] + old_x
-                byname = dict(zip(names, sd["param_groups"]))
-                pgs, state, nid = [], {}, 0
-                for n in [f"b{i}" for i in range(nb)] + [x for x in new_x if x in byname]:
-                    g = dict(byname[n]); ids = []
-                    for pid in g["params"]:
-                        if pid in sd["state"]:
-                            state[nid] = sd["state"][pid]
-                        ids.append(nid); nid += 1
-                    g["params"] = ids; pgs.append(g)
-                sd = {"state": state, "param_groups": pgs}
-                print(f"可开关参数组 {old_x} → {new_x}：优化器状态按名字对齐（去掉 {[x for x in old_x if x not in new_x]}）", flush=True)
-                # 新开的组若排在保留的组之前，要等补组后按新顺序排：只有 new_x 里新开的都排在保留的之后时才能直接补在末尾
-                kept = [x for x in new_x if x in byname]
-                if new_x[:len(kept)] != kept:
-                    raise SystemExit(f"可开关参数组的新顺序 {new_x} 不能在保留的 {kept} 之后直接补齐，需要手工迁移优化器状态")
-            while len(sd["param_groups"]) < len(groups):
-                g = dict(sd["param_groups"][0]); n0 = sum(len(x["params"]) for x in sd["param_groups"])
-                g["params"] = list(range(n0, n0 + len(groups[len(sd["param_groups"])])))
-                sd["param_groups"].append(g)
+            old_x = switch_groups_of(om)
+            new_x = switch_groups_of(cfg.model.__dict__)
+            sd = align_opt_groups(blob["opt"], old_x, new_x, [len(g) for g in groups])
             opt.load_state_dict(sd)
             # 参数比检查点里的宽（内容先验追加了特征列，决策记录 180）：Adam 的一、二阶矩按新形状补 0；
             # 换了游戏版本时内容先验的列按特征名对齐（cn_remap，v0.113.0 起）
@@ -846,16 +1823,30 @@ def main(argv=None):
         version, progress, total_steps = blob["version"], blob["progress"], blob["total_steps"]
         phi_steps = blob.get("phi_steps", 0)
         print(f"从检查点继续：版本 {version}，进度 {progress:.2f}，已用 {total_steps} 步，打分头已训练 {phi_steps} 步", flush=True)
+    if distributed:
+        ddp.check_layout(net, own_clip)
+        ddp.broadcast_module(net)
+        if teacher is not None:
+            ddp.broadcast_module(teacher)
     # Muon（储君决策记录第 25 条）：隐藏层的二维权重改由 Muon 更新，挂在 opt.muon 上（guarded_step 先走它）；
     # 检查点里有 muon 就接着它的动量，否则（刚从 Adam 切过来）接着 Adam 的一阶矩
     # 免调度 Adam（cfg.sf_adam，2026-11-15）：Adam 那部分参数换成免调度更新（模型参数里存 y，平均点 x 只在导出时算），Muon 不变；
     # 检查点里有 opt_sf 就接着它，否则从当前的 Adam 切过来（z 从当前参数起，二阶矩接着 Adam 的）
     if cfg.sf_adam:
+        sf_state = blob.get("opt_sf") if ckpt.exists() else None
+        if sf_state:        # 可开关参数组与检查点不同时（如新开 cand_attn）免调度状态同样按名字对齐，新开的组从零开始（自己的 k、平均权重）
+            sf_state = align_opt_groups(sf_state, switch_groups_of((blob.get("config") or {}).get("model") or {}), switch_groups_of(cfg.model.__dict__),
+                                        [len(g) for g in groups], fresh={"k": 0, "weight_sum": 0.0, "lr_max": -1.0}, tag="免调度 Adam")
         opt, sf_msg = AdamScheduleFree.from_adam(opt, lr=cfg.sf_lr or cfg.lr, betas=(cfg.sf_beta1, cfg.sf_beta2), warmup_steps=cfg.sf_warmup,
-                                                 r=cfg.sf_r, weight_lr_power=cfg.sf_power, sf_state=blob.get("opt_sf") if ckpt.exists() else None,
+                                                 r=cfg.sf_r, weight_lr_power=cfg.sf_power, sf_state=sf_state,
                                                  exclude={id(p) for _, p, _ in muon_select(net)} if cfg.optimizer == "muon" else None)
         print(f"免调度 Adam（Adam 部分，Muon 不变）：学习率 {cfg.sf_lr or cfg.lr}，β {cfg.sf_beta1} / {cfg.sf_beta2}，预热 {cfg.sf_warmup} 步，"
               f"平均权重 lr_max^{cfg.sf_power}·k^{cfg.sf_r}；{sf_msg}", flush=True)
+    ca_group = next((pg for pg in opt.param_groups if any(q is ca_params[0] for q in pg["params"])), None) if ca_params else None     # uc 组排在它后面
+    if ca_group is not None and cfg.ca_lr_mult != 1.0:
+        base_lr = (cfg.sf_lr or cfg.lr) if cfg.sf_adam else cfg.lr
+        ca_group["lr"] = base_lr * cfg.ca_lr_mult
+        print(f"候选注意力头学习率倍数：ca_lr_mult={cfg.ca_lr_mult}（lr={ca_group['lr']}，主组 lr={base_lr}）", flush=True)
     muon = None
     if cfg.optimizer == "muon":
         muon = Muon(muon_select(net), cfg.muon_lr or cfg.lr, cfg.muon_momentum, cfg.muon_nesterov, cfg.muon_ns_steps,
@@ -885,7 +1876,7 @@ def main(argv=None):
     # 随权重发给采集进程；采集进程按 Φ = wp_coef × 预测通关概率 给整局做势能塑形。检查点里有就接着练，否则从离线模型（wp_init）开始
     # 样本缓冲用定长的环形列表：随机抽样要按下标取，双端队列按下标取是线性的（30 万条时一次更新多花约 0.3 秒）
     wp_net, wp_opt, wp_steps, wp_rounds, wp_buf, wp_pos, wp_loss = None, None, 0, 0, [], 0, None
-    if cfg.wp_shaping > 0:
+    if rank == 0 and cfg.wp_shaping > 0:
         wb = blob.get("winprob") if ckpt.exists() else None
         init = wb or (torch.load(os.path.expanduser(cfg.wp_init), map_location="cpu") if cfg.wp_init and os.path.exists(os.path.expanduser(cfg.wp_init)) else None)
         wp_net = wpo.build((init or {}).get("args")).to(device)
@@ -919,7 +1910,7 @@ def main(argv=None):
     # 跳过稳赢战斗的结果头（config.co_heads，model.CombatOutcomeHeads）：单独的模块与 Adam，读主干的 detach 副本，不影响策略与价值的学习；
     # 随检查点保存（co、co_opt）、随权重文件发给采集进程（co_state）。检查点里没有时用 co_init 的头作初值（tools/combat_model.py 训好的冻结主干模型）
     co = co_opt = None
-    if cfg.co_heads:
+    if rank == 0 and cfg.co_heads:
         co = CombatOutcomeHeads(cfg.model.d).to(device)
         co_opt = torch.optim.Adam(co.parameters(), lr=cfg.co_lr)
         cblob = blob if ckpt.exists() else None
@@ -936,7 +1927,8 @@ def main(argv=None):
             print("结果头：从随机初值起", flush=True)
     co_extra = lambda: {"co_state": {k: v.detach().cpu() for k, v in co.state_dict().items()}} if co is not None else {}
     # 候选未来读数头（愚者决策记录第 25 条）：单独的 Adam；读数各维的滑动标准差（归一化损失用）随检查点保存
-    fh_opt = torch.optim.Adam(fh_params, lr=cfg.fh_lr) if fh_params else None
+    # 显卡上用融合实现：非有限值的小批靠 found_inf 跳过，不让主机每步等显卡（skip_step）
+    fh_opt = torch.optim.Adam(fh_params, lr=cfg.fh_lr, fused=device.type == "cuda") if fh_params else None
     fh_sd = torch.ones(cfg.model.fh_dims, device=device) if fh_params else None
     if fh_opt is not None and ckpt.exists() and blob.get("fh_opt"):
         fh_opt.load_state_dict(blob["fh_opt"])
@@ -961,253 +1953,160 @@ def main(argv=None):
     hl_ratio = None
     if cfg.model.value_hl:
         print(f"分类价值头：第 {version} 版换用比例 {float(net.hl_beta):.3f}（第 {cfg.hl_start} 版起，均方误差之比不超过 {cfg.hl_gate} 时每版加 1/{cfg.hl_ramp}）", flush=True)
-    publish(net, weights_path, version, progress, shaping(), pub_extra())
+    if distributed:
+        sync = ddp.FlatGradSync(net.parameters())
+    if rank == 0:
+        publish(net, weights_path, version, progress, shaping(), pub_extra())
 
-    ctx = mp.get_context("spawn")
-    # 反压：队列按“约 1.5 批”的轨迹数设上限（战斗平均约 16 步）；学习跟不上时采集进程阻塞，而不是产生过旧的数据
-    # 双机协同时本机轨迹要过两级队列（这里与取数线程的缓冲），远程的只过缓冲一级，本机的因此排得更久、更容易过旧（决策记录 196、197）：
-    # local_queue_items 给出时这一级只留这么多条，本机轨迹基本只在缓冲里排队
-    q_items = max(64, int(cfg.queue_steps * cfg.batch_steps / cfg.queue_item_steps))
-    out_q = ctx.Queue(maxsize=cfg.local_queue_items if cfg.bridge_port and cfg.local_queue_items else q_items); stop = ctx.Event()
-    actors = [ctx.Process(target=run_actor, args=(r, cfg, str(weights_path), out_q, stop), daemon=True) for r in range(cfg.actors)]
-    if cfg.eval_runs > 0 and cfg.eval_envs > 0:
-        # 评测进程要开自己的工作进程，所以不能是守护进程；它在本进程退出后自行退出（退出时也会被强制结束）
-        actors.append(ctx.Process(target=run_evaluator, args=(cfg, str(weights_path), str(run_dir), stop), daemon=False))
-    for p in actors:
-        p.start()
-    feeder = Feeder(out_q, int(cfg.prefetch_steps * cfg.batch_steps / cfg.queue_item_steps)) if cfg.prefetch_steps > 0 else None
-    bridge = None
-    if cfg.bridge_port:
-        # 双机协同：远程采集机的轨迹直接放进取数线程的本地缓冲（与本机采集进程的轨迹同等对待；缓冲满了就阻塞，对端被 TCP 反压挡住）
-        from .bridge import BridgeServer, load_token
-        if feeder is None:
-            feeder = Feeder(out_q, q_items)
-        bridge = BridgeServer(cfg.bridge_bind, cfg.bridge_port, load_token(cfg.bridge_token_file), feeder.buf.put, weights_path)
-        bridge.set_version(version)
-        print(f"双机协同：在 {cfg.bridge_bind}:{cfg.bridge_port} 等远程采集机", flush=True)
-    sampler_stop = threading.Event(); start_sampler(run_dir, sampler_stop)
-    from .value_probe import LearnerProbe
-    value_probe = LearnerProbe(cfg) if cfg.value_probe else None
-    started_at = time.time()
-    try:   # 续训时沿用第一次开训的时间，看板上的“已训练时长”不因重启归零
-        started_at = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))["started_at"]
-    except Exception:
-        pass
-    log = open(run_dir / "log.jsonl", "a", encoding="utf-8")
-    recent = deque(maxlen=400)
-    label_stats = LabelStats(cfg.run_dir)
-    distill = DistillBuffer(cfg) if cfg.distill_on else None
-    phi_buf: deque = deque(maxlen=cfg.phi_buffer)      # 牌组打分的标签：(局面视图, 幕, 成绩)
-    ppg_buf: list = []              # 阶段式策略梯度（决策记录 266）存下的最近几版局面
-    macro_pending: dict = {}        # 局外优势跨段计算（决策记录 255）：局编号 → [最后收到的时刻, 各段的局外决策]
-    group_pending: dict = {}        # 同种子成组采集（决策记录 267）：种子 → [第一局到的时刻, 组大小, 各局的延后局外轨迹（没有局外步为 None）]
-    group_c = 0.0                   # 同组基线的控制变量系数（逐版滑动平均，从 0 起：先不加噪声，等估出来再用）
-    if cfg.combat_anchor_rows not in ("combat", "macro", "all"):
-        raise SystemExit(f"combat_anchor_rows 只能是 combat / macro / all（现在是 {cfg.combat_anchor_rows!r}）")
-    if cfg.macro_seg_adv and not cfg.macro_cross_segment:
-        raise SystemExit("macro_seg_adv 要求 macro_cross_segment（局外步仍要等整局、按组放行，决策记录 269）")
-    if cfg.run_group > 1 and not cfg.macro_cross_segment:
-        raise SystemExit("run_group > 1 要求 macro_cross_segment（同组的局要按整局算局外优势，决策记录 267）")
-    t_last = time.time(); steps_since = 0
-    got_any = False
-    card_acc = {"cards": [], "ancient": []}
+        if cfg.async_prep_proc and cfg.bridge_port:
+            raise SystemExit("async_prep_proc 不能与 bridge_port（双机协同）同时用：远程轨迹进的是主进程里的取数缓冲，组批进程拿不到；"
+                             "请改用 async_prep（线程版）或关掉 async_prep_proc")
+        ctx = mp.get_context("spawn")
+        # 反压：队列按“约 1.5 批”的轨迹数设上限（战斗平均约 16 步）；学习跟不上时采集进程阻塞，而不是产生过旧的数据
+        # 双机协同时本机轨迹要过两级队列（这里与取数线程的缓冲），远程的只过缓冲一级，本机的因此排得更久、更容易过旧（决策记录 196、197）：
+        # local_queue_items 给出时这一级只留这么多条，本机轨迹基本只在缓冲里排队
+        q_items = max(64, int(cfg.queue_steps * cfg.batch_steps / cfg.queue_item_steps))
+        out_q = ctx.Queue(maxsize=cfg.local_queue_items if cfg.bridge_port and cfg.local_queue_items else q_items); stop = ctx.Event()
+        actors = [ctx.Process(target=run_actor, args=(r, cfg, str(weights_path), out_q, stop), daemon=True) for r in range(cfg.actors)]
+        if cfg.eval_runs > 0 and cfg.eval_envs > 0:
+            # 评测进程要开自己的工作进程，所以不能是守护进程；它在本进程退出后自行退出（退出时也会被强制结束）
+            actors.append(ctx.Process(target=run_evaluator, args=(cfg, str(weights_path), str(run_dir), stop), daemon=False))
+        for p in actors:
+            p.start()
+        prefetch_items = int(cfg.prefetch_steps * cfg.batch_steps / cfg.queue_item_steps) if cfg.prefetch_steps > 0 else 0
+        # 组批进程（async_prep_proc）直接读采集队列；prefetch_steps 时取数线程开在组批进程里，主进程这边不开
+        feeder = Feeder(out_q, prefetch_items) if prefetch_items > 0 and not cfg.async_prep_proc else None
+        bridge = None
+        if cfg.bridge_port:
+            # 双机协同：远程采集机的轨迹直接放进取数线程的本地缓冲（与本机采集进程的轨迹同等对待；缓冲满了就阻塞，对端被 TCP 反压挡住）
+            from .bridge import BridgeServer, load_token
+            if feeder is None:
+                feeder = Feeder(out_q, q_items)
+            bridge = BridgeServer(cfg.bridge_bind, cfg.bridge_port, load_token(cfg.bridge_token_file), feeder.buf.put, weights_path)
+            bridge.set_version(version)
+            print(f"双机协同：在 {cfg.bridge_bind}:{cfg.bridge_port} 等远程采集机", flush=True)
+        sampler_stop = threading.Event(); start_sampler(run_dir, sampler_stop)
+        from .value_probe import LearnerProbe
+        value_probe = LearnerProbe(cfg) if cfg.value_probe else None
+        started_at = time.time()
+        try:   # 续训时沿用第一次开训的时间，看板上的“已训练时长”不因重启归零
+            started_at = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))["started_at"]
+        except Exception:
+            pass
+        log = open(run_dir / "log.jsonl", "a", encoding="utf-8")
+        recent = deque(maxlen=400)
+        label_stats = LabelStats(cfg.run_dir)
+        distill = DistillBuffer(cfg) if cfg.distill_on else None
+        phi_buf: deque = deque(maxlen=cfg.phi_buffer)      # 牌组打分的标签：(局面视图, 幕, 成绩)
+        ppg_buf: list = []              # 阶段式策略梯度（决策记录 266）存下的最近几版局面
+        # 收集 + 组批独占的跨批状态（macro_pending、group_pending、group_c、got_any，见 PrepState）：async_prep 时只有组批线程碰它
+        prep_state = PrepState()
+        if cfg.combat_anchor_rows not in ("combat", "macro", "all"):
+            raise SystemExit(f"combat_anchor_rows 只能是 combat / macro / all（现在是 {cfg.combat_anchor_rows!r}）")
+        if cfg.macro_seg_adv and not cfg.macro_cross_segment:
+            raise SystemExit("macro_seg_adv 要求 macro_cross_segment（局外步仍要等整局、按组放行，决策记录 269）")
+        if cfg.run_group > 1 and not cfg.macro_cross_segment:
+            raise SystemExit("run_group > 1 要求 macro_cross_segment（同组的局要按整局算局外优势，决策记录 267）")
+        t_last = time.time(); steps_since = 0
+        card_acc = {"cards": [], "ancient": []}
+        _collect_and_prep = lambda version_ref, stop_ev=None: collect_and_prep(
+            prep_state, feeder or out_q, version_ref, cfg, dd=dd, run_dir=run_dir, want_wp=wp_net is not None,
+            want_fh=fh_opt is not None, want_co=co is not None, stop=stop_ev)
+        # 1 深的收集 + 组批流水线（config.async_prep）：第 k 批的 PPO 一开始就提交第 k+1 批（按 version + 1 判过旧），下一轮开头取走
+        # async_prep_proc：组批放进单独的进程（PrepProcessPipeline），大数组经 /dev/shm 共享内存零拷贝送回，不与 PPO 争 GIL；跨批状态（PrepState）在组批进程里
+        if cfg.async_prep_proc:
+            prep_pipe = PrepProcessPipeline(out_q, cfg, dd=dd, run_dir=run_dir, want_wp=wp_net is not None, want_fh=fh_opt is not None,
+                                            want_co=co is not None, prefetch_items=prefetch_items, ctx=ctx)
+            print("收集与组批：单独的组批进程与 PPO 重叠（async_prep_proc，1 深，共享内存零拷贝；各步的落后版本数比同步时多 1）", flush=True)
+        elif cfg.async_prep:
+            prep_pipe = PrepPipeline(_collect_and_prep)
+            print("收集与组批：后台线程与 PPO 重叠（async_prep，1 深；各步的落后版本数比同步时多 1）", flush=True)
+        else:
+            prep_pipe = None
+    if rank:
+        prep_pipe = value_probe = None
+    B = None
+    perm_owner = None
     try:
-        while total_steps < cfg.total_steps:
-            # ---- 收集
-            # 按步判断过旧：只把用太旧权重做出的那几步排除在学习之外，整局照常保留（优势按整局算）。
-            # 以前按开局版本整局丢弃，打得越深的局越容易被丢，学不到 Boss 和后几幕。
-            # 全部过旧的局不参与学习，但结局照样计入统计（ended），统计才不偏向短局。
-            trajs, ended, run_items, n_steps, dropped, stale, n_deferred = [], [], [], 0, 0, 0, 0
-            long_kept = 0       # 超长局里本该判过旧、照样入训的步数（long_keep_steps）
-            grp_acc: dict = {}
-            if cfg.macro_cross_segment:      # 太久等不到最后一段的整局（采集端重启、连接断开）丢掉
-                for g in [g for g, v in macro_pending.items() if time.time() - v[0] > cfg.macro_defer_ttl]:
-                    del macro_pending[g]
-            for g in [g for g, v in group_pending.items() if time.time() - v[0] > cfg.group_ttl]:     # 等不齐的组按已到的局放行
-                for d in group_release(group_pending.pop(g)[2], version, cfg, grp_acc, group_c):
-                    trajs.append(d); n_steps += int(d["fresh"].sum()); n_deferred += int(d["fresh"].sum())
-            # 落后版本数的拆分（决策记录 196，只统计）：actor 为送出时采集进程已落后几版（v_send − 该步版本），queue 为送出到收到之间又过了几版
-            # （收到时版本 − v_send，含采集进程在队列满时的阻塞）；按步计数。rank 为各采集进程 [收到步数, 过旧步数, 等待秒数合计（按步）]
-            lag_split = {k: {"actor": np.zeros(LAG_BINS, np.int64), "queue": np.zeros(LAG_BINS, np.int64)} for k in ("local", "remote")}
-            rank_lag: dict[int, list[float]] = {}
-            # 各类练习这一批的 [结束局数, 收到步数, 入训步数, 胜场, 战损合计（战斗练习：血量变化占最大生命，负为掉血）]（决策记录 197，只统计）
-            cur: dict[str, list[float]] = {}
-            phi_fresh = []      # 这一批新到的打分标签：训练打分头之前先打一次分，看它在没见过的局面上的区分能力
-            t_collect = time.time()
-            while n_steps < cfg.batch_steps:
-                # 刚启动时引擎要一起初始化（v0.111.0 起 192 个引擎同时启动要 60 多秒），收到第一条轨迹之前多等一会
-                wait = 60 if got_any else 600
-                try:
-                    kind, rank, item = (feeder or out_q).get(timeout=wait)
-                except queue.Empty:
-                    raise RuntimeError(f"{wait} 秒没有收到轨迹，采集进程可能已退出")
-                got_any = True
-                if kind == "error":
-                    raise RuntimeError(f"采集进程 {rank} 出错：\n{item}")
-                item["remote"] = rank >= REMOTE_RANK0       # 远程采集机（bridge.py）的采集进程编号从 REMOTE_RANK0 起
-                if item["mode"] == MODE_RUN:
-                    run_items.append(item)
-                if not item.get("segment"):     # 整局中途送出的段只用来学习，不算一局
-                    recent.append(item); ended.append(item)
-                if item.get("wp") and wp_net is not None:
-                    for r in item["wp"]:
+        complete_version = True
+        if terminate_pending:
+            return
+        while rank or total_steps < cfg.total_steps:
+            if rank == 0:
+                # ---- 收集 + 优势与目标（collect_and_prep）
+                t_prep_wait = None
+                if prep_pipe is None:
+                    B = _collect_and_prep(version)
+                else:
+                    t_prep_wait = time.time()
+                    if not prep_pipe.pending:       # 第一批（以及上一轮没提交的情况）：现在提交
+                        prep_pipe.submit(version)
+                    B = prep_pipe.result()
+                    t_prep_wait = time.time() - t_prep_wait
+                    if B.version_ref != version:
+                        raise RuntimeError(f"组批流水线版本错位：这一批按第 {B.version_ref} 版组的，当前第 {version} 版")
+                # 共享缓冲只在主线程改（组批线程把新样本放在 PreparedBatch 里交回），顺序与原来逐条追加相同
+                recent.extend(B.ended)
+                if wp_net is not None:
+                    for r in B.new_wp:
                         if len(wp_buf) < cfg.wp_buffer:
                             wp_buf.append(r)
                         else:
                             wp_buf[wp_pos] = r; wp_pos = (wp_pos + 1) % cfg.wp_buffer
-                if item.get("phi_label"):
-                    phi_buf.append(item["phi_label"]); phi_fresh.append(item["phi_label"])
-                # 版本差为负（回退之后作废时间线上的轨迹，版本号比现在大）也算过旧（决策记录 196）
-                item["fresh"] = (version - item["vers"] >= 0) & (version - item["vers"] <= cfg.max_policy_lag)
-                if cfg.long_keep_steps and item["len"] >= cfg.long_keep_steps:      # 超长局整份入训，不按过旧丢（用户，2026-11-07）
-                    long_kept += int((~item["fresh"] & (version - item["vers"] >= 0)).sum())
-                    item["fresh"] = version - item["vers"] >= 0
-                if "v_send" in item:
-                    src = "remote" if item["remote"] else "local"
-                    lag_split[src]["actor"] += np.bincount(np.clip(item["v_send"] - item["vers"], 0, LAG_BINS - 1), minlength=LAG_BINS)
-                    lag_split[src]["queue"][int(np.clip(version - item["v_send"], 0, LAG_BINS - 1))] += item["len"]
-                    rl = rank_lag.setdefault(int(rank), [0, 0, 0.0])
-                    rl[0] += item["len"]; rl[1] += int(item["len"] - item["fresh"].sum()); rl[2] += item["len"] * (time.time() - item["t_send"])
-                if item["mode"] == MODE_RUN:
-                    item["lag"] = version - item["vers"]
-                k = int(item["fresh"].sum()); stale += item["len"] - k
-                if cfg.macro_cross_segment and item["mode"] == MODE_RUN and item.get("gid"):
-                    deferred = macro_defer(item, macro_pending, version, cfg)
-                    if cfg.run_group > 1 and item.get("grp") and not item.get("segment"):
-                        seed, gk = item["grp"][0], int(item["grp"][1])
-                        ent = group_pending.setdefault(seed, [time.time(), gk, []]); ent[2].append(deferred)
-                        if len(ent[2]) >= ent[1]:
-                            for d in group_release(group_pending.pop(seed)[2], version, cfg, grp_acc, group_c):
-                                trajs.append(d); n_steps += int(d["fresh"].sum()); n_deferred += int(d["fresh"].sum())
-                    elif deferred is not None:
-                        trajs.append(deferred); n_steps += int(deferred["fresh"].sum()); n_deferred += int(deferred["fresh"].sum())
-                    k = int(item["fresh"].sum())        # 这一段的局外步已挪走，只剩战斗步按段训练
-                c = cur.setdefault(cur_key(item), [0, 0, 0, 0, 0.0])
-                c[1] += item["len"]; c[2] += k
-                if not item.get("segment"):
-                    c[0] += 1; c[3] += int(bool(item.get("win"))); c[4] += float(item.get("hp_delta") or 0.0) if item["mode"] == MODE_COMBAT else 0.0
-                if k == 0:
-                    dropped += 1
-                    continue
-                trajs.append(item); n_steps += k
-            t_collect = time.time() - t_collect; t_prep = time.time()
-            if grp_acc.get("mm", 0.0) > 0:     # 这一版放行的组估出的最优系数，滑动平均进下一版用
-                group_c = 0.9 * group_c + 0.1 * float(np.clip(grp_acc["am"] / grp_acc["mm"], 0.0, 1.0))
-
-            # ---- 优势与目标
-            # 强制探索改过的步（actor.explore_choice）：没有这个字段的旧轨迹视为全部未改
-            for t in trajs:
-                if t.get("forced") is None or len(t["forced"]) != t["len"]:
-                    t["forced"] = np.zeros(t["len"], bool)
-                # 改选纳入行为分布（决策记录 197）：带 logp_mu 的轨迹，比率用 π_新 / μ，改选的步正常进策略梯度、价值目标用实际回报；
-                # 没有 logp_mu 的（旧代码的采集端）照原来的办法：改选的步不进策略梯度、价值目标取原值。两种都在改选处截断前面的优势
-                t["mu_ok"] = bool(cfg.explore_offpolicy) and t.get("logp_mu") is not None and len(t["logp_mu"]) == t["len"]
-                t["legacy"] = t["forced"] if not t["mu_ok"] else np.zeros(t["len"], bool)
-            # 优势只在局外改选处截断；战斗定向探索改选的战斗步不截断（战斗价值头可靠，截断会让前面的步少看到后果，决策记录 238），combat_explore_cut 时也截断
-            def step_cut(t):        # 优势截断处：强制探索的步；combat_fight_boot 时另加每场战斗打完处（决策记录 270，只对整局）
-                c = t["forced"] if cfg.combat_explore_cut else t["forced"] & t["macro"]
-                if cfg.combat_fight_boot and t["mode"] == MODE_RUN:
-                    c = c | fight_cuts(t["ragged"].header, at_map=cfg.combat_fight_boot_map)
-                return c
-            cuts = [None if t.get("deferred") else step_cut(t) for t in trajs]
-            luck = [0, 0.0, 0.0, 0.0, 0.0]     # 运气校正（config.luck_cv）：[步数, Σ运气, Σ运气², Σδ², Σδ'²]
-            advs, rets = zip(*((t["adv"].copy(), t["ret"].copy()) if t.get("deferred") else      # 跨段算好的局外优势（决策记录 255）
-                               gae(t["values"], t["rewards"], cfg.gamma, cfg.lam, c, t.get("boot", 0.0),
-                                   t.get("nv") if cfg.luck_cv_apply else None, luck) for t, c in zip(trajs, cuts)))
-            if not cfg.luck_cv_apply:      # 只量不用：照样统计运气有多大，优势不改
-                for t in trajs:
-                    if not t.get("deferred") and t.get("nv") is not None:
-                        v_ = t["values"]; nx = np.append(v_[1:], t.get("boot", 0.0)); nv_ = t["nv"]
-                        if len(nv_) == len(v_) and (m_ := np.isfinite(nv_)).any():
-                            lk = nx[m_] - nv_[m_]; d0 = t["rewards"][m_] + cfg.gamma * nx[m_] - v_[m_]
-                            luck[0] += int(m_.sum()); luck[1] += float(lk.sum()); luck[2] += float((lk * lk).sum())
-                            luck[3] += float((d0 * d0).sum()); luck[4] += float(((d0 - cfg.gamma * lk) ** 2).sum())
-            for t, a_, r_ in zip(trajs, advs, rets):
-                if not t.get("deferred"):
-                    gae_macro(t["values"], t["rewards"], t["macro"], cfg.macro_lam, a_, r_, t["forced"], t.get("boot", 0.0))
-                r_[t["legacy"]] = t["values"][t["legacy"]]      # 价值目标取原值：这一步的回报是被改选的动作的，不是策略的（只对旧办法的轨迹）
-            # 战斗收尾落差按幕去均值（愚者决策记录第 8 条）：只动战斗步，局外步的优势已由 gae_macro 改写
-            fight_end = fight_end_center(trajs, advs, rets, cuts, cfg.gamma * cfg.lam) \
-                if cfg.combat_fight_boot and cfg.combat_fight_boot_map and cfg.combat_fight_center else {}
-            data = Ragged.concat([t["ragged"] for t in trajs])
-            actions = np.concatenate([t["actions"] for t in trajs]); old_logp = np.concatenate([t["logp"] for t in trajs])
-            beh_logp = np.concatenate([t["logp_mu"] if t["mu_ok"] else t["logp"] for t in trajs])    # 算比率用的行为概率
-            adv = np.concatenate(advs); ret = np.concatenate(rets)
-            macro = np.concatenate([t["macro"] for t in trajs])
-            fresh = np.concatenate([t["fresh"] for t in trajs])
-            forced = np.concatenate([t["forced"] for t in trajs])
-            legacy = np.concatenate([t["legacy"] for t in trajs])
-            # 照部署方式确定性出手的步（search_collect，sts2rl/actor_search.py）：动作不是策略采样的，不进策略梯度、不参与战斗优势的标准化；回报与价值照常
-            det = np.concatenate([t["det"] if t.get("det") is not None and len(t["det"]) == t["len"] else np.zeros(t["len"], bool) for t in trajs])
-            use = np.flatnonzero(fresh)
-            if cfg.combat_value_frac < 1:       # 只训局外（决策记录 267）：战斗步只抽一部分训价值头与辅助头
-                use = use[macro[use] | (np.random.random(len(use)) < cfg.combat_value_frac)]
-            # 非战斗决策与战斗步的优势尺度不同，分开标准化；策略损失里非战斗决策加权
-            adv_n = np.zeros_like(adv)
-            for grp in (fresh & macro & ~legacy, fresh & ~macro & ~det):
-                if grp.any():
-                    adv_n[grp] = (adv[grp] - adv[grp].mean()) / (adv[grp].std() + 1e-8)
-            w_pi = np.where(legacy, 0.0, np.where(macro, 0.0 if cfg.combat_only_pi else cfg.macro_pi_coef, 0.0 if cfg.macro_only_pi else 1.0)).astype(np.float32)   # 旧办法：强制探索的步不进策略梯度
-            w_pi[det] = 0.0
-            det_used = int(det[use].sum())
-            N = len(use)
-            # 局外有效样本（决策记录 197，只统计）：按决策类型 [入训步数, 其中多选, 其中改选, 多选步 |标准化优势| 合计, 多选步 策略权重 × |优势| 合计]
-            dec = data.header[:, 1].astype(np.int64); multi = np.diff(data.cand_off) > 1
-            macro_eff = {}
-            for d in np.unique(dec[fresh & macro]):
-                m = fresh & macro & (dec == d); mm = m & multi
-                macro_eff[DecisionKind(int(d)).name] = [int(m.sum()), int(mm.sum()), int((m & forced).sum()),
-                                                        round(float(np.abs(adv_n[mm]).sum()), 1), round(float((w_pi[mm] * np.abs(adv_n[mm])).sum()), 1)]
-            if (run_dir / "DUMP").exists():     # 调优用：把这一批学习数据存下来离线测速，存完删掉标记
-                import pickle
-                (run_dir / "DUMP").unlink()
-                with open(run_dir / "batch_dump.pkl", "wb") as f:
-                    pickle.dump(data.select(use), f)
-
+                phi_buf.extend(B.phi_fresh)
+                trajs, ended, run_items, dropped, stale, n_deferred, long_kept = B.trajs, B.ended, B.run_items, B.dropped, B.stale, B.n_deferred, B.long_kept
+                grp_acc, lag_split, rank_lag, cur, phi_fresh, luck, fight_end = B.grp_acc, B.lag_split, B.rank_lag, B.cur, B.phi_fresh, B.luck, B.fight_end
+                data, actions, beh_logp, adv, ret = B.data, B.actions, B.beh_logp, B.adv, B.ret
+                macro, fresh, forced, legacy, use, adv_n, w_pi = B.macro, B.fresh, B.forced, B.legacy, B.use, B.adv_n, B.w_pi
+                det_used, N, macro_eff, per_step = B.det_used, B.N, B.macro_eff, B.per_step
+                t_collect, t_prep = B.t_collect, B.t_prep
+                # 专项日程（决策记录 287）：学习率线性衰减、锚定系数线性降到 0、开头只训价值一侧
+                lr_now = cfg.scheduled_lr(version)
+                anc_coef = cfg.combat_anchor_coef * (max(0.0, 1.0 - version / cfg.combat_anchor_until) if cfg.combat_anchor_until else 1.0)
+                teacher_on = teacher is not None and anc_coef > 0
+                value_only = version < cfg.value_warmup_until
+                if warmup_left > 0:
+                    lr_now = lr_now * (0.1 + 0.9 * (cfg.opt_warmup - warmup_left + 1) / cfg.opt_warmup)
+                    warmup_left -= 1
+                if distributed:
+                    complete_version = False
+                    manifest = ddp.share_batch(B)
+                    mapped = ddp.read_fields(manifest)
+                    data, per_step, use = mapped["data"], mapped["per_step"], mapped["use"]
+                    # One index area per update, overwritten after both ranks finish each epoch.
+                    from multiprocessing.shared_memory import SharedMemory
+                    perm_owner = SharedMemory(name=f"sts2ddp_{os.getpid()}_{version}_perm", create=True, size=max(1, len(use) * 8))
+                    perm = np.ndarray(len(use), np.int64, buffer=perm_owner.buf)
+                    controls = lr_now, anc_coef, teacher_on, value_only, warmup_left
+                    pipe.send((manifest, perm_owner.name, version, N, controls))
+            else:
+                msg = pipe.recv()
+                if msg is None:
+                    break
+                manifest, perm_name, update_version, N, controls = msg
+                lr_now, anc_coef, teacher_on, value_only, warmup_left = controls
+                if update_version != version:
+                    raise RuntimeError(f"expected learner version {version}, received {update_version}")
+                fields = ddp.read_fields(manifest)
+                data, per_step, use = fields["data"], fields["per_step"], fields["use"]
+                perm = np.memmap(Path("/dev/shm") / perm_name, mode="r", dtype=np.int64, shape=(len(use),)) if len(use) else use
+            complete_version = False
             # ---- PPO 更新
-            # 专项日程（决策记录 287）：学习率线性衰减、锚定系数线性降到 0、开头只训价值一侧
-            lr_now = cfg.lr * (1.0 - (1.0 - cfg.lr_final_frac) * min(1.0, version / cfg.lr_decay_until)) if cfg.lr_decay_until else cfg.lr
-            anc_coef = cfg.combat_anchor_coef * (max(0.0, 1.0 - version / cfg.combat_anchor_until) if cfg.combat_anchor_until else 1.0)
-            teacher_on = teacher is not None and anc_coef > 0
-            value_only = version < cfg.value_warmup_until
-            if warmup_left > 0:
-                lr_now = lr_now * (0.1 + 0.9 * (cfg.opt_warmup - warmup_left + 1) / cfg.opt_warmup)
-                warmup_left -= 1
             if warmup_left > 0 or cfg.lr_decay_until or lr_now != cfg.lr:
                 for g in opt.param_groups:
-                    g["lr"] = lr_now * ((cfg.sf_lr or cfg.lr) / cfg.lr if cfg.sf_adam else 1.0)     # 免调度的学习率按同样比例
+                    mult = cfg.ca_lr_mult if (ca_group is not None and g is ca_group) else 1.0
+                    g["lr"] = lr_now * ((cfg.sf_lr or cfg.lr) / cfg.lr if cfg.sf_adam else 1.0) * mult     # 免调度的学习率按同样比例
                 if muon is not None:
                     muon.lr = (cfg.muon_lr or cfg.lr) * lr_now / cfg.lr
-            t_learn = time.time(); t_prep = t_learn - t_prep
+            t_learn = time.time()
+            if prep_pipe is not None and total_steps + N < cfg.total_steps:      # 还有下一轮：下一批在这一批的 PPO 期间组好，按它实际入训的版本判过旧
+                prep_pipe.submit(version + 1)
             stats = {"loss_pi": 0.0, "loss_v": 0.0, "entropy": 0.0, "approx_kl": 0.0, "clip_frac": 0.0,
                      "entropy_macro": 0.0, "loss_v_macro": 0.0, "entropy_map": 0.0}; nb = 0; nb_macro = 0; nb_map = 0
             map_coef = (cfg.ent_coef_map if cfg.ent_coef_map is not None and (cfg.ent_map_until is None or version < cfg.ent_map_until)
                         else cfg.ent_coef_macro)
             net.train()
             epochs_done = 0; timing = {}
-            # ppo_olp 为行为概率（算比率），ppo_klp 为策略自己的概率（算 KL，改选的步不计：那是策略本来很少选的动作）
-            # ppo_g：局外学习诊断（决策记录 200，只统计）的分组：多选的局外决策按 决策类型 × 2 + 是否改选，战斗步 DIAG_COMBAT，单选的局外决策 DIAG_SINGLE（不统计）
-            anc = np.concatenate([t["anc"] if t.get("anc") is not None and len(t["anc"]) == t["len"] else np.zeros(t["len"], bool) for t in trajs])
-            diag_g = np.where(macro & multi, np.where(anc, DIAG_ANCIENT + forced, dec * 2 + forced),
-                              np.where(macro, DIAG_SINGLE, np.where(forced, DIAG_COMBAT_F, DIAG_COMBAT))).astype(np.int64)
-            per_step = {"ppo_a": actions, "ppo_olp": beh_logp, "ppo_adv": adv_n, "ppo_ret": ret, "ppo_w": w_pi,
-                        "ppo_klp": old_logp, "ppo_klw": (~forced).astype(np.float32), "ppo_g": diag_g}
-            if cfg.model.combat_aux:     # 战斗辅助头的标签（决策记录 261）：旧采集端、跨段的局外轨迹没有，按没有标签算
-                aux_get = lambda t, k, dt: t[k] if t.get(k) is not None and len(t[k]) == t["len"] else np.zeros(t["len"], dt)
-                per_step["aux_m"] = np.concatenate([aux_get(t, "aux_m", bool) for t in trajs]).astype(np.float32) * (~macro)
-                per_step["aux_win"] = np.concatenate([aux_get(t, "aux_win", np.float32) for t in trajs])
-                per_step["aux_hp"] = np.concatenate([aux_get(t, "aux_hp", np.float32) for t in trajs])
-            if fh_opt is not None:      # 候选未来读数头的标签：旧采集端、局外步没有，按没有标签算
-                fh_get = lambda t, k, shape, dt: (t[k] if t.get(k) is not None and len(t[k]) == t["len"] else np.zeros((t["len"],) + shape, dt))
-                per_step["fh_m"] = np.concatenate([fh_get(t, "fh_m", (), bool) for t in trajs]).astype(np.float32) * (~macro)
-                per_step["fh_y"] = np.concatenate([fh_get(t, "fh_y", (cfg.model.fh_dims,), np.float32) for t in trajs]).astype(np.float32)
-            if co is not None:      # 跳过稳赢战斗的结果头的标签：旧采集端、练习战、跨段的局外轨迹没有，按没有标签算
-                co_get = lambda t, k, shape, dt, fill: (t[k] if t.get(k) is not None and len(t[k]) == t["len"]
-                                                        else np.full((t["len"],) + shape, fill, dt))
-                per_step["co_m"] = np.concatenate([co_get(t, "co_m", (), bool, False) for t in trajs]).astype(np.float32)
-                per_step["co_hp"] = np.concatenate([co_get(t, "co_hp", (), np.float32, 0.0) for t in trajs]).astype(np.float32)
-                per_step["co_vid"] = np.concatenate([co_get(t, "co_vid", (CO_POT_SLOTS,), np.int64, 0) for t in trajs]).astype(np.int64)
-                per_step["co_y"] = np.concatenate([co_get(t, "co_y", (CO_POT_SLOTS,), np.float32, -1.0) for t in trajs]).astype(np.float32)
             co_acc = torch.zeros(4, device=device)    # 结果头：血量交叉熵之和、药水交叉熵之和、训了的小批数、药水标签数
             fh_acc = torch.zeros(2, device=device)    # 未来读数头：归一化均方误差之和、有标签的小批数
             rcy_acc = torch.zeros(3, device=device)   # 回灌（第 26 条）：第二遍对第一遍的 KL 之和、首选相同的比例之和、小批数
@@ -1226,13 +2125,11 @@ def main(argv=None):
             if skl is not None:
                 skl.version = version
             # 训练健康统计（决策记录 220，只统计）：这一批开始时的价值对回报的解释方差（分战斗、局外）；裁剪前梯度范数；各组参数这一版的更新量占权重的比例
-            vals_all = np.concatenate([t["values"] for t in trajs]).astype(np.float64)
-            health = {"ev": {"combat": explained_variance(vals_all[fresh & ~macro], ret[fresh & ~macro].astype(np.float64)),
-                             "macro": explained_variance(vals_all[fresh & macro & ~legacy], ret[fresh & macro & ~legacy].astype(np.float64))}}
+            health = {"ev": B.health_ev} if not rank else {}
             if value_probe:
                 health["value_probe"] = value_probe.observe(net, data, trajs, ret, fresh & ~legacy, macro, version,
                     actions=actions, behavior_logp=beh_logp, advantages=adv_n, policy_weights=w_pi)
-            hgroups = _health_groups(net)
+            hgroups = _health_groups(net) if not rank else {}
             with torch.no_grad():
                 h_before = {k: [p.detach().clone() for p in ps] for k, ps in hgroups.items()}
             gn_acc = torch.zeros(3, device=device)    # 裁剪前梯度范数之和、超过 max_grad_norm 的小批数、计入的小批数
@@ -1241,18 +2138,68 @@ def main(argv=None):
             acc_n = max(1, int(cfg.grad_accum))
             gd_acc = {"n": 0}
             n_mb_ep = -(-len(use) // cfg.minibatch)    # 每遍的小批数（最后一组可能不满 acc_n 个）
+            # 这一版小批的读者：学生，锚定系数 > 0 时还有冻结的老师（内部 version ≥ combat_anchor_until 后老师不再前向，旧架构老师要的 pk_* 也就不附）
+            mb_needs = batch_needs(cfg.model, teacher.cfg if teacher_on else None)
+            def finish_minibatch(k_mb):
+                nonlocal skipped, gn_acc
+                if k_mb % acc_n == 0 or k_mb >= n_mb_ep:
+                    if value_only:          # 只训价值一侧（决策记录 287）：其余参数没有梯度，融合 Adam 不更新它们
+                        for q in nonvalue_params:
+                            q.grad = None
+                    if distributed:
+                        sync.sync()
+                    bad = guarded_step(net, opt, cfg.max_grad_norm, own_clip, distributed=distributed); skipped += bad
+                    if fh_opt is not None:      # 读数头：梯度已在 guarded_step 里单独裁剪；非有限时跳过（主机已同步过就用那个值，不再同步）
+                        skip_step(fh_opt, bad, guarded_step.last_bad_host)
+                    if cfg.weight_decay > 0:    # 解耦权重衰减（决策记录 287）：只训价值时只衰减价值一侧
+                        with torch.no_grad():
+                            torch._foreach_mul_(decay_value if value_only else decay_params, 1.0 - lr_now * cfg.weight_decay)
+                    with torch.no_grad():
+                        gn_ok = 1.0 - bad      # bad 就是 ~isfinite(last_gn)：原来的 (1 − bad)·isfinite(last_gn) 与它逐位相同，省一次扫描
+                        gn_acc += torch.stack([torch.nan_to_num(guarded_step.last_gn.float(), nan=0.0, posinf=0.0) * gn_ok,
+                                               (guarded_step.last_gn > cfg.max_grad_norm).float() * gn_ok, gn_ok])
+                else:
+                    bad = torch.zeros((), device=device)
+                return bad
+
             for _ in range(cfg.epochs):
                 ep = torch.zeros(2, device=device)      # 本遍 KL 之和、小批数
                 k_mb = 0
-                for idx, b in minibatches(data, np.random.permutation(use), cfg.minibatch, device, timing, per_step, packed=net.fast, workers=cfg.collate_workers):
+                if distributed:
+                    if rank == 0:
+                        perm[:] = np.random.permutation(use)
+                    ddp.dist.barrier()
+                else:
+                    perm = np.random.permutation(use)
+                for idx, b in minibatches(data, perm, cfg.minibatch, device, timing, per_step, packed=net.fast,
+                                workers=cfg.collate_workers, cand_attn=cfg.model.cand_attn, unified_cand=cfg.model.unified_cand, shard_rank=rank if distributed else None, **mb_needs):
+                    # 梯度累积（决策记录 225）：一组 acc_n 个小批的损失按组内小批数平均后累积，组末走一步；acc_n 为 1 时与原来逐小批更新相同
+                    if k_mb % acc_n == 0:
+                        opt.zero_grad(set_to_none=True)
+                        if fh_opt is not None:
+                            fh_opt.zero_grad(set_to_none=True)
+                        g_size = min(acc_n, n_mb_ep - k_mb)
+                    if b is None:  # Empty second shard of a singleton tail.
+                        if fh_sd is not None:
+                            ddp.dist.broadcast(fh_sd, 0)
+                        k_mb += 1
+                        finish_minibatch(k_mb)
+                        continue
                     a, olp, A, R, W = b["ppo_a"], b["ppo_olp"], b["ppo_adv"], b["ppo_ret"], b["ppo_w"]
                     klp, keep = b["ppo_klp"], b["ppo_klw"]
+                    row_scale = sample_count = 1
+                    if distributed:
+                        global_idx = perm[k_mb * cfg.minibatch:(k_mb + 1) * cfg.minibatch]
+                        solo = len(global_idx) == 1
+                        sample_count = 2 if solo else 1
+                        row_scale = 2 * len(idx) / len(global_idx)
+                        counts = ddp.batch_counts(b, solo)
                     with torch.autocast(device.type, dtype=torch.bfloat16, enabled=cfg.learner_bf16 and device.type == "cuda"):
                         logits, v, _phi, ex = fwd(b)
                     logits, v = logits.float(), v.float()
                     dist = torch.distributions.Categorical(logits=logits, validate_args=False)     # 参数校验会同步
                     lp = dist.log_prob(a); ratio = torch.exp(lp - olp)
-                    l_pi = -(W * torch.min(ratio * A, ratio.clamp(1 - cfg.clip, 1 + cfg.clip) * A)).sum() / W.sum()
+                    l_pi = -(W * torch.min(ratio * A, ratio.clamp(1 - cfg.clip, 1 + cfg.clip) * A)).sum() / ((counts.weight * 0.5) if distributed else W.sum())
                     l_v = F.mse_loss(v, R)
                     l_vt = l_v      # 进损失的价值项；分类价值头打开时换成 (1 − β) × 数值头均方误差 + hl_coef × 交叉熵
                     if cfg.model.value_hl:
@@ -1268,42 +2215,53 @@ def main(argv=None):
                     ent_w = torch.where(is_map, map_coef, torch.where(b["macro"], cfg.ent_coef_macro, 0.0 if cfg.macro_only_pi else cfg.ent_coef))
                     if cfg.combat_only_pi:      # 战斗阶段（决策记录 270）：局外步不要熵奖励
                         ent_w = torch.where(b["macro"], 0.0, ent_w)
-                    loss = l_pi + cfg.vf_coef * (cfg.ppg_pi_vf if cfg.ppg_every > 0 else 1.0) * l_vt - (ent_w * ent_all).mean()
+                    loss = l_pi + (cfg.vf_coef * (cfg.ppg_pi_vf if cfg.ppg_every > 0 else 1.0) * l_vt) * row_scale - (ent_w * ent_all).mean() * row_scale
                     if cfg.model.combat_aux:
-                        am = b["aux_m"]; na = am.sum().clamp(min=1); ao = ex["aux"].float()
+                        am = b["aux_m"]
+                        aux_n = counts.aux if distributed else am.sum()
+                        na = aux_n.clamp_min(1) * (0.5 if distributed else 1)
+                        ao = ex["aux"].float()
                         l_aw = (F.binary_cross_entropy_with_logits(ao[:, 0], b["aux_win"], reduction="none") * am).sum() / na
                         l_ah = (((ao[:, 1] - b["aux_hp"]) ** 2) * am).sum() / na
                         loss = loss + cfg.aux_coef * (l_aw + cfg.aux_hp_w * l_ah)
                     if fh_opt is not None:      # 候选未来读数头：真实所选候选的读数，均方误差按各维滑动标准差归一（愚者决策记录第 25 条）
                         fm_ = b["fh_m"]
-                        rowmap = torch.full(logits.shape, -1, dtype=torch.long, device=device).index_put_(
-                            (b["cand_step"], b["cand_slot"]), torch.arange(b["cand_step"].shape[0], device=device))
-                        rows = rowmap.gather(1, a[:, None]).squeeze(1)
-                        fm_ = fm_ * (rows >= 0).float(); nf = fm_.sum().clamp(min=1)
-                        pf = ex["fh"].float()[rows.clamp(min=0)]
+                        rows = (chosen_cand_rows(b["cand_step"], a, logits.shape[0]) if b.get("dedup", "off") == "off"
+                                else chosen_cand_rows(b["cand_step"], a, logits.shape[0], b["cand_slot"], b["width"]))
+                        fm_ = fm_ * (rows >= 0).float()
                         yf = b["fh_y"]
+                        nf_actual, sd_b = future_label_stats(yf, fm_, distributed and not solo)
+                        nf = nf_actual.clamp_min(1) * (0.5 if distributed else 1)
+                        predictions = ex["fh"].float()
+                        # Empty candidate lists can occupy an entire shard.
+                        pf = (predictions[rows.clamp(min=0)] if len(predictions)
+                              else predictions.sum(0).expand(len(rows), -1))
                         with torch.no_grad():       # 滑动标准差：有标签的步超过 16 个的小批才更新（不同步主机）
-                            mu_ = (yf * fm_[:, None]).sum(0) / nf
-                            sd_b = (((yf - mu_) ** 2 * fm_[:, None]).sum(0) / nf).sqrt().clamp(min=1e-3)
-                            w_sd = 0.01 * (fm_.sum() > 16).float()
+                            w_sd = 0.01 * (nf_actual > 16).float()
                             fh_sd.mul_(1.0 - w_sd).add_(w_sd * sd_b)
+                            if distributed and solo:
+                                ddp.dist.broadcast(fh_sd, 0)
                         l_fh = ((((pf - yf) / fh_sd) ** 2).mean(1) * fm_).sum() / nf
                         loss = loss + cfg.fh_coef * l_fh
-                        fh_acc += torch.stack([l_fh.detach() * (fm_.sum() > 0).float(), (fm_.sum() > 0).float()])
+                        fh_acc += torch.stack([l_fh.detach() * (nf_actual > 0).float(), (nf_actual > 0).float() * sample_count])
                     if "rcy_l1" in ex:      # 回灌改了多少：KL(第二遍 ‖ 第一遍) 按行平均，首选相同的比例（只读，不进损失）
                         with torch.no_grad():
                             lp2 = torch.log_softmax(logits, -1); lp1 = torch.log_softmax(ex["rcy_l1"].float(), -1)
                             p2 = lp2.exp()
                             kl_r = torch.where(p2 > 0, p2 * (lp2 - lp1), torch.zeros_like(p2)).sum(-1).mean()
                             agree = (logits.argmax(-1) == ex["rcy_l1"].argmax(-1)).float().mean()
-                            rcy_acc += torch.stack([kl_r, agree, torch.ones_like(agree)])
+                            rcy_acc += torch.stack([kl_r * row_scale, agree * row_scale, torch.full_like(agree, sample_count)])
+                    if distributed and cfg.co_heads:
+                        co_g, co_batch = ddp.co_inputs(ex["g"], per_step, global_idx, rank)
+                    elif co is not None:
+                        co_g, co_batch = ex["g"], b
                     if co is not None:      # 结果头：单独的损失与 Adam 步，只读主干的 detach 副本（不进 loss，不影响策略与价值的梯度）
-                        cm = b["co_m"]
+                        cm = co_batch["co_m"]
                         if bool(cm.sum() > 0):
-                            hl_c, pl_c = co(ex["g"], net.id_emb, b["co_vid"])
-                            l_ch = ((-(hl_target(b["co_hp"], co.edges, 0.75) * F.log_softmax(hl_c, -1)).sum(-1)) * cm).sum() / cm.sum()
-                            pm_ = ((b["co_y"] >= 0) & (b["co_vid"] > 0)).float() * cm[:, None]
-                            l_cp = (F.binary_cross_entropy_with_logits(pl_c, b["co_y"].clamp(min=0), reduction="none") * pm_).sum() / pm_.sum().clamp(min=1)
+                            hl_c, pl_c = co(co_g, net.id_emb, co_batch["co_vid"])
+                            l_ch = ((-(hl_target(co_batch["co_hp"], co.edges, 0.75) * F.log_softmax(hl_c, -1)).sum(-1)) * cm).sum() / cm.sum()
+                            pm_ = ((co_batch["co_y"] >= 0) & (co_batch["co_vid"] > 0)).float() * cm[:, None]
+                            l_cp = (F.binary_cross_entropy_with_logits(pl_c, co_batch["co_y"].clamp(min=0), reduction="none") * pm_).sum() / pm_.sum().clamp(min=1)
                             co_opt.zero_grad(set_to_none=True)
                             (l_ch + 0.5 * l_cp).backward()
                             co_opt.step()
@@ -1312,7 +2270,9 @@ def main(argv=None):
                         with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=cfg.learner_bf16 and device.type == "cuda"):
                             t_lg = teacher(b)[0]
                         t_lp = torch.log_softmax(t_lg.float(), -1); s_lp = torch.log_softmax(logits, -1)
-                        cm = (torch.ones_like(b["macro"]) if cfg.combat_anchor_rows == "all" else b["macro"] if cfg.combat_anchor_rows == "macro" else ~b["macro"]).float(); ncm = cm.sum().clamp(min=1)     # 拴哪一类步（决策记录 270；all 为全部，决策记录 274）
+                        cm = (torch.ones_like(b["macro"]) if cfg.combat_anchor_rows == "all" else b["macro"] if cfg.combat_anchor_rows == "macro" else ~b["macro"]).float()
+                        anchor_n = counts.anchor(cfg.combat_anchor_rows) if distributed else cm.sum()
+                        ncm = anchor_n.clamp_min(1) * (0.5 if distributed else 1)     # 拴哪一类步（决策记录 270；all 为全部，决策记录 274）
                         kl_row = torch.where(t_lp > -1e30, t_lp.exp() * (t_lp - s_lp), torch.zeros_like(t_lp)).nan_to_num(0.0).sum(-1)
                         l_anc = (kl_row * cm).sum() / ncm
                         loss = loss + anc_coef * l_anc
@@ -1352,60 +2312,43 @@ def main(argv=None):
                             raise SystemExit(0)
                         k_mb += 1; nb += 1
                         continue
-                    # 梯度累积（决策记录 225）：一组 acc_n 个小批的损失按组内小批数平均后累积，组末走一步；acc_n 为 1 时与原来逐小批更新相同
-                    if k_mb % acc_n == 0:
-                        opt.zero_grad(set_to_none=True)
-                        if fh_opt is not None:
-                            fh_opt.zero_grad(set_to_none=True)
-                        g_size = min(acc_n, n_mb_ep - k_mb)
                     (loss / g_size).backward()
                     k_mb += 1
-                    if k_mb % acc_n == 0 or k_mb >= n_mb_ep:
-                        if value_only:          # 只训价值一侧（决策记录 287）：其余参数没有梯度，融合 Adam 不更新它们
-                            for q in nonvalue_params:
-                                q.grad = None
-                        bad = guarded_step(net, opt, cfg.max_grad_norm, own_clip); skipped += bad
-                        if fh_opt is not None and not bool(bad):     # 读数头：梯度已在 guarded_step 里单独裁剪；非有限时跳过
-                            fh_opt.step()
-                        if cfg.weight_decay > 0:    # 解耦权重衰减（决策记录 287）：只训价值时只衰减价值一侧
-                            with torch.no_grad():
-                                torch._foreach_mul_(decay_value if value_only else decay_params, 1.0 - lr_now * cfg.weight_decay)
-                        with torch.no_grad():
-                            gn_ok = (1.0 - bad) * torch.isfinite(guarded_step.last_gn).float()
-                            gn_acc += torch.stack([torch.nan_to_num(guarded_step.last_gn.float(), nan=0.0, posinf=0.0) * gn_ok,
-                                                   (guarded_step.last_gn > cfg.max_grad_norm).float() * gn_ok, gn_ok])
-                    else:
-                        bad = torch.zeros((), device=device)
+                    bad = finish_minibatch(k_mb)
                     with torch.no_grad():
                         r_pi = torch.exp(lp - klp)
-                        kl = (((r_pi - 1) - (lp - klp)) * keep).sum() / keep.sum().clamp(min=1)
+                        kl = (((r_pi - 1) - (lp - klp)) * keep).sum() / ((counts.keep.clamp_min(1) * 0.5) if distributed else keep.sum().clamp(min=1))
                         mb = b["macro"].float(); mm = is_map.float()
                         n_mb, n_mm = mb.sum(), mm.sum()
+                        if distributed:
+                            n_mb, n_mm = counts.macro, counts.map_rows
+                        macro_den = n_mb.clamp_min(1) * (0.5 if distributed else 1)
+                        map_den = n_mm.clamp_min(1) * (0.5 if distributed else 1)
                         # 局外决策单独看熵与价值误差（熵在 entropy 里与战斗步混在一起）；按小批平均后再按“有这类决策的小批”平均，与原来相同
-                        row = torch.stack([l_pi.detach(), l_v.detach(), ent.detach(), kl, ((ratio - 1).abs() > cfg.clip).float().mean(),
-                                           (ent_all * mb).sum() / n_mb.clamp(min=1), ((v - R) ** 2 * mb).sum() / n_mb.clamp(min=1), (n_mb > 0).float(),
-                                           (ent_all * mm).sum() / n_mm.clamp(min=1), (n_mm > 0).float()])
+                        row = torch.stack([l_pi.detach(), row_scale * l_v.detach(), row_scale * ent.detach(), kl, ((ratio - 1).abs() > cfg.clip).float().mean() * row_scale,
+                                           (ent_all * mb).sum() / macro_den, ((v - R) ** 2 * mb).sum() / macro_den, (n_mb > 0).float() * sample_count,
+                                           (ent_all * mm).sum() / map_den, (n_mm > 0).float() * sample_count])
                         acc += torch.where(bad > 0, 0.0, row)
                         if cfg.model.value_hl or cfg.model.combat_aux:
                             r2 = torch.zeros(11, device=device)
                             if cfg.model.value_hl:
                                 v_hl = logq.exp() @ net.hl_centers
-                                r2[0] = l_hl.detach(); r2[1] = ((v_hl - R) ** 2).mean(); r2[2] = l_vs.detach()
+                                r2[0] = row_scale * l_hl.detach(); r2[1] = row_scale * ((v_hl - R) ** 2).mean(); r2[2] = row_scale * l_vs.detach()
                                 hm = -(hl_target(R, net.hl_edges, cfg.hl_sigma) * logq).sum(-1)
-                                r2[3] = (hm * mb).sum() / n_mb.clamp(min=1); r2[4] = ((v_hl - R) ** 2 * mb).sum() / n_mb.clamp(min=1)
-                                r2[5] = ((vs - R) ** 2 * mb).sum() / n_mb.clamp(min=1)
+                                r2[3] = (hm * mb).sum() / macro_den; r2[4] = ((v_hl - R) ** 2 * mb).sum() / macro_den
+                                r2[5] = ((vs - R) ** 2 * mb).sum() / macro_den
                             if cfg.model.combat_aux:
-                                has = (am.sum() > 0).float()
+                                has = (aux_n > 0).float()
                                 r2[6] = l_aw.detach() * has; r2[7] = l_ah.detach() * has
-                                r2[8] = (b["aux_win"] * am).sum() / na * has; r2[9] = (torch.sigmoid(ao[:, 0]) * am).sum() / na * has; r2[10] = has
+                                r2[8] = (b["aux_win"] * am).sum() / na * has; r2[9] = (torch.sigmoid(ao[:, 0]) * am).sum() / na * has; r2[10] = has * sample_count
                             acc2 += torch.where(bad > 0, 0.0, r2)
                         if teacher_on:
                             agree = ((t_lg.argmax(-1) == logits.argmax(-1)).float() * cm).sum() / ncm
-                            acc3 += torch.where(bad > 0, 0.0, torch.stack([l_anc.detach(), agree, (cm.sum() > 0).float()]))
+                            acc3 += torch.where(bad > 0, 0.0, torch.stack([l_anc.detach(), agree, (anchor_n > 0).float() * sample_count]))
                         if skl_on:
                             acc_skl += torch.where(bad > 0, 0.0, torch.stack([l_skl.detach(), agree_s, torch.ones((), device=device),
                                                                               torch.full((), age_s, device=device)]))
-                        ep += torch.where(bad > 0, 0.0, torch.stack([kl, torch.ones((), device=device)]))
+                        ep += torch.where(bad > 0, 0.0, torch.stack([kl, torch.full_like(kl, sample_count)]))
                         pos, neg = (A > 0).float(), (A < 0).float(); lpd = lp.detach()
                         cols = torch.stack([torch.ones_like(ratio), ratio, ratio * ratio, ((ratio - 1).abs() > cfg.clip).float(),
                                             ((ratio < 0.5) | (ratio > 2.0)).float(), lpd, lpd * pos, pos, lpd * neg, neg,
@@ -1413,9 +2356,31 @@ def main(argv=None):
                         diag[epochs_done].index_add_(0, b["ppo_g"], cols * (1.0 - bad))
                     nb += 1
                 epochs_done += 1
+                if distributed:
+                    ep = ddp.total(ep) / 2
                 epoch_kl, epoch_nb = ep.tolist()
                 if epoch_kl / max(epoch_nb, 1) > 1.5 * cfg.target_kl:
                     break
+            if distributed:
+                for metric in (acc, acc2, acc3, fh_acc, rcy_acc):
+                    ddp.dist.all_reduce(metric)
+                    metric.mul_(0.5)
+                ddp.dist.all_reduce(diag)
+                ddp.dist.barrier()
+                if rank:
+                    ddp.side_updates(pipe, rank, net, opt, muon, device)
+                    if ema is not None:
+                        for key, val in net.state_dict().items():
+                            if key in ema:
+                                ema[key].lerp_(val.detach().float(), 1.0 - cfg.ema_decay)
+                    if ca_params:
+                        ca_group = next(g for g in opt.param_groups if any(p is ca_params[0] for p in g["params"]))
+                    total_steps += N
+                    version += 1
+                    del fields, data, per_step, use, perm
+                    continue
+                _shm_release(perm_owner)
+                perm_owner = None
             acc = acc.tolist(); nb_macro, nb_map = acc[7], acc[9]
             n_skip = int(skipped.item()); nb -= n_skip
             if n_skip:
@@ -1547,6 +2512,10 @@ def main(argv=None):
                 if cfg.hl_start is not None and version >= cfg.hl_start and hl_ratio <= cfg.hl_gate:
                     net.hl_beta.fill_(min(1.0, float(net.hl_beta) + 1.0 / max(1, cfg.hl_ramp)))
                 stats["hl_ratio"] = hl_ratio
+            if distributed:
+                phi_changed = "phi_skipped" in phi_stats
+                full = bool(ppg_stats or distill is not None or (phi_changed and opt_phi is None))
+                ddp.side_updates(pipe, rank, net, opt, muon, device, full, phi_changed)
             if ema is not None:
                 with torch.no_grad():
                     for k, v in net.state_dict().items():
@@ -1587,7 +2556,7 @@ def main(argv=None):
                 for k, w in t["bosses"]:
                     b = run_bosses.setdefault(k, [0, 0]); b[0] += int(w); b[1] += 1
             rec = {"time": round(now, 1), "version": version, "total_steps": total_steps, "sps": round(sps), "episodes": len(ended), "dropped": dropped, "stale_steps": stale, "long_kept": long_kept,
-                   **({"macro_deferred": n_deferred, "macro_pending": len(macro_pending)} if cfg.macro_cross_segment else {}),
+                   **({"macro_deferred": n_deferred, "macro_pending": B.n_macro_pending} if cfg.macro_cross_segment else {}),
                    # 同种子成组采集（决策记录 267）：放行的组数与到齐的组数、局外步数、有同伴的步数与平均同伴数、有同伴的步上调整前后优势的均方根、
                    # 各局第一次没有同伴的局外步序号与层数（中位）、还在等的组数
                    **({"group": {"groups": grp_acc.get("groups", 0), "full": grp_acc.get("full", 0), "steps": grp_acc.get("steps", 0),
@@ -1596,7 +2565,7 @@ def main(argv=None):
                                  "rms_adj": round(float(np.sqrt(grp_acc.get("sq_adj", 0.0) / max(grp_acc.get("peer_steps", 0), 1))), 4),
                                  "div_idx": float(np.median(grp_acc["div_idx"])) if grp_acc.get("div_idx") else None,
                                  "div_floor": float(np.median(grp_acc["div_floor"])) if grp_acc.get("div_floor") else None,
-                                 "pending": len(group_pending), "c": round(group_c, 4),
+                                 "pending": B.n_group_pending, "c": round(B.group_c, 4),
                                  "c_hat": round(grp_acc["am"] / grp_acc["mm"], 4) if grp_acc.get("mm", 0.0) > 0 else None}} if cfg.run_group > 1 else {}),
                    "combat_episodes": len(combat), "win_rate": round(win_rate, 4) if combat else None, "return": mean(combat, "reward"),
                    "hp_delta": mean(combat, "hp_delta"), "ep_len": round(float(np.mean([t.get("run_len", t["len"]) for t in ended])), 1),
@@ -1633,7 +2602,7 @@ def main(argv=None):
                    # 这一批结束的整局：死因（局数）与各 Boss 的 [打赢场数, 场数]，键同评测的 deaths、bosses；看板上从开始记录起累计
                    "run_deaths": run_deaths, "run_bosses": run_bosses,
                    # 整局各幕、各类局外决策的入训比例，强制探索改选的一步差与所在局的结局（决策记录 168；看板上累计多批）
-                   **intake_stats(run_items, runs), "lag_split": {k: {j: h.tolist() for j, h in v.items()} for k, v in lag_split.items()},
+                   **(B.intake if B.intake is not None else intake_stats(run_items, runs)), "lag_split": {k: {j: h.tolist() for j, h in v.items()} for k, v in lag_split.items()},
                    "rank_lag": {str(r): [int(a), int(b), round(c / max(a, 1), 2)] for r, (a, b, c) in sorted(rank_lag.items())}, "run_segments": int(sum(1 for t in run_items if t.get("segment"))),
                    # 这一批结束的整局：精英战 [场数, 用的药水瓶数]；各幕 Boss 战开打时 [场数, 手上药水瓶数合计]
                    "run_elite": [int(sum(t["elite_fights"] for t in runs)), int(sum(t["elite_pots"] for t in runs))],
@@ -1661,10 +2630,11 @@ def main(argv=None):
                    **({"luck": {"n": luck[0], "mean": round(luck[1] / luck[0], 5), "rms": round((luck[2] / luck[0]) ** 0.5, 5),
                                "d_rms": round((luck[3] / luck[0]) ** 0.5, 5), "d_rms_cv": round((luck[4] / luck[0]) ** 0.5, 5),
                                "applied": bool(cfg.luck_cv_apply)}} if luck[0] else {}),     # 战斗收尾落差（按幕：[场数, 去均值前的平均]），愚者决策记录第 8 条
-                   "remote_used": int(sum(int(t["fresh"].sum()) for t in trajs if t.get("remote"))), **(bridge.stats() if bridge is not None else {}),
+                   "remote_used": B.remote_used if B.remote_used is not None else int(sum(int(t["fresh"].sum()) for t in trajs if t.get("remote"))), **(bridge.stats() if bridge is not None else {}),
                    "stuck": int(sum(t["stuck"] for t in ended)), "progress": round(progress, 3),
                    "lag": round(float(np.mean([version - 1 - t["vers"][-1] for t in ended])), 2),
-                   "t_collect": round(t_collect, 2), "t_learn": round(t_learn, 2), "t_prep": round(t_prep, 2), "t_ppo": round(t_ppo, 2), "t_mb_wait": round(timing.get("wait", 0.0), 2), "epochs": epochs_done, **{k: round(v, 4) for k, v in stats.items()}}
+                   "t_collect": round(t_collect, 2), "t_learn": round(t_learn, 2), "t_prep": round(t_prep, 2), "t_ppo": round(t_ppo, 2), "t_mb_wait": round(timing.get("wait", 0.0), 2),
+                   **({"t_prep_wait": round(t_prep_wait, 2)} if t_prep_wait is not None else {}), "epochs": epochs_done, **{k: round(v, 4) for k, v in stats.items()}}
             if flush_cards:
                 card_acc = {"cards": [], "ancient": []}
             log.write(json.dumps(rec, ensure_ascii=False) + "\n"); log.flush()
@@ -1677,19 +2647,35 @@ def main(argv=None):
                                                                             "explore_td", "explore_runs", "lag_split", "rank_lag", "cur", "macro_eff", "macro_diag", "boss_deck", "health")), flush=True)
             if version % cfg.save_every == 0:
                 save_checkpoint(ckpt, net, opt, cfg, version, progress, total_steps, phi_steps, vocab_n, ck_extra())
+            # 这一批用完（PPO 的组批线程在小批循环结束时已全部取完）：组批进程的批解除共享内存块，换下一批之前
+            B.release()
+            complete_version = True
+            if terminate_pending:
+                break
     finally:
-        stop.set()
-        if value_probe:
-            value_probe.writer.close()
-        sampler_stop.set()
-        if feeder:
-            feeder.stop.set()
-        save_checkpoint(ckpt, net, opt, cfg, version, progress, total_steps, phi_steps, vocab_n, ck_extra())
-        for p in actors:
-            p.join(timeout=10)
-            if p.is_alive(): p.kill()
-        try: weights_path.unlink()
-        except OSError: pass
+        if rank == 0:
+            if distributed and complete_version:
+                with contextlib.suppress(BrokenPipeError, OSError):
+                    pipe.send(None)
+            stop.set()
+            if perm_owner is not None:
+                _shm_release(perm_owner)
+            if B is not None:
+                B.release()
+            if prep_pipe is not None and not prep_pipe.close(timeout=30):
+                print("组批线程 / 进程 30 秒内没有退出，不再等它（线程随进程退出，进程已强行结束）", flush=True)
+            if value_probe:
+                value_probe.writer.close()
+            sampler_stop.set()
+            if feeder:
+                feeder.stop.set()
+            if not distributed or complete_version:
+                save_checkpoint(ckpt, net, opt, cfg, version, progress, total_steps, phi_steps, vocab_n, ck_extra())
+            for p in actors:
+                p.join(timeout=10)
+                if p.is_alive(): p.kill()
+            try: weights_path.unlink()
+            except OSError: pass
 
 
 if __name__ == "__main__":
