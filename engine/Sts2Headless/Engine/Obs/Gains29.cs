@@ -119,10 +119,12 @@ public sealed partial class Observation
                 case KiHop when arrowed: draw += Var("Cards") * plays; break;
                 case Wrest when mine: draw += Var("Cards"); break;
                 case KiChant when D + R > 0: gen += 1; break;
-                case Florescence or BlotOutTheSky: gen += 1; break;
+                case BlotOutTheSky: gen += 1; break;      // v0.114.0：怒放改成 Transform，进手不变
+                case Optimism: draw += pcs.Hand.Cards.Count(x => x is Sadness); break;      // v0.114.0 新牌
                 case BrightenUp: gen += Var("Sadness") + Var("Joy"); break;
                 case Jest or SorrowfulStrike: gen += Var("Cards") * plays; break;
-                case Vitriol or Rummage: gen += plays; break;
+                case Vitriol: gen += Var("Cards") * plays; break;      // v0.114.0：刻薄塞 Cards 张悲伤
+                case Rummage: gen += plays; break;
                 case MourningBlow: gen += 1; break;
                 case LockedIn when draws.Any(IsShoot): gen += 1; break;
                 // 微光、光子切割、深谋远虑：抽 Cards 张之后从手里选 1 张放回抽牌堆顶，净进手少 1（R1-储君；Glimmer.cs:29-34、PhotonCut.cs:35-36、ThinkingAhead.cs），在封顶之后扣
@@ -200,8 +202,7 @@ public sealed partial class Observation
             if (rh + rd > 0 && me.Creature.GetPower<YahPower>() is { } yah && !InternalFlag(yah, "triggeredThisTurn")) en += yah.Amount;
             int after = pcs.AvailableArrowCount - shots + rh + rd;
             if (shots > 0) gen += discards.Count(x => x is WhistlingArrows);
-            if (c is TrickShot && pcs.AvailableArrowCount >= 1) gen += 1;
-            if (c is ArrowStab && after >= 1 && discards.Any(IsShoot)) gen += 1;
+            if (c is TrickShot) draw += Var("Cards") * shots;      // v0.114.0：射出箭时抽 Cards 张；箭矢戳击不再拿射击牌
             if (IsMelody(c) && me.Creature.GetPower<MotifPower>() is { } motif) draw += motif.Amount * NewMelodyTags(me, c);
 
             // ---- 能力带出的（G14） ----

@@ -88,7 +88,7 @@ public sealed partial class Observation
     static float CardBlockTotal(CardModel c, float pb, int plays) =>
         plays <= 1 ? pb * plays * BlockGains(c) : BlockGains(c) * (pb + (plays - 1) * PbNoStretch(c, pb));
 
-    static bool IsFreePower(AbstractModel l) => l is FreeCardPower or FreeAttackPower or FreeSkillPower or FreePowerPower;
+    static bool IsFreePower(AbstractModel l) => l is FreeAttackPower or FreeSkillPower or FreePowerPower;
 
     /// <summary>不算“免费出牌”时这张牌的费用（照 CardEnergyCost.GetWithModifiers：Local 之后过 TryModifyEnergyCostInCombat、再过 Late，Late 跳过 Free*Power）。X 费为 −1。</summary>
     static int CostNoFree(CardModel c)
@@ -106,14 +106,13 @@ public sealed partial class Observation
         catch { return -1; }
     }
 
-    /// <summary>“免费出牌”还剩几张（FreeCardPower 不限类型；FreeAttack / Skill / Power 按类型，BeforeCardPlayed 每张扣一层），封顶 3。</summary>
+    /// <summary>“免费出牌”还剩几张（v0.114.0 起没有不限类型的 FreeCardPower；FreeAttack / Skill / Power 按类型，BeforeCardPlayed 每张扣一层），封顶 3。</summary>
     static int FreeLayersFor(Player me, CardModel c)
     {
         int n = 0;
         foreach (var pw in me.Creature.Powers)
             n += pw switch
             {
-                FreeCardPower => pw.Amount,
                 FreeAttackPower when c.Type == CardType.Attack => pw.Amount,
                 FreeSkillPower when c.Type == CardType.Skill => pw.Amount,
                 FreePowerPower when c.Type == CardType.Power => pw.Amount,
@@ -140,7 +139,7 @@ public sealed partial class Observation
 
     /// <summary>
     /// 这一步拔出几支你的箭（合股线、呀！、取箭神技用；与合股线原来的模拟同一口径）：对被你扎穿的目标逐段数 HitCounter，到 0 拔出一支；
-    /// 射击牌每次打出（有箭时）再扎进一支，寂灭标过的第一支扎穿即摧毁（QuietusPower.AfterArrowShot 设 DestroyAfterImpaled，第一次箭攻击后移除）；
+    /// 射击牌每次打出（有箭时）再扎进一支（v0.114.0 起寂灭不再摧毁箭：QuietusPower.AfterArrowShot、ArrowStatus.Destroyed 已删）；
     /// 目标被打死时扎着的全部拔出。召回、连根拔起、拧下：目标身上你的箭全部拔出。hit 为攻击段拔出的，death 为目标死亡拔出的。只看有目标的。
     /// </summary>
     static (int hit, int death, int shots) ArrowsOut(CardModel card, Creature? tgt, Player me, bool tgtDead)
@@ -159,12 +158,11 @@ public sealed partial class Observation
             var (pd, _, h) = Preview(card, tgt);
             Preview(card, null);
             if (pd < 0) return (0, 0, shots);
-            bool quietus = me.Creature.HasPower<QuietusPower>();
             for (int r = 0; r < plays; r++)
             {
                 if (shoot && r >= shots) continue;
                 for (int i = 0; i < (int)h && n > 0; i++) { if (--ctr <= 0) { ctr = ImpaleHits; n--; d++; } }
-                if (shoot && !(quietus && r == 0)) n++;
+                if (shoot) n++;
             }
             return (d, tgtDead ? n : 0, shots);
         }
@@ -246,7 +244,7 @@ public sealed partial class Observation
     /// <summary>
     /// 这张牌打出时会自动打出哪些牌（确定的部分），以及额外离开手牌的牌。
     ///   啾 副歌：打出时手里所有带哇或叽的牌（ChoChorus.OnPlay 先取快照，逐张 AutoPlay）。
-    ///   塔罗“愚者”：从手里能打出的牌里随机挑 Cards 张自动打出（TheFool.OnPlay），能打出的不多于 Cards 张时就是全部（之后挑剩下不能打出的，它们移去结算牌堆）；
+    ///   塔罗“愚者”：从手里能打出的牌里随机挑 Cards 张自动打出（TheFool.OnPlay），能打出的不多于 Cards 张时就是全部（v0.114.0 起不能打出的留在手里）；
     ///     能打出的都一样时取前 Cards 张；否则只知道离手的张数。
     ///   塔罗“恶魔”：消耗整手牌，再从抽牌堆顶自动打出同样张数（TheDevil.OnPlay）；顶上已知的部分算进来。
     ///   失落鲁特琴（LostLutePower.AfterCardPlayed）：打出本回合第一张某种旋律时，每个新旋律从抽牌堆顶自动打出层数张；顶上已知的部分算进来。
@@ -271,12 +269,8 @@ public sealed partial class Observation
                     int n = card.DynamicVars.Cards.IntValue;
                     var ok = others.Where(c => !Kw(c).Contains(CardKeyword.Unplayable)).ToList();
                     var bad = others.Where(c => Kw(c).Contains(CardKeyword.Unplayable)).ToList();
-                    hd = -Math.Min(n, others.Count);
-                    if (ok.Count <= n)
-                    {
-                        res.AddRange(ok); gone = new List<CardModel>(ok);
-                        if (n - ok.Count >= bad.Count) gone.AddRange(bad);
-                    }
+                    hd = -Math.Min(n, ok.Count);      // v0.114.0：只挑能打出的（TheFool.OnPlay 不再退回去挑不能打出的牌），不能打出的留在手里
+                    if (ok.Count <= n) { res.AddRange(ok); gone = new List<CardModel>(ok); }
                     else if (ok.All(c => SameCard(c, ok[0]))) { res.AddRange(ok.Take(n)); gone = new List<CardModel>(res); }
                     break;
                 }
@@ -362,12 +356,14 @@ public sealed partial class Observation
                 case KiHop when arrowed: cards += Var("Cards") * plays; break;
                 case Wrest when mine: cards += Var("Cards"); break;
                 case KiChant when pcs.DrawPile.Cards.Count + pcs.DiscardPile.Cards.Count > 0: cards += 1; break;
-                case Florescence or BlotOutTheSky: cards += 1; break;
+                case BlotOutTheSky: cards += 1; break;      // v0.114.0：怒放改成把手里一张牌变成那一箭（Transform），进手不变
+                case Optimism: cards += pcs.Hand.Cards.Count(x => x is Sadness); break;      // v0.114.0 新牌：消耗手里的悲伤，抽同样张数
                 case BrightenUp: cards += Var("Sadness") + Var("Joy"); break;
                 // 往手里塞悲伤（AddGeneratedCardsToCombat 到手牌）：说笑、哀伤打击 Cards 张，刻薄、翻找 1 张（翻找另抽 Cards 张，在 DrawCards 里）；
                 // 悲痛一击最后一次打出后整张变成悲伤回手（GetResultLocationForCardPlay 改成手牌）；凝神从抽牌堆选一张射击牌进手
                 case Jest or SorrowfulStrike: cards += Var("Cards") * plays; break;
-                case Vitriol or Rummage: cards += plays; break;
+                case Vitriol: cards += Var("Cards") * plays; break;      // v0.114.0：刻薄塞 Cards 张悲伤
+                case Rummage: cards += plays; break;
                 case MourningBlow: cards += 1; break;
                 case LockedIn when pcs.DrawPile.Cards.Any(IsShoot): cards += 1; break;
             }
@@ -377,8 +373,7 @@ public sealed partial class Observation
             if (rh + rd > 0 && me.Creature.GetPower<YahPower>() is { } yah && !InternalFlag(yah, "triggeredThisTurn")) en += yah.Amount;
             int after = pcs.AvailableArrowCount - shots + rh + rd;
             if (shots > 0) cards += pcs.DiscardPile.Cards.Count(x => x is WhistlingArrows);
-            if (c is TrickShot && pcs.AvailableArrowCount >= 1) cards += 1;      // 回手看打出前（OnPlayWrapper 在 OnPlay 之前定结算位置）
-            if (c is ArrowStab && after >= 1 && pcs.DiscardPile.Cards.Any(IsShoot)) cards += 1;
+            if (c is TrickShot) cards += Var("Cards") * shots;      // v0.114.0：花样射击射出箭时抽 Cards 张（不再回手）；箭矢戳击改成给瞄准，不再拿射击牌
             // 曲中意
             if (IsMelody(c) && me.Creature.GetPower<MotifPower>() is { } motif) cards += motif.Amount * NewMelodyTags(me, c);
         }

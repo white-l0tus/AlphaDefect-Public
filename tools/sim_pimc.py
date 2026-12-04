@@ -208,16 +208,17 @@ class ModelEvaluator(Evaluator):
     给一个字典时走 sts2rl.infer.InferEngine（inference_mode + forward_infer，可选 tf32 / bf16 / fp16、CPU int8 与线程数，键见 InferEngine），见 make_evaluator。"""
 
     def __init__(self, net, device="cpu", policy_mode: int = MODE_RUN, value_mode: int = MODE_COMBAT, strip_priv: bool = True,
-                 infer: dict | None = None):
+                 infer: dict | None = None, dedup: str | None = None):
         import torch
         from sts2rl.features import Ragged, collate_ragged
         self.torch, self.Ragged, self.collate = torch, Ragged, collate_ragged
         self.net, self.device = net, device
         self.policy_mode, self.value_mode, self.strip_priv = policy_mode, value_mode, strip_priv
+        self.dedup = dedup      # 动作去重的组批模式（features.DEDUP_MODES，TrainConfig.action_dedup）；None 为进程默认值（features.DEDUP）
         self.engine = None
         if infer is not None:
             from sts2rl.infer import InferEngine
-            self.engine = InferEngine(net, device, **infer)
+            self.engine = InferEngine(net, device, dedup=dedup, **infer)
         self.n_fwd = self.n_rows = 0
         self.t_fwd = 0.0
 
@@ -232,7 +233,7 @@ class ModelEvaluator(Evaluator):
             lg, v = self.engine.run(r)
             return self.torch.from_numpy(lg), self.torch.from_numpy(v)
         with self.torch.no_grad():
-            logits, values = self.net(self.collate(r).to(self.device))
+            logits, values = self.net(self.collate(r, dedup=self.dedup).to(self.device))
         return logits.float().cpu(), values.float().cpu()
 
     def forward(self, frames: list[Obs], modes: list[int]):
@@ -258,13 +259,14 @@ class RemoteEvaluator(ModelEvaluator):
     """同 ModelEvaluator，前向交给共用推理进程（sts2rl.infer.serve，经 Unix 套接字 path）：一台机器只载一份模型，
     各搜索分片的帧在推理进程里合成大批。strip_priv 时不发特权特征（推理进程补 0，等价于清零）。"""
 
-    def __init__(self, path: str, policy_mode: int = MODE_RUN, value_mode: int = MODE_COMBAT, strip_priv: bool = True):
+    def __init__(self, path: str, policy_mode: int = MODE_RUN, value_mode: int = MODE_COMBAT, strip_priv: bool = True, dedup: str | None = None):
         import torch
         from sts2rl.features import Ragged
         from sts2rl.infer import InferClient
         self.torch, self.Ragged = torch, Ragged
         self.net, self.device, self.engine = None, "remote", None
         self.policy_mode, self.value_mode, self.strip_priv = policy_mode, value_mode, strip_priv
+        self.dedup = dedup      # 只作记录：共用推理进程按它自己的 InferEngine.dedup 组批（serve 端的检查点配置）
         self.client = InferClient(path, with_priv=not strip_priv)
         self.n_fwd = self.n_rows = 0
         self.t_fwd = 0.0
@@ -278,13 +280,14 @@ class RemoteEvaluator(ModelEvaluator):
 
 
 def make_evaluator(spec: str | None, net, device="cpu", policy_mode: int = MODE_RUN, value_mode: int = MODE_COMBAT,
-                   strip_priv: bool = True) -> ModelEvaluator:
+                   strip_priv: bool = True, dedup: str | None = None) -> ModelEvaluator:
     """按字符串选推理路径（tools/pimc_infer.py 的 --ev）：
       空 / "torch"：原来的 net(batch) + no_grad；
       "fp32" / "tf32" / "bf16" / "fp16"，后面可接 ",int8"、",threads=N"、",nopack"、",fast"、",compile"：InferEngine（例 "fp32,threads=4"）；
       "unix:路径"：共用推理进程（RemoteEvaluator，net 不用；推理进程用 tools/pimc_infer.py serve 起）。
-    各项的偏差与速度见 reports/PIMC推理侧提速.md：搜索上用 fp32（原路径或 "fp32"），bf16、int8 偏差大。"""
-    kw = dict(policy_mode=policy_mode, value_mode=value_mode, strip_priv=strip_priv)
+    各项的偏差与速度见 reports/PIMC推理侧提速.md：搜索上用 fp32（原路径或 "fp32"），bf16、int8 偏差大。
+    dedup：动作去重的组批模式（features.DEDUP_MODES）；None 为进程默认值。共用推理进程（unix:）按推理进程自己的设置。"""
+    kw = dict(policy_mode=policy_mode, value_mode=value_mode, strip_priv=strip_priv, dedup=dedup)
     if not spec or spec == "torch":
         return ModelEvaluator(net, device, **kw)
     if spec.startswith("unix:"):

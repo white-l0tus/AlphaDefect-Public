@@ -34,7 +34,7 @@ import numpy as np
 
 from sts2env.protocol import CAND_FEATS, CAND_INTS, HEADER_INTS, TOK_FEATS, TOK_INTS, TOK_PRIV
 
-from .features import Batch, Ragged, collate_ragged
+from .features import Batch, Ragged, collate_ragged, dedup_from_config
 
 PRECISIONS = ("fp32", "tf32", "bf16", "fp16")
 T_INFER, T_STATS, T_ERROR = 1, 2, 9
@@ -61,13 +61,15 @@ def parse_spec(spec: str) -> dict:
 
 
 def load_net(ckpt: str, device: str = "cpu", ema: bool = False):
-    """按 boss_pimc.Runner 的办法载入检查点（ema 时有滑动平均权重就用它）。"""
+    """按 boss_pimc.Runner 的办法载入检查点（ema 时有滑动平均权重就用它）。
+    检查点训练配置里的动作去重（action_dedup / action_dedup_scope）记在 net.action_dedup（组批模式），InferEngine 默认照它组批。"""
     import torch
     from .model import ModelConfig, PolicyValueNet, load_state
     blob = torch.load(ckpt, map_location="cpu", weights_only=False)
     net = PolicyValueNet(ModelConfig(**blob["config"]["model"])).eval()
     state = blob.get("ema_state") if ema and blob.get("ema_state") else blob["state"]
     load_state(net, state)
+    net.action_dedup = dedup_from_config(blob.get("config"))
     return net.to(device)
 
 
@@ -111,8 +113,10 @@ class InferEngine:
     """一个网络的推理入口。run(r) → (对数几率 float32[N, W], 价值 float32[N])（numpy，CPU）。见模块说明。"""
 
     def __init__(self, net, device: str = "cpu", precision: str = "fp32", int8: bool = False, threads: int = 0, packed: bool = True,
-                 fast: bool = False, compile: bool = False):
+                 fast: bool = False, compile: bool = False, dedup: str | None = None):
         import torch
+        # 动作去重的组批模式：给了用给的；否则用 load_net 记在网络上的（检查点配置）；都没有时 None = 进程默认值（features.DEDUP）
+        self.dedup = dedup if dedup is not None else getattr(net, "action_dedup", None)
         if precision not in PRECISIONS:
             raise ValueError(f"precision 只能是 {PRECISIONS}")
         self.torch = torch
@@ -179,7 +183,7 @@ class InferEngine:
 
     def run(self, r: Ragged) -> tuple[np.ndarray, np.ndarray]:
         t0 = time.perf_counter()
-        b = collate_ragged(r)
+        b = collate_ragged(r, dedup=self.dedup)
         self.t_collate += time.perf_counter() - t0
         return self.run_batch(b)
 
@@ -356,7 +360,7 @@ def serve(engine: InferEngine, path: str, wait_ms: float = 2.0, max_rows: int = 
         err, b = None, None
         try:
             r = reqs[0][1] if len(reqs) == 1 else Ragged.concat([q[1] for q in reqs])
-            b = collate_ragged(r)
+            b = collate_ragged(r, dedup=engine.dedup)
         except Exception:
             import traceback
             err = traceback.format_exc()

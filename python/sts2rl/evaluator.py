@@ -42,7 +42,7 @@ from .actor import DECK_BINS, MODE_COMBAT, MODE_RUN, ancient_offer, cand_name, c
 from .catalog import Catalog
 from .curriculum import CombatCurriculum, CurriculumConfig
 from .replay import describe
-from .features import Ragged, collate_ragged
+from .features import Ragged, collate_ragged, dedup_mode, dedup_valid, set_dedup
 from .model import PolicyValueNet
 
 
@@ -108,8 +108,10 @@ def _watch_parent(parent: int) -> None:
             os._exit(0)
 
 
-def _worker_init(model_cfg, tasks, counters, stop_event, caps, loop_log, device: str = "cpu", all_dir: str | None = None, merge: bool = False) -> None:
+def _worker_init(model_cfg, tasks, counters, stop_event, caps, loop_log, device: str = "cpu", all_dir: str | None = None, merge: bool = False,
+                 dedup: str = "off") -> None:
     torch.set_num_threads(1)
+    set_dedup(dedup)
     threading.Thread(target=_watch_parent, args=(os.getppid(),), daemon=True).start()
     dev = torch.device(device if device != "cuda" or torch.cuda.is_available() else "cpu")
     if dev.type == "cuda":
@@ -117,7 +119,7 @@ def _worker_init(model_cfg, tasks, counters, stop_event, caps, loop_log, device:
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
     _W.update(net=PolicyValueNet(model_cfg).eval().to(dev), device=dev, version=None, tasks=tasks, counters=counters,
-              stop=_Alive(stop_event, os.getppid()), caps=caps, loop_log=loop_log, all_dir=all_dir, merge=merge)
+              stop=_Alive(stop_event, os.getppid()), caps=caps, loop_log=loop_log, all_dir=all_dir, merge=merge, dedup=dedup)
 
 
 def _worker_drain(snapshot: str, version: int, envs: int) -> list[dict]:
@@ -137,7 +139,17 @@ def _worker_drain(snapshot: str, version: int, envs: int) -> list[dict]:
         with c.get_lock():
             c.value += 1
     return play(_W["net"], _W["device"], next_task, envs, _W["stop"], done_one, _W["caps"], _W["loop_log"], version, all_dir=_W["all_dir"],
-                policy={"merge": True} if _W.get("merge") else None, time_cap=_W["caps"].get("_time", 600.0))
+                policy=_worker_policy(), time_cap=_W["caps"].get("_time", 600.0))
+
+
+def _worker_policy() -> dict | None:
+    """评测进程的出手方式：按等价动作合并（eval_merge_equiv）、动作去重（action_dedup，与训练同一个设置）；都关时为 None（与原来相同）。"""
+    pol = {}
+    if _W.get("merge"):
+        pol["merge"] = True
+    if _W.get("dedup", "off") != "off":
+        pol["dedup"] = _W["dedup"]
+    return pol or None
 
 
 # ---------------------------------------------------------------- 评测主循环
@@ -148,6 +160,7 @@ def _loop(cfg, weights_path: str, run_dir: Path, stop_event) -> None:
     if why:
         print(f"评测：无法设置 CPU 上限（{why}），只靠空闲调度", flush=True)
     torch.set_num_threads(1)
+    set_dedup(dedup_mode(cfg.action_dedup, cfg.action_dedup_scope))     # 动作去重：与训练同一个设置（评测进程各自在 _worker_init 里再设）
     alive = _Alive(stop_event, os.getppid())
     net = PolicyValueNet(cfg.model).eval()
     snapshot = str((Path("/dev/shm") if Path("/dev/shm").exists() else run_dir) / f"sts2rl_eval_{os.getpid()}.pt")
@@ -159,7 +172,8 @@ def _loop(cfg, weights_path: str, run_dir: Path, stop_event) -> None:
             "fight": cfg.max_steps_fight}   # 整局里单场战斗的步数上限（None 不限；亡灵契约师决策记录第 10 条）
     pool = ProcessPoolExecutor(cfg.eval_workers, mp_context=ctx, initializer=_worker_init,
                                initargs=(cfg.model, tasks, counters, stop_event, caps, str(run_dir / "eval_loops.txt"), cfg.eval_device,
-                                         str(run_dir / "eval_replays") if cfg.eval_replay_all else None, cfg.eval_merge_equiv))
+                                         str(run_dir / "eval_replays") if cfg.eval_replay_all else None, cfg.eval_merge_equiv,
+                                         dedup_mode(cfg.action_dedup, cfg.action_dedup_scope)))
     try:
         _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, counters)
     finally:
@@ -624,6 +638,12 @@ def merge_route(items) -> dict[str, list[int]]:
     return out
 
 
+def _dd_of(dd: str | None) -> str:
+    """play 的 dedup（None 为本进程默认值）→ 实际模式。"""
+    from . import features
+    return features.DEDUP if dd is None else dd
+
+
 def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict | None = None, loop_log: str | None = None,
          version: int | None = None, replay_all: bool = False, on_result=None, all_dir: str | None = None, policy: dict | None = None,
          time_cap: float | None = 600.0) -> list[dict]:
@@ -642,11 +662,14 @@ def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict
     "mode_as": 网络输入的对局模式一律换成这个（引擎照常按原模式打；模式一致性对照，决策记录 204），
     "mode_cmp": 每步另用这个模式再算一遍，累计到 policy["_cmp"]：[步数, 两种模式贪心动作相同的步数, KL(原模式 ‖ 对照模式) 之和],
     "merge": 为真时贪心按等价动作合并（sts2rl.greedy.merged_argmax，决策记录 205），不按单个候选取最大，
+    "dedup": 动作去重模式（features.DEDUP_MODES，TrainConfig.action_dedup）：组批时重复候选不打分、概率为 0；不给时用本进程的默认值（features.DEDUP），
+    打开时 "merge" 等同逐候选取最大（重复候选概率已是 0），强制探索只在代表候选里改选，
     "bias": {"cards": 卡牌词表名集合, "delta": 加分} 成套偏离测试（决策记录 265）：整局的选卡奖励与商店里，候选涉及这些牌（商店只算买）的对数几率加 delta 再取最大，
     其余决策照原样}。"""
     out = []
     vocab = Catalog().vocab
     pol = policy or {}
+    dd = pol.get("dedup")       # None：用本进程的组批默认值（features.DEDUP）
     rng = np.random.default_rng(pol.get("seed", 0))
     explore = {k: float(v) for k, v in (pol.get("explore") or {}).items() if float(v) > 0}
     snap_of: dict[int, str] = {}; boss3: dict[int, dict] = {}
@@ -809,9 +832,9 @@ def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict
             with torch.no_grad():
                 rg = Ragged.from_obs([obs[i] for i in ids], modes)
                 # 成员结构不同的集成（tools/ability_test.py 的 EnsembleNet）自己按各成员的配置组批
-                logits, _ = net.from_ragged(rg, device) if hasattr(net, "from_ragged") else net(collate_ragged(rg).to(device))
+                logits, _ = net.from_ragged(rg, device, dedup=dd) if hasattr(net, "from_ragged") else net(collate_ragged(rg, dedup=dd).to(device))
                 if pol.get("mode_cmp") is not None:
-                    l2, _ = net(collate_ragged(Ragged.from_obs([obs[i] for i in ids], np.full(len(ids), pol["mode_cmp"]))).to(device))
+                    l2, _ = net(collate_ragged(Ragged.from_obs([obs[i] for i in ids], np.full(len(ids), pol["mode_cmp"])), dedup=dd).to(device))
                     lp1, lp2 = torch.log_softmax(logits.float(), -1), torch.log_softmax(l2.float(), -1)
                     ok = torch.isfinite(lp1)
                     kl = torch.where(ok, lp1.exp() * (lp1 - lp2), torch.zeros_like(lp1)).sum(-1)
@@ -844,7 +867,11 @@ def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict
                     pr = torch.softmax(logits.float() / float(pol["temp"]), -1).cpu().numpy().astype(np.float64)
                     acts = [int(rng.choice(len(row), p=row / row.sum())) for row in pr]
                 for k, i in enumerate(ids):
-                    if explore and mode_of[i] == MODE_RUN and is_macro(obs[i]) and (ex := explore_choice(obs[i], acts[k], vocab, explore, rng)) is not None:
+                    if not (explore and mode_of[i] == MODE_RUN and is_macro(obs[i])):
+                        continue
+                    # 动作去重：只在代表候选里改选（按这一批实际的组批模式；没去重的帧为 None，与原来相同）
+                    vk = dedup_valid(obs[i], _dd_of(dd), True)
+                    if (ex := explore_choice(obs[i], acts[k], vocab, explore, rng, valid=vk)) is not None:
                         acts[k] = ex[1]
             for k, (i, a) in enumerate(zip(ids, acts)):
                 if mode_of[i] == MODE_RUN and is_macro(obs[i]):

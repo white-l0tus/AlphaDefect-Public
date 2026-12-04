@@ -358,13 +358,19 @@ class RunTreeRunner(T.TreeRunner):
             hy = a.net_mode == "hybrid" and o.in_combat and sel     # 混合：出手与先验用整局模式，搜索的估值用战斗模式
             act3 = room == "Boss" and fight is not None and fight["act"] == 2
             root = self.cframe(o, act3) if cm else o
-            logits, _ = self.ev.forward([root], [MODE_COMBAT if cm else MODE_RUN])
-            p = torch.softmax(logits[0, :n].double(), -1).numpy()
+            if n == 1 and a.fast_greedy:
+                # E2（2026-12-01）：候选只有一个时不做前向。单个 logit 的 double softmax 恒为 [1.0]，argmax 为 0，
+                # 搜索（n > 1 才进）、选路偏置（n > 1）也不会走，所以出手、回放的概率与原来逐位相同（同 Rust run_eval 的单候选捷径）
+                p = np.ones(1, dtype=np.float64)
+            else:
+                logits, _ = self.ev.forward([root], [MODE_COMBAT if cm else MODE_RUN])
+                p = torch.softmax(logits[0, :n].double(), -1).numpy()
             greedy = int(np.argmax(p))
             act = greedy
             if self.map_bias and n > 1 and o.decision.name == "MAP":
                 # 选路偏置（局外适应搜索的探针）：给指定类型的地图节点在对数概率上加分后取最大；不给 --map-bias 时不走这里
-                lg = np.log(np.maximum(p, 1e-12))
+                # 动作去重打开时重复候选的 p 为 0：给 −inf，加分后也不会被选（关时与原来逐位相同）
+                lg = np.log(np.maximum(p, 1e-12)) if self.dedup == "off" else np.where(p > 0, np.log(np.maximum(p, 1e-12)), -np.inf)
                 for c in range(n):
                     nm = cand_name(o, c, self.vocab)
                     t = nm.split(":", 1)[1] if nm.startswith("MAPNODE:") else None
@@ -500,6 +506,11 @@ def parse(argv: list[str] | None = None):
     ap.add_argument("--replays", default="", help="每局另存整局回放到这个目录（胜率小模型的带搜索数据）；默认不存")
     ap.add_argument("--labels", action="store_true",
                     help="每个搜过的根写一行到 labels_s<分片>.jsonl：根帧原始字节与改进后的分布（训练中用搜索的试点，sts2rl/search_kl.py 读）")
+    ap.add_argument("--no-fast-greedy", dest="fast_greedy", action="store_false",
+                    help="关掉 E2 的两条捷径（单候选不前向、纯贪心不起推演进程），恢复原来的执行路径（计时对照用；结果相同）")
+    # 动作去重（2026-12-02，TrainConfig.action_dedup）：默认按检查点配置（旧检查点为关），--sims 0 的贪心与训练、常规评测同一个组批
+    from sts2rl.features import add_dedup_args
+    add_dedup_args(ap)
     a = ap.parse_args(argv)
     a.run_labels = a.labels
     a.reseed_rewards = not a.no_reseed_rewards
@@ -508,6 +519,10 @@ def parse(argv: list[str] | None = None):
     a.residual = ""; a.residual_scale = 1.0; a.temp = 0.0; a.save_frames = False; a.sims0 = 1; a.rounds = 1; a.leaf = 0
     a.ema = False; a.infer = ""; a.roll = 0; a.roll_mix = 1.0; a.oracle = False; a.value_ckpts = ""; a.labels = False; a.value_replace = False
     a.items = ""
+    # E2（2026-12-01）：战斗、局外的搜索都关掉（--sims 0 且 --macro-sims 0）时 search() 一次也不会调，推演进程不起、不 warm
+    # （boss_pimc.Runner 在 no_search 时 workers = []）。实机进程、网络、rng 不变，结果与原来逐位相同；--no-fast-greedy 恢复原行为（计时对照用）
+    if a.fast_greedy and a.sims <= 0 and a.macro_sims <= 0:
+        a.no_search = True
     return a
 
 

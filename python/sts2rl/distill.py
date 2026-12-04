@@ -23,7 +23,9 @@ import torch
 import torch.nn.functional as F
 from sts2env.protocol import FORMAT_VERSION
 
-from .features import Ragged, collate_ragged
+from . import features as _features
+from .features import Ragged, collate_ragged, dedup_rows
+from .greedy import rep_actions
 
 
 class DistillBuffer:
@@ -67,6 +69,8 @@ class DistillBuffer:
                 self.bad_files += 1      # 观测格式不对或文件坏了：丢掉，记数
                 continue
             label, changed = rec["label"], rec["changed"]
+            if _features.DEDUP != "off":     # 动作去重（config.action_dedup）：标签若是重复候选，换成同类的代表（那里的对数几率是 −inf）
+                label = rep_actions(rec["view"], label, dedup_rows(rec["view"], _features.DEDUP))[0].astype(np.asarray(label).dtype)
             was = net.training
             net.eval()
             agree = self._agree(net, rec["view"], label, device, bf16)

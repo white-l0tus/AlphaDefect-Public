@@ -120,7 +120,8 @@ class TreeRunner(boss_pimc.Runner):
                 b = self.torch.load(path, map_location="cpu", weights_only=False)
                 net = PolicyValueNet(ModelConfig(**b["config"]["model"])).eval().to(a.device)
                 load_state(net, b["state"])
-                self.vev.append(self.X.make_evaluator(None, net, a.device, policy_mode=MODE_COMBAT, value_mode=MODE_COMBAT, strip_priv=True))
+                self.vev.append(self.X.make_evaluator(None, net, a.device, policy_mode=MODE_COMBAT, value_mode=MODE_COMBAT, strip_priv=True,
+                                                      dedup=self.dedup))
 
     def _values(self, frames: list, values, need: list[int]):
         """need 里那几行的估值换成主网络与 --value-ckpts 各网络价值头的平均（其余行不用估值，不另算）。"""

@@ -58,16 +58,17 @@ class EnsembleNet(torch.nn.Module):
     def forward(self, b: dict):
         return self.combine([m(b) for m in self.nets])
 
-    def from_ragged(self, rg, device):
+    def from_ragged(self, rg, device, dedup=None):
         """成员结构不同（有的开局外帧扩展注意力，决策记录 262）时各自按自己的配置组批（2026-11-05 跨峰集成测试）：
-        组批的默认值只跟着最后建的网络走，混用会把一部分成员喂错（第 274 条那次第 165,018 版评出 56.2% 就是这样）。"""
+        组批的默认值只跟着最后建的网络走，混用会把一部分成员喂错（第 274 条那次第 165,018 版评出 56.2% 就是这样）。
+        dedup：动作去重模式（play 的 policy["dedup"]），全部成员用同一个（None 为进程默认值，按 --ckpt 的配置设好）。"""
         from sts2rl.features import collate_ragged
         batches = {}
         outs = []
         for m in self.nets:
             att = bool(getattr(m, "cfg", None) and m.cfg.macro_attend)
             if att not in batches:
-                batches[att] = collate_ragged(rg, attend=att).to(device)
+                batches[att] = collate_ragged(rg, attend=att, dedup=dedup).to(device)
             outs.append(m(batches[att]))
         return self.combine(outs)
 
@@ -133,9 +134,15 @@ def main() -> None:
     ap.add_argument("--explore-probs", default=None,
                     help="局外强制探索的概率（JSON，如 {\"card_reward\": 0.1}；类别见 config.explore_probs），给了就不看检查点配置；"
                          "构筑价值模型的数据要见到模型平时不做的构筑（2026-11-03，决策记录 252）")
+    from sts2rl.features import add_dedup_args, resolve_dedup, set_dedup
+    add_dedup_args(ap)
     a = ap.parse_args()
     torch.set_num_threads(2)
     net, blob = load_net(a.ckpt)
+    # 动作去重（TrainConfig.action_dedup）：默认按 --ckpt 的训练配置，命令行可覆盖；集成的成员都按这一个模式组批
+    dd = set_dedup(resolve_dedup(a, blob.get("config")))
+    if dd != "off":
+        print(f"动作去重：{dd}", flush=True)
     net = net.to(a.device)
     version = int(blob["version"])
     members = [version]
@@ -195,7 +202,7 @@ def main() -> None:
                                  "pos": run_pos(r), **r}, ensure_ascii=False) + "\n")
             fh.flush()
         policy = {"temp": a.temp, "explore": json.loads(a.explore_probs) if a.explore_probs else (blob["config"].get("explore_probs") if a.explore else None), "seed": k * 7919 + 1 + (a.policy_seed or 0) * 100003, "boss3_snap": True, "boss_snaps": a.boss_snaps,
-                  "merge": a.merge_equiv}
+                  "merge": a.merge_equiv, **({"dedup": dd} if dd != "off" else {})}
         if a.bias:
             arch = json.loads((Path(__file__).with_name("defect_archetypes.json")).read_text(encoding="utf-8"))[a.bias]
             policy["bias"] = {"cards": {"CARD." + c for c in arch["cards"]}, "delta": a.bias_delta}

@@ -35,7 +35,7 @@ public sealed partial class Observation
             _f[1] = arrows.Count;
             _f[2] = arrows.Count(a => a.Status == ArrowStatus.Retrieved);
             _f[3] = arrows.Count(a => a.Status == ArrowStatus.Away);
-            _f[4] = arrows.Count(a => a.Status == ArrowStatus.Destroyed);
+            _f[4] = 0;   // v0.114.0: ArrowStatus.Destroyed removed (Quietus no longer destroys arrows); slot kept, always 0
             foreach (var e in CombatManager.Instance.History.Entries)
             {
                 switch (e)
@@ -52,10 +52,19 @@ public sealed partial class Observation
             _f[8] = PlayedCho(me) ? 1 : 0;
             _f[9] = PlayedKi(me) ? 1 : 0;
             _f[10] = MegaCrit.Sts2.Core.Commands.MelodyCmd.MelodiesThisTurn(me);
-            _f[11] = MegaCrit.Sts2.Core.Commands.MelodyCmd.MelodyCardsPlayedThisTurn(me);
+            _f[11] = MelodyCardsPlayedThisTurn(me);
             Emit(null, TokenKind.CombatStat, 0, Zone.Ally, playerTok, 0);
         }
         catch { }
+    }
+
+    /// <summary>v0.114.0 removed MelodyCmd.MelodyCardsPlayedThisTurn; same count as the v0.113.1 game method (finished plays this turn
+    /// carrying any melody tag, each card counted once).</summary>
+    static int MelodyCardsPlayedThisTurn(Player me)
+    {
+        var cs = me.Creature.CombatState;
+        return CombatManager.Instance.History.CardPlaysFinished.Count(e => e.HappenedThisTurn(cs) && e.CardPlay.Player == me
+            && (e.CardPlay.Card.Tags.Contains(CardTag.Wah) || e.CardPlay.Card.Tags.Contains(CardTag.Cho) || e.CardPlay.Card.Tags.Contains(CardTag.Ki)));
     }
 
     /// <summary>格式 24：扎穿的能力记录 12 扎着几支箭，13 全部拔出还要打几段有力攻击（当前这支还差 HitCounter 段，之后每支 3 段；扎着的箭先进先出）。</summary>
@@ -144,7 +153,8 @@ public sealed partial class Observation
             return c switch
             {
                 MegaCrit.Sts2.Core.Models.Cards.Jest or MegaCrit.Sts2.Core.Models.Cards.SorrowfulStrike => c.DynamicVars.Cards.IntValue,
-                MegaCrit.Sts2.Core.Models.Cards.Rummage or MegaCrit.Sts2.Core.Models.Cards.Vitriol => 1,
+                MegaCrit.Sts2.Core.Models.Cards.Rummage => 1,
+                MegaCrit.Sts2.Core.Models.Cards.Vitriol => c.DynamicVars.Cards.IntValue,      // v0.114.0：刻薄塞 Cards 张
                 MegaCrit.Sts2.Core.Models.Cards.BrightenUp => c.DynamicVars["Sadness"].IntValue,
                 _ => 0,
             };
@@ -323,7 +333,7 @@ public sealed partial class Observation
                 killed = dead.Count > 0 ? dead : null;
             }
 
-            // 合股线：这一步拔出几支你的箭（第五轮：改用 ArrowsOut，寂灭标过的第一支扎穿即摧毁、目标死了也不回来）
+            // 合股线：这一步拔出几支你的箭（第五轮：改用 ArrowsOut；v0.114.0 起寂灭不再摧毁箭）
             if (twine != null && tgt != null)
             {
                 var (dh, dd, _) = ArrowsOut(card, tgt, me, tgtDead);

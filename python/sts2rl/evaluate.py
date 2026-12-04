@@ -17,11 +17,13 @@ from sts2env import VecEnv
 from .catalog import Catalog
 from .config import TrainConfig
 from .curriculum import CombatCurriculum
-from .features import Ragged, collate_ragged
+from .features import Ragged, add_dedup_args, collate_ragged, resolve_dedup
 from .model import ModelConfig, PolicyValueNet, load_state
 
 
-def evaluate(net: PolicyValueNet | None, n: int, progress: float, envs: int = 8, greedy: bool = True, seed: int = 12345) -> dict:
+def evaluate(net: PolicyValueNet | None, n: int, progress: float, envs: int = 8, greedy: bool = True, seed: int = 12345,
+             dedup: str | None = None) -> dict:
+    """dedup：动作去重模式（features.DEDUP_MODES；None 为进程默认值）。"""
     cur = CombatCurriculum(Catalog(), seed=seed)
     specs = [cur.sample(progress) for _ in range(n)]
     rng = np.random.default_rng(seed)
@@ -52,7 +54,7 @@ def evaluate(net: PolicyValueNet | None, n: int, progress: float, envs: int = 8,
                 acts = [int(rng.integers(obs[i].num_actions)) for i in ids]
             else:
                 with torch.no_grad():
-                    logits, _ = net(collate_ragged(Ragged.from_obs([obs[i] for i in ids])).to("cpu"))
+                    logits, _ = net(collate_ragged(Ragged.from_obs([obs[i] for i in ids]), dedup=dedup).to("cpu"))
                 acts = (logits.argmax(-1) if greedy else torch.distributions.Categorical(logits=logits).sample()).tolist()
             for i, a in zip(ids, acts):
                 env.send_step(i, a)
@@ -71,13 +73,15 @@ def main(argv=None):
     p.add_argument("--checkpoint"); p.add_argument("--random", action="store_true")
     p.add_argument("--n", type=int, default=400); p.add_argument("--progress", type=float, default=0.0)
     p.add_argument("--envs", type=int, default=8); p.add_argument("--sample", action="store_true", help="按策略分布采样（默认贪心）")
+    add_dedup_args(p)
     a = p.parse_args(argv)
-    net = None
+    net, dd = None, "off"
     if not a.random:
         blob = torch.load(a.checkpoint, map_location="cpu", weights_only=False)
         mc = ModelConfig(**blob["config"]["model"])
         net = PolicyValueNet(mc); load_state(net, blob["state"]); net.eval()
-    print(json.dumps(evaluate(net, a.n, a.progress, a.envs, greedy=not a.sample), ensure_ascii=False, indent=1))
+        dd = resolve_dedup(a, blob.get("config"))      # 动作去重：默认按检查点的训练配置，命令行可覆盖
+    print(json.dumps(evaluate(net, a.n, a.progress, a.envs, greedy=not a.sample, dedup=dd), ensure_ascii=False, indent=1))
 
 
 if __name__ == "__main__":

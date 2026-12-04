@@ -121,7 +121,13 @@ class Runner:
             from future_heads import attach_residual
             self.residual = attach_residual(net, a.residual, a.device, scale=a.residual_scale)
         # 推理路径（--infer，sim_pimc.make_evaluator）：空为原路径 net(batch)；"fp32" 等为 InferEngine；"unix:路径" 为共用推理进程
-        self.ev = X.make_evaluator(a.infer or None, net, a.device, policy_mode=MODE_COMBAT, value_mode=MODE_COMBAT, strip_priv=True)
+        # 动作去重（TrainConfig.action_dedup）：命令行（run_search 的 --action-dedup / --no-action-dedup / --action-dedup-scope）优先，否则按检查点配置；
+        # 旧检查点没有这一项为 "off"，与原来逐位相同。设成本进程的组批默认值，搜索里各处组批都一致
+        from sts2rl.features import resolve_dedup, set_dedup
+        self.dedup = set_dedup(resolve_dedup(a, blob.get("config")))
+        if self.dedup != "off":
+            print(f"动作去重：{self.dedup}（重复候选不打分、概率为 0）", flush=True)
+        self.ev = X.make_evaluator(a.infer or None, net, a.device, policy_mode=MODE_COMBAT, value_mode=MODE_COMBAT, strip_priv=True, dedup=self.dedup)
         self.P = X.PimcParams(tau=a.tau, k=a.k, sims0=a.sims0, rounds=a.rounds, leaf=a.leaf, z=a.z)
         log = open(os.path.join(a.out, f"engine_s{a.k_shard}.log"), "ab")
         dll = Path(a.dll)
