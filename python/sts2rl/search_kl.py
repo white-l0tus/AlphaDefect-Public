@@ -28,13 +28,22 @@ import torch
 from sts2env.protocol import parse
 
 from .actor import MODE_RUN
-from .features import Ragged, collate_ragged
-from .model import packed_meta
+from . import features as _features
+from .features import Ragged, collate_ragged, dedup_classes
+from .model import batch_to, cand_attn_meta, packed_meta, unified_packed_meta
 
 
 class SearchKL:
-    def __init__(self, label_dir: str, batch: int, buffer: int, max_age: int, min_n: int, packed: bool, device, seed: int = 0):
+    def __init__(self, label_dir: str, batch: int, buffer: int, max_age: int, min_n: int, packed: bool, device, seed: int = 0,
+                 cand_attn: bool = False, unified_cand: bool = False, need_pk: bool | None = None, need_upk: bool | None = None,
+                 cand_attn_cross: bool = True):
         self.dir, self.batch, self.max_age, self.min_n, self.packed, self.device = label_dir, batch, max_age, min_n, packed, device
+        self.cand_attn = cand_attn      # 附上候选注意力头的分桶下标（model.cand_attn_meta），与 PPO 小批相同
+        self.unified_cand = unified_cand        # 架构 1（model.unified_cand）：packed 时另附 upk_*（model.unified_packed_meta），与 PPO 小批相同
+        # 标签批只有学生读（train.batch_needs）：packed 时 pk_* / upk_* 各自没人读就不算；None 时按原来的行为（pk_* 总附、upk_* 跟 unified_cand）
+        self.need_pk = packed and (True if need_pk is None else bool(need_pk))
+        self.need_upk = packed and (bool(unified_cand) if need_upk is None else bool(need_upk))
+        self.cand_attn_cross = cand_attn_cross      # cand_attn_meta 的 cross（False 时只按候选数分桶、不带 core_idx / core_mask）
         self.buf: deque = deque(maxlen=buffer)
         self.lock = threading.Lock()
         self.offsets: dict[str, int] = {}
@@ -108,19 +117,27 @@ class SearchKL:
                     time.sleep(5.0)
                     continue
                 obs = [parse(raw) for raw, _, _ in items]
-                bt = collate_ragged(Ragged.from_obs(obs, np.full(len(obs), MODE_RUN)))
+                rg = Ragged.from_obs(obs, np.full(len(obs), MODE_RUN))
+                dd = _features.DEDUP        # 动作去重（config.action_dedup，学习进程启动时设好）：与 PPO 小批同一个模式
+                bt = collate_ragged(rg, dedup=dd)
                 d = dict(bt.__dict__)
-                if self.packed:
+                if self.need_pk:
                     d.update(packed_meta(bt.core_idx, bt.core_mask))
+                if self.need_upk:
+                    d.update(unified_packed_meta(bt.core_idx, bt.core_mask, bt.cand_step))
+                if self.cand_attn:
+                    d.update(cand_attn_meta(bt.core_idx, bt.core_mask, bt.cand_step, bt.cand_slot, bt.width, cross=self.cand_attn_cross))
                 width = max(len(t) for _, t, _ in items)
                 tgt = np.zeros((len(items), width), np.float32)
                 for j, (_, t, _) in enumerate(items):
                     tgt[j, :len(t)] = t
+                if dd != "off":     # 动作去重：重复候选的目标概率并到同类的代表上（那里学生的对数几率是 −inf，留着 KL 会是无穷大）
+                    tgt = fold_targets(rg, tgt, dd)
                 ages = np.array([self.version - v for _, _, v in items], np.float32)
 
                 def cpu(v):
                     return torch.from_numpy(np.ascontiguousarray(v)).pin_memory() if torch.cuda.is_available() else torch.from_numpy(np.ascontiguousarray(v))
-                dc = {k: (cpu(v) if isinstance(v, np.ndarray) else [(cpu(i), kg) for i, kg in v] if k == "groups" else v) for k, v in d.items()}
+                dc = {k: batch_to(k, v, cpu) for k, v in d.items()}
                 self.q.put((dc, cpu(tgt), float(ages.mean())))
             except Exception as e:
                 self.stat["err"] = f"组批：{e}"[:200]
@@ -134,14 +151,26 @@ class SearchKL:
             self.stat["empty"] += 1
             return None
         dev = self.device
-        d = {k: (v.to(dev, non_blocking=True) if torch.is_tensor(v) else [(i.to(dev, non_blocking=True), kg) for i, kg in v] if k == "groups" else v)
-             for k, v in dc.items()}
+        d = {k: batch_to(k, v, lambda t: t.to(dev, non_blocking=True), torch.Tensor) for k, v in dc.items()}
         self.stat["batches"] += 1
         return d, tgt.to(dev, non_blocking=True), age
 
     def size(self) -> int:
         with self.lock:
             return len(self.buf)
+
+
+def fold_targets(rg: Ragged, tgt: np.ndarray, mode: str) -> np.ndarray:
+    """动作去重：每行目标分布里重复候选的概率加到其等价类的代表候选上（features.dedup_classes），总和不变。"""
+    cls = dedup_classes(rg, mode)
+    out = np.zeros_like(tgt)
+    for j in range(len(rg)):
+        c0, c1 = int(rg.cand_off[j]), int(rg.cand_off[j + 1])
+        n = min(c1 - c0, tgt.shape[1])
+        rep = cls[c0:c0 + n] - c0
+        np.add.at(out[j], rep, tgt[j, :n])
+        out[j, n:] = tgt[j, n:]
+    return out
 
 
 def kl_loss(logits: torch.Tensor, tgt: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

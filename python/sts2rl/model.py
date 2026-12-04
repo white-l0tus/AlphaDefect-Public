@@ -11,6 +11,8 @@
 """
 from __future__ import annotations
 
+import threading
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import numpy as np
@@ -100,6 +102,24 @@ class ModelConfig:
     # 打开后旧检查点照常载入、上线时输出不变。格式 28 及以前的帧这几列补 0
     obs_v29: bool = False
     fh_detach: bool = False     # 为真时读数头读 z 的 detach 副本（辅助损失不传回主干）
+    # 候选之间的注意力头（2026-12-03，Candidate-to-Candidate Transformer Head）：同一步的候选先经 ca_in 投到 d 维，
+    # 过 cand_attn_layers 个 Pre-LN 块（候选之间的自注意力 → 候选到核心记录上下文的交叉注意力（cand_attn_cross）→ 前馈），
+    # 归一化后经清零初始化的 ca_out / ca_out_m（战斗 / 局外）加到候选打分上。打开时旧检查点照常载入（ca_ 各层不在检查点里，model._NEW_HEADS），
+    # 上线时策略输出与没有它时逐位相同；学习端单独成一组（train.py 的 "ca"），不交给 Muon（muon.select 按名字排除 ca_）
+    cand_attn: bool = False
+    cand_attn_layers: int = 2
+    cand_attn_heads: int = 4
+    cand_attn_cross: bool = True
+    # 架构 1（2026-12-03，Unified Entity-Action Joint Transformer）：候选也作为记录进主干编码器（核心记录 + N_POOLS 个汇总槽 + 候选），
+    # 从第 1 层起与核心记录互相注意；全局表示 g 对三者一起取平均，价值头直接看到合法候选与候选特征。候选记录 = uc_in([A 的嵌入, B 的嵌入, 动作嵌入])
+    # + uc_type_emb（+ ln(cand_mult) × uc_mult_emb，动作去重时）。候选打分改读 act + 候选在编码器里的上下文表示（c_ctx）。
+    # 注意力里多了记录，打开时输出必然改变（不能清零初始化保持不变）；旧检查点照常载入（uc_ 各层不在检查点里，model._NEW_HEADS）
+    unified_cand: bool = False
+    # 架构 2（2026-12-03）：候选注意力头（cand_attn）的自注意力对数几率另加成对的关系偏置 E_ij（同一 A、同一 B、同一动作、同一 ID、费用 / 伤害 / 格挡之和，
+    # 经小网络 ca_edge_mlp 变成每头一个数）；最后一层清零初始化，上线时输出逐位不变。只在 cand_attn 打开时生效
+    cand_edge_bias: bool = False
+    # 架构 2：每一步的有效候选打分减去本步平均（零和），再铺进 logits；log_softmax 不变，只去掉每步一个共同的平移自由度
+    cand_zero_sum: bool = False
 
 
 # 预知记录的编码数：类别（0–11）× 本类里的先后（0–3）；子类（稀有度、是否升级、房间类型等，0–31）另一张表。见 features.collate_ragged
@@ -123,6 +143,259 @@ def packed_meta(core_idx: np.ndarray, core_mask: np.ndarray) -> dict:
             "pk_dest_core": (offsets[rows] + cols).astype(np.int64),
             "pk_dest_pool": ((offsets[:-1] + n)[:, None] + np.arange(N_POOLS)).reshape(-1),
             "pk_seg": np.repeat(np.arange(B, dtype=np.int64), L), "pk_T": int(offsets[-1]), "pk_max": int(L.max(initial=N_POOLS))}
+
+
+def unified_packed_meta(core_idx: np.ndarray, core_mask: np.ndarray, cand_step: np.ndarray) -> dict:
+    """架构 1（ModelConfig.unified_cand）的打包注意力下标，与 packed_meta 同样在组批线程里用 numpy 算好（packed_meta 的 pk_* 不变，另给 upk_*）。
+    样本 i 的序列 = 核心记录（按 core_idx 顺序）+ N_POOLS 个汇总槽 + 本步的候选（按本步内的先后），长 L_i = n_core + N_POOLS + n_cand。
+    upk_dest_cand[c] 为整批第 c 个候选行在打包序列里的位置（没有候选时为空的 int64 数组）。"""
+    B = core_mask.shape[0]
+    n = core_mask.sum(1).astype(np.int64)
+    cs = np.asarray(cand_step, np.int64).reshape(-1)
+    C = int(cs.shape[0])
+    m = np.bincount(cs, minlength=B).astype(np.int64) if C else np.zeros(B, np.int64)
+    L = n + N_POOLS + m
+    offsets = np.zeros(B + 1, np.int64); offsets[1:] = np.cumsum(L)
+    rows, cols = np.nonzero(core_mask)
+    if C:
+        coff = np.zeros(B + 1, np.int64); coff[1:] = np.cumsum(m)
+        if bool((cs[1:] >= cs[:-1]).all()):        # collate_ragged 组出的批：步号不减，稠密序号就是本步内的先后
+            rank = np.arange(C, dtype=np.int64) - coff[cs]
+        else:       # 一般情形：按步稳定排序后的先后（候选之间没有位置编码，步内顺序不影响结果）
+            order = np.argsort(cs, kind="stable")
+            rank = np.empty(C, np.int64); rank[order] = np.arange(C, dtype=np.int64) - coff[cs[order]]
+        dest_cand = offsets[cs] + n[cs] + N_POOLS + rank
+    else:
+        dest_cand = np.zeros(0, np.int64)
+    return {"upk_offsets": offsets, "upk_len": L, "upk_core_tok": core_idx[rows, cols].astype(np.int64),
+            "upk_dest_core": (offsets[rows] + cols).astype(np.int64),
+            "upk_dest_pool": ((offsets[:-1] + n)[:, None] + np.arange(N_POOLS)).reshape(-1).astype(np.int64),
+            "upk_dest_cand": dest_cand.astype(np.int64),
+            "upk_seg": np.repeat(np.arange(B, dtype=np.int64), L), "upk_T": int(offsets[-1]), "upk_max": int(L.max(initial=N_POOLS))}
+
+
+# 候选注意力的分桶（cand_attn_meta）：固定宽度的桶 (候选数上限 W, 核心记录数上限 K)，按顺序取第一个装得下的；都装不下的步进尾桶。
+# 按 run7b 实测的 (n_cand, n_core) 分布标定（batch_dump.pkl 65,536 步，action_dedup=all；2026-12-03）：
+#   (8, 16) ≈ 79.5% 的步，(16, 24) ≈ 16.3%，(8, 80)（地图步：候选 1–2 个、核心记录 ≈ 65）≈ 3.4%，尾桶 ≈ 0.8%。
+# 相对旧的 (16, 24)、(32, 32)、尾桶（按 16 取整）三桶：自注意力 Σ B·W² 约 1/3.9，交叉注意力 Σ B·W·K 约 1/2.9。
+CA_BUCKETS = ((8, 16), (16, 24), (8, 80))
+# cand_attn_cross=False（没有交叉注意力，核心记录不进候选头）时只按候选数分桶（cand_attn_meta(cross=False)）：
+# 地图步（候选 1–2、核心记录 ≈ 65）直接并进 W = 8 的桶，不再单开 (8, 80)；候选数 > 16 的步进尾桶。2026-12-03 run8_v2 剖析第 4 节
+CA_BUCKETS_NOCROSS = (8, 16)
+
+
+class CaTail(Mapping):
+    """尾桶（cand_attn_meta 的 eager=True）的容器：只读映射，键与固定桶的字典相同（g["c_idx"]、g["W"]、g["eager"] …）。
+    故意不是 dict（也不是 dict 的子类）：torch.compile 的 Dynamo 会把 dict（含子类）连同里面的张量一起展开成图的输入、按形状加守卫
+    （0/1 特化、duck sizing 把尾桶的维度与固定桶的维度绑成相等），尾桶形状一变就重新编译——哪怕这些张量只交给 torch.compiler.disable 的函数。
+    普通的用户对象 Dynamo 不展开：图里只按类型判断（isinstance），整个对象原样交给 PolicyValueNet._ca_stack_eager。
+    batch_to 换设备时保持这个类型，batch_tensors 照样取出里面的张量（record_stream）。
+    建第一个 CaTail 时（_install_ca_eager）才把 PolicyValueNet._ca_stack_eager 换成 torch.compiler.disable 包过的版本：
+    torch.compiler.disable 会导入 torch._dynamo（≈ 1.1 秒），放在类定义上就让每个导入 model 的进程（采集、组批进程）都多付这笔；
+    尾桶只出现在学习端 / search_kl 的组批里，且一定先由 cand_attn_meta 或 batch_to 建出 CaTail、才进编译过的前向。"""
+    __slots__ = ("_d",)
+
+    def __init__(self, d):
+        self._d = dict(d)
+        if not _CA_EAGER[0]:
+            _install_ca_eager()
+
+    def __reduce__(self):       # 跨进程传时也走 __init__（装好即时执行的尾桶路径）
+        return (CaTail, (self._d,))
+
+    def __getitem__(self, k):
+        return self._d[k]
+
+    def __iter__(self):
+        return iter(self._d)
+
+    def __len__(self):
+        return len(self._d)
+
+    def __repr__(self):
+        return f"CaTail({self._d!r})"
+
+
+def cand_attn_meta(core_idx: np.ndarray, core_mask: np.ndarray, cand_step: np.ndarray, cand_slot: np.ndarray, width: int,
+                   cross: bool = True) -> dict:
+    """候选注意力头（PolicyValueNet._cand_attn）的分桶下标，在组批线程里用 numpy 算好（2026-12-03）。
+    原来整批按最宽的步铺成 [B, W, d] / [B, K + 1, d]（W 到 50–60、K 到 85+，只为 3% 的地图步），填充占八成以上。
+    这里按每步的 (候选数, 核心记录数) 把步分进 CA_BUCKETS 的三个固定宽度的桶（按顺序取第一个装得下的），
+    都装不下的极少数步（≈ 0.8%，如 n_cand = 194）进尾桶：宽度取本桶实际的最大值 (max n_cand, max(1, max n_core))、eager=True，
+    学习端用即时执行算它（_ca_stack_eager，不进 torch.compile 的图），形状随批变化也不触发重新编译。没有候选的步不进任何桶。
+    候选在桶里的位置按本步内的先后重排成 0..n−1（动作去重留下的 cand_slot 有空位）：候选之间的注意力与位置无关（没有位置编码），
+    重排不改变结果；核心记录同样压到前缀（交叉注意力与键的顺序无关）。
+    返回 {"ca_groups": [{c_idx, flat, core_idx, core_mask, B, W, K, eager}, ...]}（固定桶在前、按 CA_BUCKETS 的顺序，尾桶最后）：
+    c_idx 为本桶候选在整批 [C] 里的下标，flat 为它们在 [B_b × W_b] 里的位置，core_idx / core_mask 为 [B_b, K_b]（填 0 / False），
+    eager 为 Python bool（batch_to 原样带过）；尾桶本身装在 CaTail（只读映射，不是 dict，见其说明）里。width 只作检查（重排后的序号不超过它）。
+    cross=False（网络的 cand_attn_cross 关，候选头不读核心记录）：只按候选数分进 CA_BUCKETS_NOCROSS 的宽度桶（n_core 不参与，地图步并进 W = 8 的桶），
+    候选数 > 16 的步进尾桶（W = 本桶实际最大候选数）；各桶 core_idx / core_mask 为 None、K = 0（不建、不拷到显卡）。"""
+    B = int(core_mask.shape[0])
+    cs = np.asarray(cand_step, np.int64)
+    sl = np.asarray(cand_slot, np.int64)
+    C = int(cs.shape[0])
+    groups: list = []
+    if B == 0 or C == 0:
+        return {"ca_groups": groups}
+    n_cand = np.bincount(cs, minlength=B).astype(np.int64)
+    off = np.zeros(B + 1, np.int64); off[1:] = np.cumsum(n_cand)
+    if bool((cs[1:] >= cs[:-1]).all()):     # collate_ragged 组出的批：步号不减、步内按 cand_slot 递增 → 稠密序号就是步内先后
+        rank = np.arange(C, dtype=np.int64) - off[cs]
+    else:       # 一般情形：步内按原 cand_slot 排序后的先后
+        order = np.lexsort((sl, cs))
+        rank = np.empty(C, np.int64); rank[order] = np.arange(C, dtype=np.int64) - off[cs[order]]
+    assert int(rank.max()) < max(int(width), 1), "cand_attn_meta: 本步候选数超过 width"
+    if not cross:
+        return {"ca_groups": _ca_groups_nocross(B, cs, n_cand, rank)}
+    cm_all = np.asarray(core_mask, bool)
+    K_all = int(cm_all.shape[1])
+    # 核心记录是否都在前缀（collate_ragged 的布局）：每行第一个 False 之前全是 True；前缀长度之和等于 True 的总数 ⇔ 之后再没有 True。
+    # argmin 找第一个 False 比按行计数（count_nonzero(axis=1)）快几倍（B = 4096、K = 80：≈ 25 μs 对 190 μs）
+    if K_all:
+        ff = np.argmin(cm_all, 1)
+        n_pref = np.where(cm_all[:, 0] & (ff == 0), K_all, ff).astype(np.int64)      # 整行都是 True 时 argmin 给 0
+        prefix = int(np.count_nonzero(cm_all)) == int(n_pref.sum())
+        n_core = n_pref if prefix else np.count_nonzero(cm_all, axis=1).astype(np.int64)
+    else:
+        prefix, n_core = True, np.zeros(B, np.int64)
+    # 每步的桶号：0..nb−1 为固定桶（第一个装得下的），nb 为尾桶，−1 为没有候选
+    nb = len(CA_BUCKETS)
+    bk = np.full(B, nb, np.int8)
+    for j in range(nb - 1, -1, -1):        # 倒着写：前面的桶覆盖后面的，即取第一个装得下的
+        w, k = CA_BUCKETS[j]
+        bk[(n_cand <= w) & (n_core <= k)] = j
+    bk[n_cand == 0] = -1
+    cb = bk[cs]     # 每个候选行所在步的桶号（≥ 0）
+    local = np.empty(B, np.int64)       # 每步在本桶里的序号
+    for j in range(nb + 1):
+        m = bk == j
+        steps = np.flatnonzero(m)
+        nB = int(steps.shape[0])
+        if nB == 0:
+            continue
+        c_idx = np.flatnonzero(cb == j)
+        if j < nb:
+            Wb, Kb = CA_BUCKETS[j]
+        else:       # 尾桶：按实际最大值铺满，不取整（即时执行，形状不进编译）
+            Wb, Kb = int(n_cand[steps].max()), max(1, int(n_core[steps].max()))
+        local[steps] = np.arange(nB, dtype=np.int64)
+        flat = local[cs[c_idx]] * Wb + rank[c_idx]
+        if prefix:      # 本桶的核心记录数都 ≤ K_b：前 K_b 列已含全部，掩码就是前缀
+            kk = min(Kb, K_all)
+            cm_b = np.arange(Kb) < n_core[steps][:, None]
+            ci_b = np.zeros((nB, Kb), np.int64)
+            if kk:
+                np.multiply(core_idx[steps, :kk], cm_b[:, :kk], out=ci_b[:, :kk])      # 无效位置填 0（与压缩的路径相同）
+        else:
+            ci_b = np.zeros((nB, Kb), np.int64); cm_b = np.zeros((nB, Kb), bool)
+            cm = cm_all[steps]
+            rows, cols = np.nonzero(cm)
+            dst = (np.cumsum(cm, 1) - 1)[rows, cols]
+            ci_b[rows, dst] = core_idx[steps[rows], cols]; cm_b[rows, dst] = True
+        g = {"c_idx": c_idx, "flat": flat, "core_idx": ci_b, "core_mask": cm_b, "B": nB, "W": int(Wb), "K": int(Kb), "eager": j == nb}
+        groups.append(CaTail(g) if j == nb else g)
+    return {"ca_groups": groups}
+
+
+def _ca_groups_nocross(B: int, cs: np.ndarray, n_cand: np.ndarray, rank: np.ndarray) -> list:
+    """cand_attn_meta(cross=False) 的分桶：每步按候选数取 CA_BUCKETS_NOCROSS 里第一个装得下的宽度，都装不下进尾桶（W = 实际最大值）。
+    没有候选的步不进任何桶；core_idx / core_mask 为 None、K = 0。键与 cross 的桶相同（_ca_group 照常读）。"""
+    nb = len(CA_BUCKETS_NOCROSS)
+    bk = np.full(B, nb, np.int8)
+    for j in range(nb - 1, -1, -1):        # 倒着写：前面的桶覆盖后面的，即取第一个装得下的
+        bk[n_cand <= CA_BUCKETS_NOCROSS[j]] = j
+    bk[n_cand == 0] = -1
+    cb = bk[cs]
+    local = np.empty(B, np.int64)
+    groups: list = []
+    for j in range(nb + 1):
+        steps = np.flatnonzero(bk == j)
+        nB = int(steps.shape[0])
+        if nB == 0:
+            continue
+        c_idx = np.flatnonzero(cb == j)
+        Wb = CA_BUCKETS_NOCROSS[j] if j < nb else int(n_cand[steps].max())
+        local[steps] = np.arange(nB, dtype=np.int64)
+        flat = local[cs[c_idx]] * Wb + rank[c_idx]
+        g = {"c_idx": c_idx, "flat": flat, "core_idx": None, "core_mask": None, "B": nB, "W": int(Wb), "K": 0, "eager": j == nb}
+        groups.append(CaTail(g) if j == nb else g)
+    return groups
+
+
+def packed_learner_layout(batch, cross):
+    """Keep grouped attention metadata out of the packed forward's Dynamo guards."""
+    batch.pop("groups")
+    if "ca_groups" in batch:
+        fixed = {}
+        tail = None
+        for group in batch["ca_groups"]:
+            if isinstance(group, CaTail):
+                tail = group
+            else:
+                fixed[group["W"], group["K"]] = group
+        widths = CA_BUCKETS if cross else [(w, 0) for w in CA_BUCKETS_NOCROSS]
+        batch["ca_groups"] = [fixed.get(key) for key in widths]
+        batch["ca_tail"] = tail if tail is not None else CaTail({})
+
+
+def batch_to(k: str, v, conv, kind=np.ndarray):
+    """组批字典的一项换设备：kind 类型的数组（组批线程里是 numpy 数组，已在锁页内存里的批是张量）→ conv(v)；
+    "groups" 为 [(下标, 宽), ...]；"ca_groups" 为 [{名: 数组或整数}, ...]（cand_attn_meta；尾桶保持 CaTail 类型，eager 等 Python 值原样）；
+    其余（整数、字符串、None 等）原样。"""
+    if isinstance(v, kind):
+        return conv(v)
+    if k == "groups":
+        return [(conv(i), kg) for i, kg in v]
+    if k == "ca_tail":
+        return CaTail({kk: conv(vv) if isinstance(vv, kind) else vv for kk, vv in v.items()})
+    if k == "ca_groups":
+        return [None if g is None else (CaTail if isinstance(g, CaTail) else dict)({kk: (conv(vv) if isinstance(vv, kind) else vv) for kk, vv in g.items()}) for g in v]
+    return v
+
+
+def batch_tensors(v):
+    """batch_to 结果里一项所含的张量（record_stream 用）。"""
+    if torch.is_tensor(v):
+        yield v
+    elif isinstance(v, (list, tuple)):
+        for x in v:
+            yield from batch_tensors(x)
+    elif isinstance(v, (dict, CaTail)):
+        for x in v.values():
+            yield from batch_tensors(x)
+
+
+def _mha(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, bias: torch.Tensor, heads: int) -> torch.Tensor:
+    """多头注意力：q [B, Lq, d]，k、v [B, Lk, d]，bias 为可广播到 [B, H, Lq, Lk] 的加性偏置（与 q 同类型）。"""
+    B, Lq, d = q.shape
+    dh = d // heads
+    q, k, v = (t.reshape(B, t.shape[1], heads, dh).transpose(1, 2) for t in (q, k, v))
+    o = F.scaled_dot_product_attention(q, k, v, attn_mask=bias.to(q.dtype))
+    return o.transpose(1, 2).reshape(B, Lq, d)
+
+
+class CandAttnBlock(nn.Module):
+    """候选注意力头的一个 Pre-LN 块（ModelConfig.cand_attn）：候选之间的自注意力 → 候选到核心记录上下文的交叉注意力（cross 时）→ 前馈，各自残差。"""
+
+    def __init__(self, d: int, heads: int, cross: bool):
+        super().__init__()
+        if d % heads:
+            raise ValueError(f"cand_attn_heads={heads} 不整除 d={d}")
+        self.heads = heads
+        self.n1, self.qkv, self.o1 = nn.LayerNorm(d), nn.Linear(d, 3 * d), nn.Linear(d, d)
+        self.cross = cross
+        if cross:
+            self.n2, self.q2, self.kv2, self.o2 = nn.LayerNorm(d), nn.Linear(d, d), nn.Linear(d, 2 * d), nn.Linear(d, d)
+        self.n3, self.ff1, self.ff2 = nn.LayerNorm(d), nn.Linear(d, 2 * d), nn.Linear(2 * d, d)
+
+    def forward(self, x, self_bias, kv=None, cross_bias=None, has_core=None):
+        q, k, v = self.qkv(self.n1(x)).chunk(3, -1)
+        x = x + self.o1(_mha(q, k, v, self_bias, self.heads))
+        if self.cross:
+            k2, v2 = self.kv2(kv).chunk(2, -1)
+            o = self.o2(_mha(self.q2(self.n2(x)), k2, v2, cross_bias, self.heads))
+            x = x + o * has_core.to(o.dtype)
+        return x + self.ff2(F.gelu(self.ff1(self.n3(x))))
 
 
 class PolicyValueNet(nn.Module):
@@ -323,6 +596,24 @@ class PolicyValueNet(nn.Module):
         if cfg.macro_attend:
             self.kind_x = nn.Embedding(4, d)
             nn.init.normal_(self.kind_x.weight, std=0.02)
+        # 候选之间的注意力头（见 ModelConfig.cand_attn）：放在最后注册，旧检查点的参数顺序与建网时其余层的随机初值都不变
+        if cfg.cand_attn:
+            self.ca_in = nn.Linear(4 * d, d)
+            self.ca_blocks = nn.ModuleList([CandAttnBlock(d, cfg.cand_attn_heads, cfg.cand_attn_cross) for _ in range(cfg.cand_attn_layers)])
+            self.ca_norm = nn.LayerNorm(d)
+            self.ca_out, self.ca_out_m = nn.Linear(d, 1), nn.Linear(d, 1)
+            for m in (self.ca_out, self.ca_out_m):      # 清零初始化：上线时候选打分逐位不变
+                nn.init.zeros_(m.weight); nn.init.zeros_(m.bias)
+        # 架构 1（见 ModelConfig.unified_cand）：候选记录的输入映射、类型嵌入、去重倍数嵌入（清零）。放在最后注册，旧配置的参数顺序与随机初值都不变
+        if cfg.unified_cand:
+            self.uc_in = nn.Linear(3 * d, d)
+            self.uc_type_emb = nn.Parameter(torch.empty(d))
+            nn.init.normal_(self.uc_type_emb, std=0.02)
+            self.uc_mult_emb = nn.Parameter(torch.zeros(d))
+        # 架构 2（见 ModelConfig.cand_edge_bias）：成对关系特征 7 维 → 每头一个偏置；最后一层清零，上线时偏置恒为 0
+        if cfg.cand_attn and cfg.cand_edge_bias:
+            self.ca_edge_mlp = nn.Sequential(nn.Linear(7, 16), nn.GELU(), nn.Linear(16, cfg.cand_attn_heads))
+            nn.init.zeros_(self.ca_edge_mlp[2].weight); nn.init.zeros_(self.ca_edge_mlp[2].bias)
         _features.ATTEND = cfg.macro_attend
         # 学习端提速（2026-10-27，决策记录 144；离线测速见 tools/learner_bench.py、决策记录 141）：fast=True 时注意力改为“打包变长”
         # （所有样本的记录首尾相接，逐记录的层一次算完，注意力用嵌套张量的 SDPA，不分组、不填充），按下标取行改用 index_select
@@ -334,8 +625,10 @@ class PolicyValueNet(nn.Module):
         """按下标取行：fast 时用 index_select，否则用下标取值（两者结果相同，反向的实现不同）。"""
         return torch.index_select(t, 0, idx) if self.fast else t[idx]
 
-    def _encode(self, b: dict, rec: dict | None = None):
-        """rec：回灌第二遍要加的量（_recycle 的结果；None 为普通的一遍）。"""
+    def _encode(self, b: dict, rec: dict | None = None, act: torch.Tensor | None = None):
+        """rec：回灌第二遍要加的量（_recycle 的结果；None 为普通的一遍）。
+        act：架构 1（unified_cand）时候选的动作嵌入 [C, d]（_cand_act 的结果，含回灌的加量）；不给时这里按 rec 自己算。
+        返回 (e, ctx, g)；unified_cand 时多一项 c_ctx [C, d]（候选在编码器里的上下文表示），g 仍是第 2 项（deck_score 读 [2]）。"""
         ti = b["tok_ints"]
         kind, ids, zone, _owner, aux = ti.unbind(-1)
         vs = self.cfg.vocab_size
@@ -423,6 +716,13 @@ class PolicyValueNet(nn.Module):
                  + (torch.log1p(b["pool_cnt"])[..., None] * self.pool_n).to(sums.dtype))
         if rec is not None:     # 回灌：这一步第一遍的分布统计加到各汇总槽（进注意力）
             pools = pools + rec["pool"][:, None, :].to(pools.dtype)
+        if self.cfg.unified_cand:       # 架构 1：候选作为记录进主干编码器
+            if act is None:
+                act = self._cand_act(b, rec["cand"] if rec is not None else None)
+            u_cand = self._uc_tokens(b, e, act)
+            if self.fast and e.is_cuda:
+                return self._attend_packed(b, e, pools, u_cand)
+            return self._attend_grouped_uc(b, e, pools, u_cand)
         if self.fast and e.is_cuda:
             return self._attend_packed(b, e, pools)
 
@@ -445,13 +745,41 @@ class PolicyValueNet(nn.Module):
         g = g + self.dec_emb(b["decision"].clamp(0, self.cfg.n_decisions - 1)) + self.mode_emb(b["mode"].clamp(0, self.cfg.n_modes - 1))
         return e, ctx, g
 
-    def _attend_packed(self, b: dict, e: torch.Tensor, pools: torch.Tensor):
+    def _attend_packed(self, b: dict, e: torch.Tensor, pools: torch.Tensor, u_cand: torch.Tensor | None = None):
         """打包变长的注意力（fast）：样本 i 的序列 = 它的核心记录（按 core_idx 顺序）+ N_POOLS 个汇总槽，各样本首尾相接成 [总长, d]；
         归一化、投影、前馈逐记录一次算完，注意力用嵌套张量（jagged）的 scaled_dot_product_attention，每个样本只看自己的记录。
-        与 _encode 里按核心数分组、组内填充的做法等价（含编码后归一化、全局表示取所有有效记录的平均）。"""
+        与 _encode 里按核心数分组、组内填充的做法等价（含编码后归一化、全局表示取所有有效记录的平均）。
+        架构 1（unified_cand，u_cand 为候选记录 [C, d]）：序列末尾再接本步的候选（upk_*，unified_packed_meta），g 对核心记录、汇总槽、候选一起平均，
+        另返回候选的上下文表示 c_ctx [C, d]（没有候选时为 [0, d]）。"""
         d = e.shape[1]
         B = b["core_idx"].shape[0]
-        if "pk_offsets" in b:       # 组批线程在 CPU 上预先算好（packed_meta），前向里不再有 nonzero、取总长这类主机同步
+        uc = self.cfg.unified_cand
+        dest_cand = None
+        if uc:
+            if "upk_offsets" in b:      # 组批线程预先算好（unified_packed_meta）
+                offsets, L, core_tok, dest_core, dest_pool, dest_cand, seg = (b[k] for k in ("upk_offsets", "upk_len", "upk_core_tok", "upk_dest_core", "upk_dest_pool",
+                                                                                            "upk_dest_cand", "upk_seg"))
+                T, max_len = b["upk_T"], b["upk_max"]
+            else:
+                cm = b["core_mask"]
+                cs = b["cand_step"]
+                n = cm.sum(1)
+                m = torch.bincount(cs, minlength=B)[:B]
+                L = n + N_POOLS + m
+                offsets = torch.zeros(B + 1, dtype=torch.long, device=e.device)
+                offsets[1:] = torch.cumsum(L, 0)
+                rows, cols = cm.nonzero(as_tuple=True)
+                core_tok = b["core_idx"][rows, cols]
+                dest_core = offsets[rows] + cols
+                dest_pool = ((offsets[:-1] + n)[:, None] + torch.arange(N_POOLS, device=e.device)).reshape(-1)
+                coff = torch.zeros(B + 1, dtype=torch.long, device=e.device)
+                coff[1:] = torch.cumsum(m, 0)
+                order = torch.argsort(cs, stable=True)
+                rank = torch.empty_like(cs).index_copy_(0, order, torch.arange(cs.shape[0], device=e.device) - coff[cs[order]])
+                dest_cand = offsets[cs] + n[cs] + N_POOLS + rank
+                T = int(offsets[-1]); max_len = None
+                seg = torch.repeat_interleave(torch.arange(B, device=e.device), L, output_size=T)
+        elif "pk_offsets" in b:       # 组批线程在 CPU 上预先算好（packed_meta），前向里不再有 nonzero、取总长这类主机同步
             offsets, L, core_tok, dest_core, dest_pool, seg = (b[k] for k in ("pk_offsets", "pk_len", "pk_core_tok", "pk_dest_core", "pk_dest_pool", "pk_seg"))
             T, max_len = b["pk_T"], b["pk_max"]
         else:
@@ -468,6 +796,8 @@ class PolicyValueNet(nn.Module):
             seg = torch.repeat_interleave(torch.arange(B, device=e.device), L, output_size=T)
         x = (e.new_zeros(T, d).index_copy(0, dest_core, torch.index_select(e, 0, core_tok))
              .index_copy(0, dest_pool, pools.reshape(-1, d).to(e.dtype)))
+        if uc:      # 候选记录放在各步序列的末尾（没有候选时 dest_cand 为空，什么也不写）
+            x = x.index_copy(0, dest_cand, u_cand.to(e.dtype))
         H = self.cfg.heads
         dh = d // H
         for layer in self.encoder.layers:       # 与 nn.TransformerEncoderLayer(norm_first=True, 激活 relu, 无 dropout) 相同的计算
@@ -482,7 +812,134 @@ class PolicyValueNet(nn.Module):
         g = x.new_zeros(B, d).index_add_(0, seg, x) / L[:, None].to(x.dtype)
         ctx = x.new_zeros(e.shape[0], d).index_copy(0, core_tok, torch.index_select(x, 0, dest_core))
         g = g + self.dec_emb(b["decision"].clamp(0, self.cfg.n_decisions - 1)) + self.mode_emb(b["mode"].clamp(0, self.cfg.n_modes - 1))
+        if uc:
+            return e, ctx, g, torch.index_select(x, 0, dest_cand)
         return e, ctx, g
+
+    def _cand_act(self, b: dict, cand_add: torch.Tensor | None = None) -> torch.Tensor:
+        """候选的动作嵌入 [C, d]（动作类型、候选词表 ID、候选数值的各映射，回灌第二遍的加量 cand_add，格式 29 的新列），与 forward_all 里写在一起的那段逐位相同。"""
+        vs = self.cfg.vocab_size
+        ci = b["cand_ints"]
+        act = self.act_emb(ci[:, 0].clamp(0, self.cfg.n_actions - 1)) + self.cand_id_emb(ci[:, 3].clamp(0, vs - 1)) + self.cand_feat(b["cand_feats"][:, :4]) + self._cand_tail(b["cand_feats"][:, 4:8], ci[:, 0])
+        if self.cfg.obs_v19 and b["cand_feats"].shape[1] >= 12:
+            act = act + self.cand_v19(b["cand_feats"][:, 8:12])
+        if self.cfg.obs_v26 and b["cand_feats"].shape[1] >= 14:
+            act = act + self.cand_v26(b["cand_feats"][:, 12:14])
+        if cand_add is not None:
+            act = act + cand_add.to(act.dtype)
+        act = act + self._cand_v29(b, act)
+        return act
+
+    def _uc_tokens(self, b: dict, e: torch.Tensor, act: torch.Tensor) -> torch.Tensor:
+        """架构 1 的候选记录 [C, d]（编码之前）：uc_in([A, B, 动作嵌入]) + uc_type_emb（+ ln(cand_mult) × uc_mult_emb）。
+        A、B 取被引用记录编码之前的嵌入 e[idx mod S]（cand_a / cand_b 指向“上下文表示 [S] + 记录嵌入 [S]”的拼接表，取模即记录本身），没有引用为 none_ref。
+        不用布尔下标（没有主机同步）；C = 0 时各项都是 [0, d]。"""
+        S = e.shape[0]
+
+        def ref(idx):
+            return torch.where((idx >= 0)[:, None], self._take(e, idx.clamp(min=0) % S), self.none_ref.to(e.dtype))
+        u = self.uc_in(torch.cat([ref(b["cand_a"]), ref(b["cand_b"]), act.to(e.dtype)], -1))
+        u = u + self.uc_type_emb.to(u.dtype)
+        mult = b.get("cand_mult")
+        if mult is not None:
+            u = u + torch.log(mult).to(u.dtype)[:, None] * self.uc_mult_emb.to(u.dtype)
+        return u
+
+    def _attend_grouped_uc(self, b: dict, e: torch.Tensor, pools: torch.Tensor, u_cand: torch.Tensor):
+        """架构 1 不打包时（采集、评测、CPU）的注意力：按 b["groups"] 分组，每组的序列 = 核心记录（填充到组内最长）+ N_POOLS 个汇总槽
+        + 本组各步的候选（填充到组内最多的候选数 M_g），过主干编码器（src_key_padding_mask 遮住填充）。与 _attend_packed 的 unified_cand 路径数学等价。
+        返回 (e, ctx, g, c_ctx)。M_g = 0（局面视图、已结束的对局）时候选那一段为空。
+        只有一组、含全部 B 步时（B < MIN_GROUPED 的采集 / 评测批总是如此）走 _attend_single_uc，其余走 _attend_multi_uc。"""
+        B = b["core_idx"].shape[0]
+        groups = b["groups"]
+        if len(groups) == 1 and groups[0][0].shape[0] == B:
+            idx, kg = groups[0]
+            if idx is b.get("identity_group_idx") or (
+                idx.device.type == "cpu" and torch.equal(idx, torch.arange(B, device=idx.device))
+            ):
+                return self._attend_single_uc(b, e, pools, u_cand, kg)
+        return self._attend_multi_uc(b, e, pools, u_cand)
+
+    def _attend_multi_uc(self, b: dict, e: torch.Tensor, pools: torch.Tensor, u_cand: torch.Tensor):
+        """_attend_grouped_uc 的一般路径（任意多组）。"""
+        d = e.shape[1]
+        B = b["core_idx"].shape[0]
+        cs = b["cand_step"]
+        C = cs.shape[0]
+        nc = torch.bincount(cs, minlength=B)[:B]
+        coff = torch.zeros(B + 1, dtype=torch.long, device=e.device)
+        coff[1:] = torch.cumsum(nc, 0)
+        order = torch.argsort(cs, stable=True)
+        rank = torch.empty_like(cs).index_copy_(0, order, torch.arange(C, device=e.device) - coff[cs[order]])
+        no_pad = torch.zeros(B, N_POOLS, dtype=torch.bool, device=e.device)
+        g = e.new_zeros(B, d); pos, val = [], []
+        c_ctx = None
+        for idx, kg in b["groups"]:
+            ci, cm = b["core_idx"][idx, :kg], b["core_mask"][idx, :kg]
+            Bg = idx.shape[0]
+            Mg = int(nc[idx].max()) if Bg else 0
+            gpos = torch.full((B,), -1, dtype=torch.long, device=e.device).index_copy(0, idx, torch.arange(Bg, device=e.device))
+            sel = (gpos[cs] >= 0).nonzero().squeeze(-1)
+            flat = gpos[cs[sel]] * Mg + rank[sel]
+            cand_pad = u_cand.new_zeros(Bg * Mg, d).index_copy(0, flat, u_cand[sel]).view(Bg, Mg, d).to(e.dtype)
+            cand_mask = torch.zeros(Bg * Mg, dtype=torch.bool, device=e.device).index_fill(0, flat, True).view(Bg, Mg)
+            x = torch.cat([e[ci], pools[idx].to(e.dtype), cand_pad], 1)
+            pad = torch.cat([~cm, no_pad[idx], ~cand_mask], 1)
+            h = self.norm(self.encoder(x, src_key_padding_mask=pad))
+            valid = (~pad).to(h.dtype)[..., None]
+            pos.append(ci[cm]); val.append(h[:, :kg][cm])
+            g = g.index_put((idx,), ((h * valid).sum(1) / valid.sum(1).clamp(min=1)).to(g.dtype))
+            cv = h[:, ci.shape[1] + N_POOLS:].reshape(Bg * Mg, d)[flat]
+            c_ctx = (cv.new_zeros(C, d) if c_ctx is None else c_ctx).index_put((sel,), cv.to(c_ctx.dtype if c_ctx is not None else cv.dtype))
+        val = torch.cat(val)
+        ctx = val.new_zeros(e.shape[0], d).index_put((torch.cat(pos),), val)
+        if c_ctx is None:
+            c_ctx = val.new_zeros(C, d)
+        g = g + self.dec_emb(b["decision"].clamp(0, self.cfg.n_decisions - 1)) + self.mode_emb(b["mode"].clamp(0, self.cfg.n_modes - 1))
+        return e, ctx, g, c_ctx
+
+    def _attend_single_uc(self, b: dict, e: torch.Tensor, pools: torch.Tensor, u_cand: torch.Tensor, kg: int):
+        """_attend_grouped_uc 只有一组、组里正好是全部 B 步时的快路径（采集 / 评测的小批：features._groups 在 B < MIN_GROUPED 时只给一组）。
+        各步互不相同，长 B 的一组就是全部步：按步号的自然顺序排行（与组内顺序无关，编码器逐行独立），于是不需要 gpos / sel 这层映射——
+        全部候选都在这一组里，行号就是 cand_step。比一般路径少：bincount（显卡上要读最大值）、nonzero、两处布尔压缩（ci[cm]、h[cm]）
+        与 g / c_ctx 的按下标写回；只剩一次读 M = max n_cand（决定填充宽度）。ctx 用 index_add 写回（有效核心记录的下标互不相同，
+        无效位置按 0 加到第 0 行，值不变），与一般路径逐位相同。C = 0（局面视图、已结束的对局）时不读 M，候选段为空。"""
+        d = e.shape[1]
+        B = b["core_idx"].shape[0]
+        S = e.shape[0]
+        dev = e.device
+        cs = b["cand_step"]
+        C = cs.shape[0]
+        ci, cm = b["core_idx"][:, :kg], b["core_mask"][:, :kg]
+        k = ci.shape[1]
+        flat = None
+        if C:
+            nc = torch.zeros(B, dtype=torch.long, device=dev).index_add_(0, cs, torch.ones_like(cs))
+            coff = torch.zeros(B + 1, dtype=torch.long, device=dev)
+            coff[1:] = torch.cumsum(nc, 0)
+            order = torch.argsort(cs, stable=True)
+            rank = torch.empty_like(cs).index_copy_(0, order, torch.arange(C, device=dev) - coff[cs[order]])
+            Mg = int(nc.max())
+            flat = cs * Mg + rank
+            cand_pad = u_cand.new_zeros(B * Mg, d).index_copy(0, flat, u_cand).view(B, Mg, d).to(e.dtype)
+            cand_mask = torch.zeros(B * Mg, dtype=torch.bool, device=dev).index_fill(0, flat, True).view(B, Mg)
+        else:
+            Mg = 0
+            cand_pad = e.new_zeros(B, 0, d)
+            cand_mask = torch.zeros(B, 0, dtype=torch.bool, device=dev)
+        x = torch.cat([e[ci], pools.to(e.dtype), cand_pad], 1)
+        pad = torch.cat([~cm, torch.zeros(B, N_POOLS, dtype=torch.bool, device=dev), ~cand_mask], 1)
+        h = self.norm(self.encoder(x, src_key_padding_mask=pad))
+        valid = (~pad).to(h.dtype)[..., None]
+        g = ((h * valid).sum(1) / valid.sum(1).clamp(min=1)).to(e.dtype)
+        hc = h[:, :k]
+        ctx = hc.new_zeros(S, d).index_add(0, ci.reshape(-1), torch.where(cm[..., None], hc, torch.zeros((), dtype=hc.dtype, device=dev)).reshape(-1, d))
+        if C:
+            c_ctx = h[:, k + N_POOLS:].reshape(B * Mg, d)[flat]
+        else:
+            c_ctx = h.new_zeros(0, d)
+        g = g + self.dec_emb(b["decision"].clamp(0, self.cfg.n_decisions - 1)) + self.mode_emb(b["mode"].clamp(0, self.cfg.n_modes - 1))
+        return e, ctx, g, c_ctx
 
     def _cand_tail(self, x: torch.Tensor, act: torch.Tensor) -> torch.Tensor:
         """候选特征 4–7：占卜的候选走 cand_feat_v15（版本 15），购买候选走 cand_feat_v16（版本 16，obs_v16 时），其余走 cand_feat_x（版本 9，出牌的伤害预览）。"""
@@ -530,7 +987,11 @@ class PolicyValueNet(nn.Module):
         if bool(b.get("attend", False)) != self.cfg.macro_attend:
             raise RuntimeError(f"组批的局外注意力扩展（attend={b.get('attend', False)}）与网络配置 macro_attend={self.cfg.macro_attend} 不一致（决策记录 262）")
         rec = self._recycle(b) if self.cfg.recycle else None
-        e, ctx, g = self._encode(b, rec)
+        if self.cfg.unified_cand:       # 架构 1：动作嵌入先算（候选记录要用），编码器多给候选的上下文表示 c_ctx
+            act = self._cand_act(b, None if rec is None else rec["cand"])
+            e, ctx, g, c_ctx = self._encode(b, rec, act)
+        else:
+            e, ctx, g = self._encode(b, rec)
         d = e.shape[1]
         B, K = b["core_idx"].shape
         vs = self.cfg.vocab_size
@@ -541,15 +1002,18 @@ class PolicyValueNet(nn.Module):
             return torch.where((idx >= 0)[:, None], self._take(ref_table, idx.clamp(min=0)), self.none_ref)
         ci = b["cand_ints"]
         ha, hb = gather_ref(b["cand_a"]), gather_ref(b["cand_b"])
-        act = self.act_emb(ci[:, 0].clamp(0, self.cfg.n_actions - 1)) + self.cand_id_emb(ci[:, 3].clamp(0, vs - 1)) + self.cand_feat(b["cand_feats"][:, :4]) + self._cand_tail(b["cand_feats"][:, 4:8], ci[:, 0])
-        if self.cfg.obs_v19 and b["cand_feats"].shape[1] >= 12:
-            act = act + self.cand_v19(b["cand_feats"][:, 8:12])
-        if self.cfg.obs_v26 and b["cand_feats"].shape[1] >= 14:
-            act = act + self.cand_v26(b["cand_feats"][:, 12:14])
-        if rec is not None:     # 回灌：候选自己的动作嵌入加上第一遍对它的看法
-            act = act + rec["cand"].to(act.dtype)
-        act = act + self._cand_v29(b, act)
-        zc = torch.cat([ha, hb, act, self._take(g, b["cand_step"])], -1)
+        if self.cfg.unified_cand:
+            zc = torch.cat([ha, hb, act + c_ctx.to(act.dtype), self._take(g, b["cand_step"])], -1)
+        else:
+            act = self.act_emb(ci[:, 0].clamp(0, self.cfg.n_actions - 1)) + self.cand_id_emb(ci[:, 3].clamp(0, vs - 1)) + self.cand_feat(b["cand_feats"][:, :4]) + self._cand_tail(b["cand_feats"][:, 4:8], ci[:, 0])
+            if self.cfg.obs_v19 and b["cand_feats"].shape[1] >= 12:
+                act = act + self.cand_v19(b["cand_feats"][:, 8:12])
+            if self.cfg.obs_v26 and b["cand_feats"].shape[1] >= 14:
+                act = act + self.cand_v26(b["cand_feats"][:, 12:14])
+            if rec is not None:     # 回灌：候选自己的动作嵌入加上第一遍对它的看法
+                act = act + rec["cand"].to(act.dtype)
+            act = act + self._cand_v29(b, act)
+            zc = torch.cat([ha, hb, act, self._take(g, b["cand_step"])], -1)
         cmac = b["macro"][b["cand_step"]]
         score = _split(self.cand_mlp, self.cand_mlp_m, zc, cmac)
         fh = None
@@ -557,6 +1021,10 @@ class PolicyValueNet(nn.Module):
             fh = self.fh_pred(zc.detach() if self.cfg.fh_detach else zc)
             res = self.fh_res(fh.detach()).squeeze(-1)
             score = score + torch.where(cmac, torch.zeros_like(res), res).to(score.dtype)
+        if self.cfg.cand_attn:      # 候选之间的注意力（清零初始化的残差）
+            score = score + self._cand_attn(b, zc, ctx, cmac).to(score.dtype)
+        if self.cfg.cand_zero_sum:  # 架构 2：每步有效候选的打分减去本步平均
+            score = _zero_sum(score, b["cand_step"], B)
         logits = score.new_full((B, b["width"]), float("-inf")).index_put((b["cand_step"], b["cand_slot"]), score)
         # 没有候选的行（已结束的对局）保留一个占位，避免整行为 -inf
         logits = torch.where((~b["has_cand"])[:, None] & (torch.arange(logits.shape[1], device=e.device) == 0), 0.0, logits)
@@ -602,8 +1070,14 @@ class PolicyValueNet(nn.Module):
         不算牌组打分、战斗辅助头这些只给学习端的输出；分类价值头只在 hl_beta 不为 0 时算（为 0 时 value + 0 ×（v_hl − value）就是 value）。
         hl_beta 是否为 0 由 infer_ready() 读一次记下（显卡上每次读要等显卡）；没调过 infer_ready 时照常算分类头。"""
         rec = self._recycle(b) if self.cfg.recycle else None
-        e, ctx, g = self._encode_checked(b, rec)
-        logits, _ = self._cand_logits(b, e, ctx, g, None if rec is None else rec["cand"])
+        cand_add = None if rec is None else rec["cand"]
+        if self.cfg.unified_cand:       # 架构 1：与 forward_all 同样先算动作嵌入，编码器多给 c_ctx
+            act = self._cand_act(b, cand_add)
+            e, ctx, g, c_ctx = self._encode_checked(b, rec, act)
+            logits, _ = self._cand_logits(b, e, ctx, g, cand_add, c_ctx=c_ctx, act=act)
+        else:
+            e, ctx, g = self._encode_checked(b, rec)
+            logits, _ = self._cand_logits(b, e, ctx, g, cand_add)
         x = self._value_in(b, e, g)
         value = _split(self.value_mlp, self.value_mlp_m, x, b["macro"])
         if self.cfg.value_hl and not getattr(self, "_hl_zero", False):
@@ -617,10 +1091,10 @@ class PolicyValueNet(nn.Module):
         self._hl_zero = bool(not self.cfg.value_hl or float(self.hl_beta) == 0.0)
         return self
 
-    def _encode_checked(self, b: dict, rec: dict | None = None):
+    def _encode_checked(self, b: dict, rec: dict | None = None, act: torch.Tensor | None = None):
         if bool(b.get("attend", False)) != self.cfg.macro_attend:
             raise RuntimeError(f"组批的局外注意力扩展（attend={b.get('attend', False)}）与网络配置 macro_attend={self.cfg.macro_attend} 不一致（决策记录 262）")
-        return self._encode(b, rec)
+        return self._encode(b, rec, act)
 
     def _cand_v29(self, b: dict, act: torch.Tensor):
         """格式 29 的候选新列 14–19（ModelConfig.obs_v29）：战斗内、战斗外各一块（按这一行是不是局外决策分），经 cand_v29 加到动作嵌入；没打开时为 0。"""
@@ -636,8 +1110,13 @@ class PolicyValueNet(nn.Module):
         每一步 4 维：熵、最大概率、前两名概率之差、ln(候选数) / 3。全部只来自策略自己的输出（价值不回灌，见 ModelConfig.recycle）。
         不用布尔下标（会让主机等显卡）：没有引用的候选把加量乘 0、加到第 0 条记录上。"""
         with torch.no_grad():
-            e1, ctx1, g1 = self._encode(b)
-            lg1, _ = self._cand_logits(b, e1, ctx1, g1)
+            if self.cfg.unified_cand:
+                act1 = self._cand_act(b)
+                e1, ctx1, g1, c1 = self._encode(b, None, act1)
+                lg1, _ = self._cand_logits(b, e1, ctx1, g1, c_ctx=c1, act=act1)
+            else:
+                e1, ctx1, g1 = self._encode(b)
+                lg1, _ = self._cand_logits(b, e1, ctx1, g1)
             lg = lg1.float()
             lp = torch.log_softmax(lg, -1)
             p = lp.exp()
@@ -658,25 +1137,21 @@ class PolicyValueNet(nn.Module):
         add = torch.cat([self.rcy_a(fc) * va, self.rcy_b(fc) * vb])
         return {"tok": tok, "tok_add": add, "pool": self.rcy_p(fs), "cand": self.rcy_c(fc), "l1": lg1.detach()}
 
-    def _cand_logits(self, b: dict, e: torch.Tensor, ctx: torch.Tensor, g: torch.Tensor, cand_add: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """候选打分 → [B, width] 的对数几率（没有的位置为 -inf），以及未来读数头的读数（没打开为 None）。"""
+    def _cand_logits(self, b: dict, e: torch.Tensor, ctx: torch.Tensor, g: torch.Tensor, cand_add: torch.Tensor | None = None,
+                     c_ctx: torch.Tensor | None = None, act: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """候选打分 → [B, width] 的对数几率（没有的位置为 -inf），以及未来读数头的读数（没打开为 None）。
+        架构 1（unified_cand）：c_ctx 为编码器给的候选上下文表示，act 为编码前算好的动作嵌入（不再重算；不给时按 cand_add 现算）。"""
         B, K = b["core_idx"].shape
-        vs = self.cfg.vocab_size
 
         # 候选打分：引用核心记录用其上下文表示，否则用记录自身的嵌入
         ref_table = torch.cat([ctx.to(e.dtype), e], 0)                            # [2S, d]
         def gather_ref(idx):
             return torch.where((idx >= 0)[:, None], self._take(ref_table, idx.clamp(min=0)), self.none_ref)
-        ci = b["cand_ints"]
         ha, hb = gather_ref(b["cand_a"]), gather_ref(b["cand_b"])
-        act = self.act_emb(ci[:, 0].clamp(0, self.cfg.n_actions - 1)) + self.cand_id_emb(ci[:, 3].clamp(0, vs - 1)) + self.cand_feat(b["cand_feats"][:, :4]) + self._cand_tail(b["cand_feats"][:, 4:8], ci[:, 0])
-        if self.cfg.obs_v19 and b["cand_feats"].shape[1] >= 12:
-            act = act + self.cand_v19(b["cand_feats"][:, 8:12])
-        if self.cfg.obs_v26 and b["cand_feats"].shape[1] >= 14:
-            act = act + self.cand_v26(b["cand_feats"][:, 12:14])
-        if cand_add is not None:    # 回灌第二遍（forward_infer）
-            act = act + cand_add.to(act.dtype)
-        act = act + self._cand_v29(b, act)
+        if act is None:
+            act = self._cand_act(b, cand_add)
+        if self.cfg.unified_cand:
+            act = act + c_ctx.to(act.dtype)
         zc = torch.cat([ha, hb, act, self._take(g, b["cand_step"])], -1)
         cmac = b["macro"][b["cand_step"]]
         score = _split(self.cand_mlp, self.cand_mlp_m, zc, cmac)
@@ -685,10 +1160,144 @@ class PolicyValueNet(nn.Module):
             fh = self.fh_pred(zc.detach() if self.cfg.fh_detach else zc)
             res = self.fh_res(fh.detach()).squeeze(-1)
             score = score + torch.where(cmac, torch.zeros_like(res), res).to(score.dtype)
+        if self.cfg.cand_attn:      # 候选之间的注意力（清零初始化的残差）
+            score = score + self._cand_attn(b, zc, ctx, cmac).to(score.dtype)
+        if self.cfg.cand_zero_sum:  # 架构 2：每步有效候选的打分减去本步平均（与 forward_all 相同）
+            score = _zero_sum(score, b["cand_step"], B)
         logits = score.new_full((B, b["width"]), float("-inf")).index_put((b["cand_step"], b["cand_slot"]), score)
         # 没有候选的行（已结束的对局）保留一个占位，避免整行为 -inf
         logits = torch.where((~b["has_cand"])[:, None] & (torch.arange(logits.shape[1], device=e.device) == 0), 0.0, logits)
         return logits, fh
+
+    def _cand_attn(self, b: dict, zc: torch.Tensor, ctx: torch.Tensor, cmac: torch.Tensor) -> torch.Tensor:
+        """候选之间的注意力头（ModelConfig.cand_attn）→ 每个候选行的打分残差 [C]（ca_out / ca_out_m 清零时恒为 0）。
+        候选行按 (cand_step, cand_slot) 铺成 [B, W, d]，同一步的有效候选互相注意（不跨步），再对本步的核心记录上下文 ctx[core_idx] 做交叉注意力。
+        掩码用加性偏置：无效的键为 −inf；动作去重（组批的 cand_mult）时代表候选的键另加 ln(等价类大小)，
+        与不去重时重复候选各占一份注意力的结果相同。没有有效候选的行（has_cand 为假、填充位置）改为对整行均匀注意，
+        没有核心记录的步只看一个占位键、输出乘 0：整个前向、反向都没有全 −inf 的行（不出 NaN），也没有 nonzero、item 这类主机同步。"""
+        x = self.ca_in(zc)
+        mult = b.get("cand_mult")
+        groups = b.get("ca_groups")
+        edge = self._ca_edge_inputs(b) if self.cfg.cand_edge_bias else None
+        if groups is not None:      # 组批线程分好的桶（cand_attn_meta）：每个桶各自铺成 [B_b, W_b, d]，算完按 c_idx 拼回 [C, d]
+            f = None
+            tail = b.get("ca_tail")
+            for g in groups:
+                if g is None:
+                    continue
+                if isinstance(g, CaTail):       # 尾桶（eager=True，形状随批变化，至多一个）：放到固定桶之后，即时执行
+                    tail = g
+                    continue
+                f = self._ca_group(f, x, mult, g, ctx, edge)
+            if tail is not None:        # 断图的调用不放在循环里（Dynamo 不支持循环内断图，会整个函数退回即时执行）
+                f = self._ca_stack_eager(f, x, mult, tail, ctx, edge)
+            if f is None:       # 没有候选行
+                f = x.new_zeros(x.shape)
+        else:
+            f = self._ca_dense(x, b, mult, ctx, edge)
+        # 两个输出层都是 d → 1，各算全部行再按 cmac 取（与 _split 相同）
+        return torch.where(cmac, self.ca_out_m(f).squeeze(-1), self.ca_out(f).squeeze(-1))
+
+    def _ca_dense(self, x: torch.Tensor, b: dict, mult, ctx: torch.Tensor, edge=None) -> torch.Tensor:
+        """没有分桶（ca_groups 为 None：采集、评测、CPU）时整批一次过 _ca_stack，候选按步压到连续位置 0..n_cand − 1
+        （步内按原 cand_slot 的先后），宽度 W = 本批去重后的最大候选数，而不是铺到原槽位 cand_slot ∈ [0, b["width"])：
+        b["width"] 是去重之前的最大候选数（可到 64–194，去重后最多只有 12–20），B × W² 的自注意力与成对关系特征大多算在空位上。
+        候选头与位置无关（没有位置编码；架构 2 的成对偏置只看两两候选的特征，键偏置只看本行），压缩不改变结果（fp32 下差 < 1e-5，只是求和顺序不同）。
+        多一次读 max n_cand（主机同步）。没有候选行时返回 [0, d]。"""
+        C = x.shape[0]
+        if C == 0:
+            return x.new_zeros(x.shape)
+        cs, sl = b["cand_step"], b["cand_slot"]
+        B = b["core_idx"].shape[0]
+        if b.get("ca_dense_flat") is not None:
+            return self._ca_stack(x, b["ca_dense_flat"], B, b["ca_dense_W"], mult, b["core_idx"], b["core_mask"], ctx, edge)
+        dev = x.device
+        nc = torch.zeros(B, dtype=torch.long, device=dev).index_add_(0, cs, torch.ones_like(cs))
+        coff = torch.zeros(B + 1, dtype=torch.long, device=dev)
+        coff[1:] = torch.cumsum(nc, 0)
+        order = torch.argsort(cs * b["width"] + sl)       # 按 (步, 原槽位) 排序：键互不相同
+        rank = torch.empty_like(cs).index_copy_(0, order, torch.arange(C, device=dev) - coff[cs[order]])
+        W = max(int(nc.max()), 1)
+        return self._ca_stack(x, cs * W + rank, B, W, mult, b["core_idx"], b["core_mask"], ctx, edge)
+
+    def _ca_edge_inputs(self, b: dict):
+        """架构 2（cand_edge_bias）成对关系偏置要的逐候选输入：(cand_a, cand_b, 动作类型, 候选词表 ID, [费用, 总伤害, 格挡] [C, 3])。
+        候选特征列数不够（旧格式）时缺的列按 0。"""
+        cf = b["cand_feats"]
+        cols = [cf[:, j] if cf.shape[1] > j else cf.new_zeros(cf.shape[0]) for j in (0, 6, 8)]
+        ci = b["cand_ints"]
+        return (b["cand_a"], b["cand_b"], ci[:, 0], ci[:, 3], torch.stack(cols, -1))
+
+    def _ca_group(self, f, x: torch.Tensor, mult, g: dict, ctx: torch.Tensor, edge=None) -> torch.Tensor:
+        """一个桶：取出本桶的候选行，过 _ca_stack，按 c_idx 写回 f [C, d]（f 为 None 时新建）。"""
+        ci_ = g["c_idx"]
+        eg = tuple(torch.index_select(t, 0, ci_) for t in edge) if edge is not None else None
+        fg = self._ca_stack(torch.index_select(x, 0, ci_), g["flat"], g["B"], g["W"],
+                            torch.index_select(mult, 0, ci_) if mult is not None else None, g["core_idx"], g["core_mask"], ctx, eg)
+        if f is None:       # 类型随 ca_norm 的输出（自动混合精度下是 fp32，与不分桶时相同）
+            f = fg.new_zeros(x.shape[0], fg.shape[1])
+        return f.index_copy(0, ci_, fg)        # 不原地：各桶的 c_idx 互不相交、合起来正好是全部候选行
+
+    def _ca_stack_eager(self, f, x: torch.Tensor, mult, g: dict, ctx: torch.Tensor, edge=None) -> torch.Tensor:
+        """尾桶（cand_attn_meta 的 eager=True，≈ 0.8% 的步）：与 _ca_group 同一套计算，但不进 torch.compile 的图。
+        尾桶的 (W, K) 按本批实际最大值取、每批都不同，编进图里每换一个形状就要重新编译（实测 42–75 秒一次）；
+        这里 Dynamo 遇到它就断开图、即时执行，自动求导照常（梯度与图内算的相同），写回 f 也在这里做；g 是 CaTail（不是 dict），
+        Dynamo 不展开它、不给里面的张量加形状守卫，尾桶的形状不进任何一张图、也不进任何守卫。
+        torch.compiler.disable 在建第一个 CaTail 时才套上（_install_ca_eager，免得导入 model 就导入 torch._dynamo）。"""
+        return self._ca_group(f, x, mult, g, ctx, edge) if len(g) else f
+
+    def _ca_stack(self, x: torch.Tensor, flat: torch.Tensor, B: int, W: int, mult, ci: torch.Tensor | None, cm: torch.Tensor | None, ctx: torch.Tensor,
+                  edge=None) -> torch.Tensor:
+        """_cand_attn 的主体：候选行 x [n, d] 按 flat 铺成 [B, W, d]，过 ca_blocks 与 ca_norm，再按 flat 取回 [n, d]。
+        ci / cm 为这 B 步的核心记录下标与掩码 [B, K]（cand_attn_cross 关时不读，可为 None：cand_attn_meta(cross=False) 的桶不带）；
+        mult 为各行的等价类大小（动作去重）或 None；edge 为架构 2 成对关系偏置的逐行输入（_ca_edge_inputs 按行取出的部分）或 None。"""
+        d = x.shape[-1]
+        X = x.new_zeros(B * W, d).index_copy(0, flat, x).view(B, W, d)
+        valid = torch.zeros(B * W, dtype=torch.bool, device=x.device).index_fill(0, flat, True).view(B, W)
+        kb = x.new_full((B * W,), float("-inf")).index_copy(0, flat, torch.log(mult).to(x.dtype) if mult is not None else x.new_zeros(flat.shape[0]))
+        self_bias = torch.where(valid[:, None, :, None], kb.view(B, 1, 1, W), torch.zeros((), dtype=x.dtype, device=x.device))     # [B, 1, W, W]
+        if edge is not None:        # 架构 2：成对关系偏置 [B, H, W, W]，无效的对为 0（无效键仍是 −inf、无效查询行仍是 0，不出 NaN）
+            self_bias = self_bias + self._ca_edge_bias(edge, flat, B, W, valid, x.dtype).to(self_bias.dtype)
+        kv = cross_bias = has_core = None
+        if self.cfg.cand_attn_cross:
+            if ci is None or cm is None:
+                raise RuntimeError("cand_attn_cross=True 的网络需要候选桶的 core_idx / core_mask（组批时 cand_attn_meta 要给 cross=True）")
+            K = ci.shape[1]
+            has_core = cm.any(1)
+            kv = torch.cat([self._take(ctx, ci.reshape(-1)).view(B, K, d), ctx.new_zeros(B, 1, d)], 1)      # 末尾一个占位键：只在没有核心记录的步打开
+            ninf = torch.full((), float("-inf"), dtype=x.dtype, device=x.device)
+            zero = torch.zeros((), dtype=x.dtype, device=x.device)
+            cross_bias = torch.where(torch.cat([cm, ~has_core[:, None]], 1), zero, ninf)[:, None, None, :]     # [B, 1, 1, K + 1]
+            has_core = has_core.to(x.dtype)[:, None, None]
+        for blk in self.ca_blocks:
+            X = blk(X, self_bias, kv, cross_bias, has_core)
+        X = self.ca_norm(X)
+        return torch.index_select(X.reshape(B * W, -1), 0, flat)
+
+    def _ca_edge_bias(self, edge, flat: torch.Tensor, B: int, W: int, valid: torch.Tensor, dt: torch.dtype) -> torch.Tensor:
+        """架构 2 的成对关系偏置 E [B, H, W, W]：逐行输入按 flat 铺成 [B, W]（无效位置：A、B、动作填 −1，词表 ID 填 0，费用 / 伤害 / 格挡填 0），
+        两两比较得 7 维特征（同一 A、同一 B、同一动作、同一 ID（> 0）、费用之和、总伤害之和、格挡之和），无效的对清零后过 ca_edge_mlp，
+        输出再乘有效对的掩码（无效的对恰为 0）。ca_edge_mlp 最后一层清零时 E 恒为 0。"""
+        ea, eb, eact, ecid, ecf = edge
+        dev = flat.device
+
+        ids = torch.stack((ea, eb, eact, ecid), dim=-1).long()
+        padded = ids.new_full((B * W, 4), -1)
+        padded[:, 3].zero_()
+        a_w, b_w, act_w, cid_w = padded.index_copy_(0, flat, ids).view(B, W, 4).unbind(-1)
+        cf_w = torch.zeros(B * W, 3, dtype=dt, device=dev).index_copy(0, flat, ecf.to(dt)).view(B, W, 3)
+        cost_w, dmg_w, blk_w = cf_w.unbind(-1)
+        same_a = ((a_w[:, :, None] >= 0) & (a_w[:, :, None] == a_w[:, None, :])).to(dt)
+        same_b = ((b_w[:, :, None] >= 0) & (b_w[:, :, None] == b_w[:, None, :])).to(dt)
+        same_act = ((act_w[:, :, None] >= 0) & (act_w[:, :, None] == act_w[:, None, :])).to(dt)
+        same_id = ((cid_w[:, :, None] > 0) & (cid_w[:, :, None] == cid_w[:, None, :])).to(dt)
+        cost_sum = cost_w[:, :, None] + cost_w[:, None, :]
+        dmg_sum = dmg_w[:, :, None] + dmg_w[:, None, :]
+        blk_sum = blk_w[:, :, None] + blk_w[:, None, :]
+        pv = (valid[:, :, None] & valid[:, None, :]).to(dt)          # [B, W, W]
+        feat = torch.stack([same_a, same_b, same_act, same_id, cost_sum, dmg_sum, blk_sum], -1) * pv[..., None]
+        e = self.ca_edge_mlp(feat)                                    # [B, W, W, H]
+        return e.permute(0, 3, 1, 2) * pv[:, None].to(e.dtype)
 
     def _value_in(self, b: dict, e: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
         """价值头的输入 [B, 2d]：全局表示 + 特权汇总。"""
@@ -787,11 +1396,20 @@ def _split_v13(tf: torch.Tensor, kind: torch.Tensor) -> tuple[torch.Tensor, torc
 
 def _split(f_combat: nn.Module, f_macro: nn.Module, x: torch.Tensor, macro: torch.Tensor, k: int = 0) -> torch.Tensor:
     """按行分给两个头：macro 为真的行用局外决策的头，其余用战斗的头。k 为 0 时头输出一个数（返回 [B]），否则输出 k 个（返回 [B, k]）。"""
-    m = macro.nonzero().squeeze(-1); c = (~macro).nonzero().squeeze(-1)
-    yc, ym = f_combat(x[c]), f_macro(x[m])
+    yc, ym = f_combat(x), f_macro(x)
     if not k:
         yc, ym = yc.squeeze(-1), ym.squeeze(-1)
-    return yc.new_empty((x.shape[0], k) if k else x.shape[0]).index_put((c,), yc).index_put((m,), ym)
+        return torch.where(macro, ym, yc)
+    return torch.where(macro[:, None], ym, yc)
+
+
+def _zero_sum(score: torch.Tensor, cs: torch.Tensor, B: int) -> torch.Tensor:
+    """架构 2（ModelConfig.cand_zero_sum）：每一步的有效候选打分减去本步平均（fp32 累加，结果回到 score 的类型）。
+    没有主机同步、不按候选数分支（C = 0 时各项都是空的，结果仍为空）；没有候选的步不受影响。"""
+    s = score.float()
+    cnt = s.new_zeros(B).index_add_(0, cs, torch.ones_like(s)).clamp(min=1.0)
+    mean = s.new_zeros(B).index_add_(0, cs, s) / cnt
+    return (s - torch.index_select(mean, 0, cs)).to(score.dtype)
 
 
 # 新增的头 → 旧检查点没有它时从哪个头复制（None 为保持随机初始化）
@@ -808,7 +1426,7 @@ _NEW_HEADS = {"rcy_": None, "feat_v29.": None, "cand_v29.": None, "phi_mlp.": No
               "fut_emb.": None, "fut_slot.": None, "fut_in.": None, "fut_out.": None,
               "orc_emb.": None, "orc_slot.": None, "orc_sub.": None, "orc_in.": None, "orc_out.": None,
               "value_hl.": None, "value_hl_m.": None, "hl_beta": None, "value_aux.": None, "kind_x.": None,
-              "fh_pred.": None, "fh_res.": None}
+              "fh_pred.": None, "fh_res.": None, "ca_": None, "uc_": None, "ca_edge_": None}
 
 
 # 嵌入表里按词表 ID 取行的三张表；游戏更新后词表只追加，新 ID 的行要清零（见 zero_new_vocab）
@@ -934,6 +1552,18 @@ def load_state(net: nn.Module, state: dict, content_names=None) -> None:
         # 候选未来读数头（愚者决策记录第 25 条）关掉时：丢掉检查点里的读数头（它加在战斗候选打分上的残差随之没有，策略输出会略变）
         state = {k: v for k, v in state.items() if not k.startswith("fh_")}
         print("载入权重：网络没有候选未来读数头，丢掉检查点里的 fh_pred / fh_res（残差随之去掉）", flush=True)
+    if not any(k.startswith("ca_") for k in net.state_dict()) and any(k.startswith("ca_") for k in state):
+        # 候选之间的注意力头（ModelConfig.cand_attn）关掉时：丢掉检查点里的 ca_ 各层（它加在候选打分上的残差随之没有，策略输出会略变）
+        state = {k: v for k, v in state.items() if not k.startswith("ca_")}
+        print("载入权重：网络没有候选注意力头，丢掉检查点里的 ca_ 各层（残差随之去掉）", flush=True)
+    if not any(k.startswith("ca_edge_") for k in net.state_dict()) and any(k.startswith("ca_edge_") for k in state):
+        # 架构 2 的成对关系偏置（ModelConfig.cand_edge_bias）关掉时：丢掉检查点里的 ca_edge_mlp（偏置随之没有）
+        state = {k: v for k, v in state.items() if not k.startswith("ca_edge_")}
+        print("载入权重：网络没有候选成对关系偏置，丢掉检查点里的 ca_edge_mlp", flush=True)
+    if not any(k.startswith("uc_") for k in net.state_dict()) and any(k.startswith("uc_") for k in state):
+        # 架构 1（ModelConfig.unified_cand）关掉时：丢掉检查点里的 uc_ 各层（候选不再进主干编码器，输出会变）
+        state = {k: v for k, v in state.items() if not k.startswith("uc_")}
+        print("载入权重：网络没有统一候选编码（unified_cand），丢掉检查点里的 uc_ 各层", flush=True)
     # 分类价值头、战斗辅助头（决策记录 261）：关掉后载入打开时练出的检查点，直接丢掉（hl_beta 已升过时价值会变回数值头的）；
     # 刚打开时旧检查点没有分类头，隐层从数值价值头复制，输出层保持清零
     own = net.state_dict()
@@ -960,3 +1590,15 @@ def use_tf32() -> None:
 
 def masked_categorical(logits: torch.Tensor) -> torch.distributions.Categorical:
     return torch.distributions.Categorical(logits=logits)
+
+
+_CA_EAGER = [False]
+_CA_EAGER_LOCK = threading.Lock()
+
+
+def _install_ca_eager() -> None:
+    """把 PolicyValueNet._ca_stack_eager 换成 torch.compiler.disable 包过的版本（只做一次；CaTail.__init__ 调用，见其说明）。"""
+    with _CA_EAGER_LOCK:
+        if not _CA_EAGER[0]:
+            PolicyValueNet._ca_stack_eager = torch.compiler.disable(PolicyValueNet._ca_stack_eager)
+            _CA_EAGER[0] = True

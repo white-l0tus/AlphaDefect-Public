@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import gzip
 import hashlib
 import json
@@ -34,7 +35,7 @@ from sts2env.protocol import ActionKind, DecisionKind, TokenKind, Zone
 from .catalog import Catalog
 from .config import deck_size_ref
 from .curriculum import CombatCurriculum, CurriculumConfig, SnapshotPools
-from .features import Ragged, collate_ragged, deck_view
+from .features import Ragged, collate_ragged, deck_view, dedup_mode, dedup_rep, dedup_valid, set_dedup
 from .model import CO_POT_SLOTS, CombatOutcomeHeads, PolicyValueNet, held_potion_ids, load_state, use_tf32
 from .replay import describe
 from .room_log import RoomLog
@@ -214,13 +215,23 @@ def swap_dist(pi: np.ndarray, pool: list[int], tp: tuple[float, float]) -> np.nd
     return (1 - eps) * base + eps / len(pool)
 
 
-def explore_choice(o, a: int, vocab: list[str], probs: dict, rng, spec=None, pi: np.ndarray | None = None) -> tuple[str, int] | None:
+def _with_valid(rel: np.ndarray | None, valid: np.ndarray | None) -> np.ndarray | None:
+    """动作去重（config.action_dedup）：可改选的选项再限定在代表候选上（valid 为 features.dedup_valid 的结果；None 为不限定）。"""
+    if valid is None:
+        return rel
+    return np.asarray(valid, bool) if rel is None else (np.asarray(rel, bool) & np.asarray(valid, bool))
+
+
+def explore_choice(o, a: int, vocab: list[str], probs: dict, rng, spec=None, pi: np.ndarray | None = None,
+                   valid: np.ndarray | None = None) -> tuple[str, int] | None:
     """强制探索（config.explore_probs）：这一步要改选时返回 (类别, 改选的动作)，否则 None。spec 为 explore_spec 的结果（不给就现算，
-    这时不用温度改选）。温度改选的类别要给 pi（策略在全部合法动作上的概率，与 explore_logmu 用的同一份）。"""
+    这时不用温度改选）。温度改选的类别要给 pi（策略在全部合法动作上的概率，与 explore_logmu 用的同一份）。
+    valid：动作去重打开且这一帧有重复候选时为代表候选的掩码，改选只在代表候选里选（重复候选的对数几率是 −inf，选了学习端的比率会是 0 / NaN）。"""
     spec = spec if spec is not None else explore_spec(o, vocab, probs)
     if spec is None:
         return None
     kind, p, rel, tp = spec
+    rel = _with_valid(rel, valid)
     pool = [k for k in range(o.num_actions) if k != a and (rel is None or rel[k])]
     if not pool or rng.random() >= p:
         return None
@@ -229,12 +240,14 @@ def explore_choice(o, a: int, vocab: list[str], probs: dict, rng, spec=None, pi:
     return kind, int(pool[int(rng.choice(len(pool), p=swap_dist(np.asarray(pi, np.float64), pool, tp)))])
 
 
-def explore_logmu(pi: np.ndarray, b: int, spec) -> float:
+def explore_logmu(pi: np.ndarray, b: int, spec, valid: np.ndarray | None = None) -> float:
     """强制探索下动作 b 实际被选的概率（行为分布 μ）的对数（决策记录 197）。pi 为策略在全部合法动作上的概率。
     策略抽中 a 后以概率 p 换成 pool(a) 里按 q_a 抽的一个：μ(b) = Σ_a π(a)·[(1−p)·1(b = a) + p·q_a(b)]。
     均匀改选 q_a = 1 / |pool(a)|：一般类别 pool(a) 为 a 以外的全部选项，μ(b) = (1−p)π(b) + p(1−π(b))/(n−1)；古神三选一 pool(a) 为 a 以外带遗物的选项。
-    温度改选（决策记录 202）q_a 为 swap_dist(π, pool(a))，逐个 a 加总（局外界面选项少，n² 的开销可以忽略）。"""
+    温度改选（决策记录 202）q_a 为 swap_dist(π, pool(a))，逐个 a 加总（局外界面选项少，n² 的开销可以忽略）。
+    valid（动作去重，同 explore_choice）：pool(a) 再限定在代表候选上；重复候选的 π 为 0，按 rel 的公式算。"""
     _, p, rel, tp = spec
+    rel = _with_valid(rel, valid)
     n = len(pi)
     if tp is not None:
         mu = 0.0
@@ -290,6 +303,19 @@ def combat_explore_spec(o, t: "Trajectory", vocab: list[str], table: dict, room:
         return None
     names = [n for n, _ in picks]
     return names, np.array([k for _, k in picks], np.int64), np.array([float(table[n][room]) for n in names], np.float64)
+
+
+def combat_explore_valid(spec, valid: np.ndarray | None):
+    """动作去重时去掉 spec 里不是代表候选的名单牌（名单牌只收只有一个出牌候选的，所以按理都是代表；这里只是保险）；都去掉了返回 None。"""
+    if valid is None:
+        return spec
+    names, ks, ps = spec
+    m = np.asarray(valid, bool)[ks]
+    if m.all():
+        return spec
+    if not m.any():
+        return None
+    return [n for n, ok in zip(names, m) if ok], ks[m], ps[m]
 
 
 def combat_explore_q(ps: np.ndarray) -> tuple[np.ndarray, float]:
@@ -515,7 +541,26 @@ def cand_name(o, a: int, vocab: list[str]) -> str:
 
 
 _weights_mtime: dict[str, int] = {}
+_DEDUP_MODE = ["off"]   # 这个采集进程采样动作时用的去重模式（dd，采集进程开头设置）：随轨迹送出（dedup_mode），学习端据此跳过 rep_actions 的重算
 _cur_version = [-1]     # 这个采集进程当前用的权重版本：随轨迹送出（v_send），学习端把落后版本数拆成“采集时已落后”和“排队等待”两段（决策记录 196）
+
+
+def infer_autocast(cfg, device: torch.device):
+    """采集进程网络前向的自动混合精度（config.actor_bf16，2026-12-03）：开了且在显卡上时为 bf16 autocast，否则什么都不做（与原来逐位相同）。
+    只包网络（及跳过稳赢战斗的结果头）的前向；取回的对数几率、价值要 .float()，抽样、log_softmax、logp 都在 fp32 上做。"""
+    if getattr(cfg, "actor_bf16", False) and device.type in _BF16_DEVICES:
+        return torch.amp.autocast(device.type, dtype=torch.bfloat16)
+    return contextlib.nullcontext()
+
+
+_BF16_DEVICES = ("cuda",)       # actor_bf16 生效的设备（测试里加上 "cpu" 在 CPU 上对照 bf16 路径）
+
+
+def infer_phi(net, batch: dict, cfg, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """采集进程主循环的一遍前向：(对数几率, 价值, 牌组打分对数几率)，都为 fp32。actor_bf16 关时 .float() 是空操作（返回原张量）。"""
+    with infer_autocast(cfg, device):
+        logits, values, z = net.forward_phi(batch)
+    return logits.float(), values.float(), z.float()
 
 
 def load_weights(net: PolicyValueNet, path: str, current: int, wp: dict | None = None, use_ema: bool = False,
@@ -596,7 +641,12 @@ def luck_ended(o) -> bool:
 def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> None:
     torch.set_num_threads(cfg.actor_threads); use_tf32()
     parent = os.getppid()
-    device = torch.device(cfg.actor_device)
+    # actor_device "cuda:1,2,3" spreads actor processes over several GPUs round-robin by rank (multi-GPU rental hosts, 2026-11-25)
+    dev = cfg.actor_device
+    if dev.startswith("cuda:") and "," in dev:
+        ids = dev[5:].split(",")
+        dev = f"cuda:{ids[rank % len(ids)]}"
+    device = torch.device(dev)
     wp = {"net": None, "coef": 0.0, "device": device}     # 胜率势能的模型与系数（随权重换，决策记录 189）
     prog_on = cfg.prog_floor > 0 or any(float(x) > 0 for x in cfg.prog_boss)     # 进度势能（决策记录 191）
     bv_est = None       # 构筑价值势能（决策记录 252）：冻结的模型，采集进程各自在 CPU 上算
@@ -627,6 +677,9 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
     tape_dir = os.path.join(cfg.run_dir, "run_replays")
     value_probe = ActorProbe(cfg, rank) if cfg.value_probe else None
     net = PolicyValueNet(cfg.model).eval()
+    # 动作去重（config.action_dedup）：本进程的组批默认值与学习端同一个设置；采集推理的组批另外显式传
+    dd = set_dedup(dedup_mode(cfg.action_dedup, cfg.action_dedup_scope))
+    _DEDUP_MODE[0] = dd     # 本进程所有动作（采样、取最大、强制探索、搜索出手）都只落在 dd 下的代表候选上，随轨迹标注
     # 跳过稳赢战斗（config.skip_easy，reports/跳过稳赢战斗方案.md）：结果头随权重换；判定、抽结果用单独的随机数，不改变课程抽样的随机数序列
     co = {"mod": CombatOutcomeHeads(cfg.model.d).eval(), "ok": False} if cfg.skip_easy else None
     skip_rng = np.random.default_rng(cfg.seed * 1000 + rank + 5555)
@@ -986,9 +1039,9 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                 # 运气校正的推演帧（config.luck_cv）拼在局面视图之后，同一遍前向得到它们的价值
                 cvo = [b for e in cv_ready for b in e[2]]
                 cvm = np.array([e[0].mode for e in cv_ready for _ in e[2]], dtype=modes.dtype)
-                batch = collate_ragged(Ragged.from_obs(obs + views + cvo, np.concatenate([modes, np.full(len(views), MODE_RUN), cvm]))).to(device)
+                batch = collate_ragged(Ragged.from_obs(obs + views + cvo, np.concatenate([modes, np.full(len(views), MODE_RUN), cvm])), dedup=dd).to(device)
                 with torch.no_grad():
-                    logits, values, z = net.forward_phi(batch)
+                    logits, values, z = infer_phi(net, batch, cfg, device)     # actor_bf16：前向 bf16，输出转回 fp32
                     values_cv = values[len(ids) + len(views):].float().cpu().numpy() if cvo else None
                     logits, values = logits[:len(ids)], values[:len(ids)]
                     dist = torch.distributions.Categorical(logits=logits)
@@ -1018,17 +1071,20 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                         if lsm is None:
                             lsm = torch.log_softmax(logits.float(), -1).cpu().numpy()
                         pi_k = np.exp(lsm[k, :obs[k].num_actions].astype(np.float64))
-                        if (ex := explore_choice(obs[k], int(acts[k]), vocab, explore, rng, spec, pi_k)) is not None:
+                        vk = dedup_valid(obs[k], dd, True)      # 动作去重：只在代表候选里改选（None 为不限定，与原来相同）
+                        if (ex := explore_choice(obs[k], int(acts[k]), vocab, explore, rng, spec, pi_k, valid=vk)) is not None:
                             acts[k], logp[k], forced[k] = ex[1], lsm[k, ex[1]], True
                             trajs[i].choices["EXPLORE:" + ex[0]] += 1
                         # 行为概率：会改选的界面上每一步（改没改都算）都按 μ 记，学习端用它算重要性比率（决策记录 197）
-                        logp_mu[k] = explore_logmu(pi_k, int(acts[k]), spec)
+                        logp_mu[k] = explore_logmu(pi_k, int(acts[k]), spec, valid=vk)
                 # 战斗定向探索（决策记录 238）：整局里的战斗与战斗练习都做，房间取整局当前战斗的 t.room 或练习题的 spec["room"]
                 if cexp and (cfg.combat_explore_until is None or version < cfg.combat_explore_until):
                     for k, i in enumerate(ids):
                         tr = trajs[i]
                         room = tr.room if tr.mode == MODE_RUN else tr.spec.get("room")
                         if (spec := combat_explore_spec(obs[k], tr, vocab, cexp, room, cgate)) is None:
+                            continue
+                        if dd != "off" and (spec := combat_explore_valid(spec, dedup_valid(obs[k], dd, tr.mode == MODE_RUN and is_macro(obs[k])))) is None:
                             continue
                         if lsm is None:
                             lsm = torch.log_softmax(logits.float(), -1).cpu().numpy()
@@ -1052,6 +1108,8 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                             pr_all = torch.softmax(logits.float(), -1).double().cpu().numpy()
                         nk = int(obs[k].num_actions)
                         a_k, did = srch.decide(tr, obs[k], pr_all[k, :nk], version) if use_s else (int(np.argmax(pr_all[k, :nk])), False)
+                        if dd != "off":     # 动作去重：搜索选中的若是重复候选，换成同类的代表（概率在代表上）
+                            a_k = dedup_rep(obs[k], a_k, dd, False)
                         acts[k] = a_k; logp[k] = float(np.log(max(pr_all[k, a_k], 1e-30))); logp_mu[k] = logp[k]; forced[k] = False; det[k] = True
                         tr.choices["SEARCH:det"] += 1
                         if did:
@@ -1125,11 +1183,12 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                     if firsts:
                         sub = [obs[k] for k in firsts]
                         with torch.no_grad():
-                            bt = collate_ragged(Ragged.from_obs(sub, np.full(len(sub), MODE_RUN))).to(device)
-                            _, _, _, ex = net.forward_all(bt)
-                            co_pw = torch.sigmoid(ex["aux"][:, 0].float()).cpu().numpy()
+                            bt = collate_ragged(Ragged.from_obs(sub, np.full(len(sub), MODE_RUN)), dedup=dd).to(device)
                             co_vid = np.stack([held_potion_ids(o_) for o_ in sub])
-                            hl, pl = co["mod"](ex["g"], net.id_emb, torch.from_numpy(co_vid).to(device))
+                            with infer_autocast(cfg, device):      # actor_bf16：结果头吃主干的 g，同在 autocast 里（输出下面都 .float()）
+                                _, _, _, ex = net.forward_all(bt)
+                                hl, pl = co["mod"](ex["g"], net.id_emb, torch.from_numpy(co_vid).to(device))
+                            co_pw = torch.sigmoid(ex["aux"][:, 0].float()).cpu().numpy()
                             hp_pr = torch.softmax(hl.float(), -1).double().cpu().numpy(); pot_pr = torch.sigmoid(pl.float()).cpu().numpy()
                         cen = co["mod"].centers.double().cpu().numpy(); edg = co["mod"].edges.double().cpu().numpy()
                         for j, k in enumerate(firsts):
@@ -1459,7 +1518,7 @@ def _steps(t: Trajectory, boot: float, after=None) -> dict:
             "det": np.array(t.det[s:], bool),
             "values": np.array(t.values[s:], np.float32), "rewards": np.array(t.rewards[s:], np.float32), "vers": np.array(t.vers[s:], np.int32),
             **({"nv": nv} if np.isfinite(nv := np.array(t.nv[s:], np.float32)).any() else {}),
-            "len": len(t.obs) - s, "boot": float(boot), "v_send": _cur_version[0], "t_send": time.time(), "gid": t.gid,
+            "len": len(t.obs) - s, "boot": float(boot), "dedup_mode": _DEDUP_MODE[0], "v_send": _cur_version[0], "t_send": time.time(), "gid": t.gid,
             "sig": np.array(t.sig[s:], np.int64), "grp": [t.spec["seed"], int(t.spec["grp"])] if t.spec.get("grp") else None,
             **({"value_probe": {"episode_id": t.probe["episode_id"], "root_id": t.probe["root_id"],
                                "split": t.probe["split"], "start": s, "segment_id": len(t.probe["segments"])}} if t.probe else {})}

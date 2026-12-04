@@ -6,7 +6,18 @@ import dataclasses
 import json
 from dataclasses import dataclass, field
 
+from .features import dedup_mode
 from .model import ModelConfig
+
+
+def _parse_bool(x: str) -> bool:
+    """命令行的布尔值（--action-dedup true / false / 1 / 0）；type=bool 会把 "False" 当成真。"""
+    v = str(x).strip().lower()
+    if v in ("1", "true", "yes", "on"):
+        return True
+    if v in ("0", "false", "no", "off"):
+        return False
+    raise argparse.ArgumentTypeError(f"不是布尔值：{x!r}")
 
 
 # 人类 A10 Defect 赢局在第 0–49 层的平均牌数（knowledgedemon.com/api/analytics/deck-size-curve，赢局 799 局，第 49 层只有 7 局）
@@ -33,7 +44,11 @@ class TrainConfig:
     actors: int = 2                 # 采集进程数
     envs_per_actor: int = 6         # 每个采集进程管理的引擎进程数
     actor_device: str = "cpu"       # 采集进程的推理设备：cpu 或 cuda
+    # 采集进程显卡推理用 bf16 自动混合精度（2026-12-03，Vast 4×4090 吞吐分析）：只包网络前向，对数几率与价值取回后转 fp32，
+    # 抽样、log_softmax、logp 都在 fp32 上做。默认关，关时与原来逐位相同；CPU 推理时不起作用
+    actor_bf16: bool = False
     learner_device: str = "cpu"     # 学习进程的设备
+    ddp_backend: str = field(default="nccl", kw_only=True)
     actor_threads: int = 1          # 采集进程的 torch 线程数（CPU 推理时）
     learner_threads: int = 4
     infer_wait_ms: float = 2.0      # 采集进程凑批的最长等待
@@ -125,6 +140,15 @@ class TrainConfig:
     queue_item_steps: int = 50      # 队列按条数限容，这是换算用的每条轨迹平均步数（实测每局约 50 步；原来按 16 算，队列实际能囤约 4.7 批，4090 机上 44% 的步数排到过旧被丢）
     prefetch_steps: float = 0.0     # 学习进程后台预取的轨迹量（以 batch_steps 的倍数计），取轨迹与学习重叠；0 为关闭（主线程直接从队列取）。
                                     # 4090 机实测：取数时间 1.26→0.95 秒，但学习线程争 GIL，学习 2.67→3.05 秒，总体略慢，所以默认关
+    # 收集+组批与 PPO 重叠（1 深流水线）：学习第 k 批的 PPO 时，后台线程收集并组好第 k+1 批（GAE、Ragged 拼接、标准化优势等）。
+    # 第 k+1 批按它实际入训的版本（version + 1）判过旧，所以各步的落后版本数比关闭时多 1。共享状态（recent、wp_buf、phi_buf）只在主线程改。
+    # 默认关：关闭时与原来逐位相同。注意后台线程与 PPO 主线程争 GIL（见上面 prefetch_steps 的实测）
+    async_prep: bool = False
+    # 同上，但收集+组批放在单独的进程里（train.PrepProcessPipeline）：大数组经 /dev/shm 共享内存零拷贝送回，主进程不再与组批争 GIL
+    # （线程版在 Vast 4×4090 run7b 上把 PPO 从 18.3 秒拖到 27.7 秒）。打开时不论 async_prep 都用进程版；与 bridge_port（双机协同）不能同时开。
+    # 组批进程有自己的随机数状态：combat_value_frac < 1 时抽到的战斗步与同步时不同（统计上等价），其余与线程版逐位相同
+    async_prep_proc: bool = False
+    ca_lr_mult: float = 1.0         # cand_attn (ca_) 参数组学习率倍数；1.0 不变，>1.0 加速零初始化候选注意力头收敛
     # 中途开局（技术路线第十四节，2026-10-26）：整局按比例从第一层、第二幕开头、第三幕开头开始。开幕快照取自本采集进程
     # 正常整局换幕时导出的（引擎 ActStart），每幕留 act_start_pool 份，池子还空时退回从第一层开。默认全部从第一层开（关闭）
     run_start_probs: list = field(default_factory=lambda: [1.0, 0.0, 0.0])
@@ -249,6 +273,13 @@ class TrainConfig:
     eval_seed_set: str = ""
     eval_seeds: list | None = None  # 评测种子；None 为 EVAL000…（eval_runs 个）。决策记录 198 起主线用 tools/remote/eval_seeds.json 里按难度分层抽的 RT 种子
     eval_merge_equiv: bool = False  # 评测的贪心按等价动作合并（两张一模一样的牌合计概率，sts2rl.greedy，决策记录 205）；False 为逐候选取最大
+    # 动作去重（Action Deduplication，2026-12-02，默认关）：观测上完全分不出的候选（sts2rl.greedy.equivalence_classes，如四张一模一样的打击）
+    # 只留下标最小的代表候选进网络打分，其余候选对数几率为 −inf（概率 0）：一个动作一个对数几率、一个 softmax 位置，消掉 k 张同样的牌带来的 ln k 偏置。
+    # 采集、学习（PPO / PPG / 搜索 KL / 蒸馏）、评测都按同一个设置组批（features.collate_ragged），存进检查点的 config，
+    # 评测与搜索工具（evaluator、ability_test、evaluate、infer.load_net、tools/future/run_search.py）默认从检查点读取。
+    # 打开时 eval_merge_equiv 等同逐候选取最大（重复候选概率已是 0）。关时与原来逐位相同。
+    action_dedup: bool = False
+    action_dedup_scope: str = "all"     # "all" 全部决策；"ooc" 只在整局的局外决策（actor.is_macro）；"combat" 只在其余决策（战斗、战斗课程）
     eval_use_ema: bool = False      # 评测用权重文件里的滑动平均权重 ema_state（决策记录 223）；文件里没有这一项时照常用当前参数
     eval_keep_runs: int = 0         # 每轮评测的逐局结果（复测的格式）留最近多少轮到 run_dir/eval_runs/（另留最近 2 轮的权重），复测同一版本时沿用，0 为不留（决策记录 203）
     eval_combats: int = 128         # 每轮评测另打的单场战斗（课程按进度 0.5 抽题，看板评测明细的“战斗评测”）；决策记录 198 起主线为 0
@@ -336,10 +367,11 @@ class TrainConfig:
     chain_problems: str = ""
     # 专项训练的日程（决策记录 287，版本号为绝对值，专项从第 0 版起；默认全关，主线不变）：
     # weight_decay：解耦权重衰减（AdamW 式，每次更新后 p ← p·(1 − 学习率 × wd)），只作用于二维及以上的参数（不含偏置、LayerNorm）；
-    # lr_decay_until / lr_final_frac：学习率从第 0 版的 lr 线性降到这一版的 lr × lr_final_frac，之后保持；
+    # lr_decay_until / lr_final_frac：学习率从 lr_decay_from 版的 lr 线性降到这一版的 lr × lr_final_frac，之后保持；
     # combat_anchor_until：锚定 KL 的系数从 combat_anchor_coef 线性降到这一版的 0，之后不再算老师；
     # value_warmup_until：这一版之前只更新价值一侧的参数（价值头、特权编码、整局预生成内容、辅助头、打分头），主干与策略头不动
     weight_decay: float = 0.0
+    lr_decay_from: int = 0
     lr_decay_until: int | None = None
     lr_final_frac: float = 1.0
     combat_anchor_until: int | None = None
@@ -566,7 +598,8 @@ class TrainConfig:
         for f in dataclasses.fields(TrainConfig):
             if f.name == "model":
                 continue
-            p.add_argument("--" + f.name.replace("_", "-"), type=type(getattr(cfg, f.name)), default=None)
+            arg_type = int if f.name == "lr_decay_until" else _parse_bool if f.name in ("action_dedup", "async_prep", "async_prep_proc", "actor_bf16") else type(getattr(cfg, f.name))
+            p.add_argument("--" + f.name.replace("_", "-"), type=arg_type, default=None)
         for f in dataclasses.fields(ModelConfig):
             p.add_argument("--model-" + f.name.replace("_", "-"), type=type(getattr(cfg.model, f.name)), default=None)
         a = p.parse_args(argv)
@@ -585,7 +618,21 @@ class TrainConfig:
                 setattr(cfg.model, k[len("model_"):], v)
             else:
                 setattr(cfg, k, v)
+        if cfg.lr_decay_from and (cfg.lr_decay_until is None or cfg.lr_decay_until <= cfg.lr_decay_from):
+            p.error("--lr-decay-until must exceed --lr-decay-from")
+        try:
+            dedup_mode(cfg.action_dedup, cfg.action_dedup_scope)
+        except ValueError as e:
+            p.error(str(e))
         return cfg
+
+    def scheduled_lr(self, version: int) -> float:
+        if not self.lr_decay_until:
+            return self.lr
+        progress = (version - self.lr_decay_from) / (self.lr_decay_until - self.lr_decay_from)
+        if self.lr_decay_from:
+            progress = max(0.0, progress)
+        return self.lr * (1.0 - (1.0 - self.lr_final_frac) * min(1.0, progress))
 
     def to_dict(self) -> dict:
         return dataclasses.asdict(self)

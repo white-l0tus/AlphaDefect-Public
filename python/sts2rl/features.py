@@ -32,6 +32,98 @@ ATTEND = False
 BOSS_REF = 18
 
 
+# 动作去重（Action Deduplication，TrainConfig.action_dedup / action_dedup_scope，默认关）：观测上完全分不出的候选（sts2rl.greedy.equivalence_classes，
+# 如手里四张一模一样的打击）只留下标最小的代表候选进候选打分，其余候选不进 cand_mlp、对数几率保持 −inf（概率 0），这样同一个动作只有一个
+# 对数几率、一个 softmax 位置，不再因为有 k 张同样的牌而多出 ln k 的偏置。候选在本步内的序号（cand_slot）照旧是引擎的动作下标，出手不用换号。
+# 记录的编码（注意力、汇总、局外帧扩展注意力里“被候选引用的记录进注意力”）照全部候选算，不受去重影响。
+# 模式："off" 不去重（默认，与原来逐位相同）；"all" 全部决策；"ooc" 只在整局的局外决策（macro_rows，与 actor.is_macro 一致）；"combat" 只在其余决策。
+# DEDUP 为 collate_ragged 的默认值：各进程按配置设好（set_dedup），也可在调用时显式给 dedup。组出的批次记下实际用的模式（Batch.dedup）。
+DEDUP_MODES = ("off", "all", "ooc", "combat")
+DEDUP = "off"
+
+
+def dedup_mode(enabled: bool | None, scope: str | None = "all") -> str:
+    """配置（action_dedup、action_dedup_scope）→ 组批模式；enabled 为假时一律 "off"。"""
+    if not enabled:
+        return "off"
+    scope = scope or "all"
+    if scope not in DEDUP_MODES[1:]:
+        raise ValueError(f"action_dedup_scope 只能是 {DEDUP_MODES[1:]}（现在 {scope!r}）")
+    return scope
+
+
+def dedup_from_config(cfg: dict | None) -> str:
+    """检查点里的训练配置（blob["config"]）→ 组批模式；没有这两项的旧检查点为 "off"。"""
+    cfg = cfg or {}
+    return dedup_mode(cfg.get("action_dedup"), cfg.get("action_dedup_scope"))
+
+
+def set_dedup(mode: str) -> str:
+    """设本进程 collate_ragged 的默认去重模式（采集、学习、评测进程启动时按配置调一次）。"""
+    global DEDUP
+    if mode not in DEDUP_MODES:
+        raise ValueError(f"去重模式只能是 {DEDUP_MODES}（现在 {mode!r}）")
+    DEDUP = mode
+    return mode
+
+
+def add_dedup_args(ap) -> None:
+    """评测、搜索工具的命令行开关：--action-dedup / --no-action-dedup / --action-dedup-scope；都不给时按检查点的配置（resolve_dedup）。"""
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--action-dedup", dest="action_dedup", action="store_const", const=True, default=None,
+                   help="动作去重：重复候选不打分、概率为 0（TrainConfig.action_dedup）；不给时按检查点配置")
+    g.add_argument("--no-action-dedup", dest="action_dedup", action="store_const", const=False,
+                   help="关掉动作去重（检查点配置里打开了也关）")
+    ap.add_argument("--action-dedup-scope", default=None, choices=list(DEDUP_MODES[1:]),
+                    help="动作去重的范围：all 全部、ooc 只在局外决策、combat 只在其余决策；不给时按检查点配置（没有时 all）")
+
+
+def resolve_dedup(a, cfg: dict | None) -> str:
+    """命令行（add_dedup_args）优先，其次检查点配置 cfg（blob["config"]）→ 组批模式。"""
+    cfg = cfg or {}
+    on = getattr(a, "action_dedup", None)
+    on = cfg.get("action_dedup") if on is None else on
+    scope = getattr(a, "action_dedup_scope", None) or cfg.get("action_dedup_scope") or "all"
+    return dedup_mode(on, scope)
+
+
+def dedup_rows(r: "Ragged", mode: str) -> np.ndarray | None:
+    """这一批里哪些步做去重（[N] 布尔）；"off" 时返回 None。"""
+    if mode == "off":
+        return None
+    if mode not in DEDUP_MODES:
+        raise ValueError(f"去重模式只能是 {DEDUP_MODES}（现在 {mode!r}）")
+    if mode == "all":
+        return np.ones(len(r), bool)
+    mac = macro_rows(_pad_header(r.header), r.modes())
+    return mac if mode == "ooc" else ~mac
+
+
+def dedup_classes(r: "Ragged", mode: str) -> np.ndarray:
+    """[ΣM] 每个候选的代表候选（整批下标）；不去重的步、模式 "off" 时为自身。"""
+    from .greedy import equivalence_classes_ragged
+    on = dedup_rows(r, mode)
+    return np.arange(len(r.cand_ints), dtype=np.int64) if on is None else equivalence_classes_ragged(r, on)
+
+
+def dedup_valid(o: Obs, mode: str, macro: bool) -> np.ndarray | None:
+    """单帧：去重后留下的候选（[num_actions] 布尔，代表候选为真）；这一帧不去重或没有重复候选时返回 None。macro 为 actor.is_macro(o) 且是整局模式。"""
+    if mode == "off" or (mode == "ooc" and not macro) or (mode == "combat" and macro) or o.num_actions < 2:
+        return None
+    from .greedy import equivalence_classes
+    cls = np.asarray(equivalence_classes(o))
+    keep = cls == np.arange(len(cls))
+    return None if keep.all() else keep
+
+
+def dedup_rep(o: Obs, a: int, mode: str, macro: bool) -> int:
+    """单帧：动作 a 换成它所属等价类的代表候选（这一帧不去重时原样返回）。"""
+    if dedup_valid(o, mode, macro) is None:
+        return int(a)
+    from .greedy import equivalence_classes
+    return int(equivalence_classes(o)[int(a)])
+
+
 # 牌组打分用的局面视图（deck_view）的决策类型：不对应引擎的任何决策，网络用它区分“给局面打分”和“做决策”
 DECK_VIEW = 13
 
@@ -151,6 +243,12 @@ class Batch:
     orc_sub: np.ndarray = None        # [O]
     orc_w: np.ndarray = None          # [O]
     attend: bool = False              # 组批时是否按局外帧扩展注意力（决策记录 262），网络前向时与 ModelConfig.macro_attend 核对
+    dedup: str = "off"                # 组批时的动作去重模式（DEDUP_MODES）：不是 "off" 时重复候选不在 cand_* 里（对数几率为 −inf）
+    # [C] 去重时每个代表候选的等价类大小（float32；不去重或这一批没有重复候选时为 None）。候选注意力头（model.cand_attn）据此给代表候选的键加 ln(大小)，
+    # 去重与不去重时代表候选的打分相同；别的部分不读它
+    cand_mult: np.ndarray = None
+    ca_dense_W: int | None = None
+    ca_dense_flat: np.ndarray | None = None
 
     def to(self, device):
         import torch
@@ -160,6 +258,9 @@ class Batch:
                 out[k] = torch.from_numpy(v).to(device, non_blocking=True)
             elif k == "groups":
                 out[k] = [(torch.from_numpy(i).to(device, non_blocking=True), kg) for i, kg in v]
+                # 전송 전에 항등 순서를 확인해 액터 전방에서 장치 동기화를 피한다.
+                if len(v) == 1 and np.array_equal(v[0][0], np.arange(len(self.core_idx))):
+                    out["identity_group_idx"] = out[k][0][0]
             else:
                 out[k] = v
         return out
@@ -221,18 +322,16 @@ class Ragged:
                       self.cand_ints, self.cand_feats, self.cand_off, self.modes())
 
     def select(self, idx: np.ndarray) -> "Ragged":
-        """取第 idx 步（任意顺序），返回新的拼接形式。"""
-        def take(arr, off):
+        """取第 idx 步（任意顺序），返回新的拼接形式。记录与候选的行下标各算一次，三个记录数组、两个候选数组共用（结果与各自重算逐位相同）。"""
+        def rows(off):
             lens = off[idx + 1] - off[idx]
             starts = np.repeat(off[idx], lens)
             within = np.arange(lens.sum()) - np.repeat(np.cumsum(lens) - lens, lens)
-            return arr[starts + within], np.concatenate([[0], np.cumsum(lens)])
-        ti, to = take(self.tok_ints, self.tok_off)
-        tf, _ = take(self.tok_feats, self.tok_off)
-        tp, _ = take(self.tok_priv, self.tok_off)
-        ci, co = take(self.cand_ints, self.cand_off)
-        cf, _ = take(self.cand_feats, self.cand_off)
-        return Ragged(self.header[idx], ti, tf, tp, to, ci, cf, co, self.modes()[idx])
+            return starts + within, np.concatenate([[0], np.cumsum(lens)])
+        tr, to = rows(self.tok_off)
+        cr, co = rows(self.cand_off)
+        return Ragged(self.header[idx], self.tok_ints[tr], self.tok_feats[tr], self.tok_priv[tr], to,
+                      self.cand_ints[cr], self.cand_feats[cr], co, self.modes()[idx])
 
 
 CORE_BUCKETS = (12, 24, 48)     # 注意力分组的核心数上界；最后一组不设上界
@@ -268,11 +367,22 @@ def _add_boss_refs(r: Ragged) -> Ragged:
     return Ragged(h, ti, tf, tp, off, r.cand_ints, r.cand_feats, r.cand_off, r.modes())
 
 
-def collate_ragged(r: Ragged, attend: bool | None = None) -> Batch:
-    """全向量化的组批（无逐条 Python 循环）。attend：局外帧扩展注意力（决策记录 262），None 时用 ATTEND（建网时按配置设好）。"""
+def collate_ragged(r: Ragged, attend: bool | None = None, dedup: str | None = None, *, dense_candidates: bool = True) -> Batch:
+    """全向量化的组批（无逐条 Python 循环）。attend：局外帧扩展注意力（决策记录 262），None 时用 ATTEND（建网时按配置设好）。
+    dedup：动作去重模式（DEDUP_MODES），None 时用 DEDUP（各进程按配置设好）；"off" 时与原来逐位相同。"""
     if r.header.shape[1] < HEADER_INTS:
         r = dataclasses.replace(r, header=_pad_header(r.header))
     attend = ATTEND if attend is None else attend
+    dedup = DEDUP if dedup is None else dedup
+    # 去重在补 Boss 记录之前按原始记录算（补的记录在每步末尾、不挂在任何记录上，不影响等价类）
+    keep = cand_mult = None
+    if dedup != "off":
+        cls = dedup_classes(r, dedup)
+        keep = cls == np.arange(len(cls))
+        if keep.all():
+            keep = None
+        else:
+            cand_mult = np.bincount(cls, minlength=len(cls))[keep].astype(np.float32)
     if attend:
         r = _add_boss_refs(r)
     N = len(r)
@@ -311,8 +421,19 @@ def collate_ragged(r: Ragged, attend: bool | None = None) -> Batch:
     # 候选与引用：核心记录引用其上下文表示（位置 = 整批下标），其余引用记录自身嵌入（位置 S + 整批下标）
     glob = np.where(is_core, np.arange(S), S + np.arange(S))
     step_c = np.repeat(np.arange(N), n_cand); loc_c = np.arange(len(step_c)) - r.cand_off[step_c]
+    ci_k, cf_k = r.cand_ints, r.cand_feats
+    if keep is not None:        # 动作去重：只留代表候选，cand_slot 仍是原来的步内下标（每步的第 0 个候选总是代表，has_cand 不变）
+        step_c, loc_c, ci_k, cf_k = step_c[keep], loc_c[keep], ci_k[keep], cf_k[keep]
+    dense_width = dense_flat = None
+    if dense_candidates:
+        dense_width, dense_rank = M, loc_c
+        if keep is not None:
+            counts = np.bincount(step_c, minlength=N)
+            dense_width = max(1, int(counts.max(initial=0)))
+            dense_rank = np.arange(len(step_c)) - (np.cumsum(counts) - counts)[step_c]
+        dense_flat = step_c * dense_width + dense_rank
     def ref(col):
-        a = r.cand_ints[:, col].astype(np.int64)
+        a = ci_k[:, col].astype(np.int64)
         g = np.clip(r.tok_off[step_c] + a, 0, max(S - 1, 0))
         return np.where(a >= 0, glob[g] if S else -1, -1)
     # 价值网络的特权汇总：抽牌堆按真实位置加权
@@ -329,7 +450,7 @@ def collate_ragged(r: Ragged, attend: bool | None = None) -> Batch:
     orc_n = np.bincount(step_t[orc], minlength=N)
     otf = r.tok_feats[orc]      # 原值（未压缩）：0 类别、1 先后、2 子类
     return Batch(r.tok_ints.astype(np.int64), squash(r.tok_feats).astype(np.float32), pw, pw_dst, mv, mv_dst, pool_tok, pool_dst, pool_cnt,
-                 core_idx, core_mask, r.cand_ints.astype(np.int64), squash(r.cand_feats).astype(np.float32), step_c, loc_c,
+                 core_idx, core_mask, ci_k.astype(np.int64), squash(cf_k).astype(np.float32), step_c, loc_c,
                  ref(1), ref(2), n_cand > 0, draw, step_t[draw], draw_w, draw_wsum,
                  r.header[:, 1].astype(np.int64), r.modes().astype(np.int64), macro_rows(r.header, r.modes()),
                  glob_tok, r.header[step_t[glob_tok], 16:18].astype(np.int64), M, _groups(n_core, K),
@@ -350,7 +471,8 @@ def collate_ragged(r: Ragged, attend: bool | None = None) -> Batch:
                  orc_tok=orc, orc_step=step_t[orc],
                  orc_slot=(np.clip(np.rint(otf[:, 0]), 0, 11) * 4 + np.clip(np.rint(otf[:, 1]), 0, 3)).astype(np.int64),
                  orc_sub=np.clip(np.rint(otf[:, 2]), 0, 31).astype(np.int64),
-                 orc_w=(1.0 / np.maximum(orc_n[step_t[orc]], 1)).astype(np.float32), attend=bool(attend))
+                 orc_w=(1.0 / np.maximum(orc_n[step_t[orc]], 1)).astype(np.float32), attend=bool(attend), dedup=dedup,
+                 cand_mult=cand_mult, ca_dense_W=dense_width, ca_dense_flat=dense_flat)
 
 
 def _draw_feats(r: Ragged, step_t: np.ndarray, glob_tok: np.ndarray) -> np.ndarray:
