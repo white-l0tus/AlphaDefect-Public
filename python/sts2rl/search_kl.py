@@ -183,3 +183,47 @@ def kl_loss(logits: torch.Tensor, tgt: torch.Tensor) -> tuple[torch.Tensor, torc
     ent = -(t * torch.log(t.clamp(min=1e-12))).sum(-1)
     agree = (logits.argmax(-1) == t.argmax(-1)).float().mean()
     return (ce - ent).mean(), agree
+
+
+@torch.no_grad()
+def paired_sigma(delta, se, pairs, *, margin=0.03, z=2.0, lam=0.06,
+                 min_visits=8, sigma_max=2.0):
+    """공통 시드의 후보−greedy 수익 차이. 미탐색 후보의 pairs는 0이다."""
+    if lam <= 0 or min_visits < 2 or min(margin, z, sigma_max) < 0:
+        raise ValueError("invalid paired significance gate")
+    if delta.shape != se.shape or pairs.shape != delta.shape:
+        raise ValueError("paired statistics must have the same shape")
+    eligible = (pairs >= min_visits) & torch.isfinite(delta) & torch.isfinite(se) & (se >= 0)
+    lower = delta - z * se - margin
+    return torch.where(eligible, (lower / lam).clamp(0, sigma_max), 0.0)
+
+
+@torch.no_grad()
+def gumbel_delta_target(logits_ref, sigma_q):
+    """라벨 생성 시점 정책과 같은 후보 순서. 패딩 로짓은 −inf."""
+    if logits_ref.ndim != 2 or logits_ref.shape != sigma_q.shape:
+        raise ValueError("expected matching [batch, candidates] tensors")
+    valid = torch.isfinite(logits_ref)
+    target = torch.softmax(logits_ref.float() + sigma_q.float(), dim=-1)
+    active = ((sigma_q > 0) & valid).any(dim=-1)
+    return target, active
+
+
+def gumbel_search_kl(logits, logits_ref, sigma_q, *, soft_logits=None, soft_weight=0.0):
+    """유의한 행의 평균 KL. 별도 보조 헤드가 주어지면 1/4승 타깃을 학습한다."""
+    if logits.shape != logits_ref.shape or soft_weight < 0:
+        raise ValueError("invalid student shape or soft weight")
+    if soft_weight and (soft_logits is None or soft_logits.shape != logits.shape):
+        raise ValueError("soft KL requires matching auxiliary logits")
+    target, active = gumbel_delta_target(logits_ref, sigma_q)
+    if not active.any():
+        # 빈 슬라이스로 패딩의 -inf를 읽지 않고 미분 가능한 0을 만든다.
+        zero = logits[:0].sum()
+        return zero + soft_logits[:0].sum() if soft_weight else zero
+    t = target[active]
+    loss, _ = kl_loss(logits[active], t)
+    if soft_weight:
+        soft = t.pow(0.25)
+        aux, _ = kl_loss(soft_logits[active], soft / soft.sum(-1, keepdim=True))
+        loss = loss + soft_weight * aux
+    return loss

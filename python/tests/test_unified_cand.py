@@ -1305,3 +1305,120 @@ def test_packed_forward_dynamic_bucket_layout():
             assert counts[0] > 0 and counts[-1] == counts[3], counts
     finally:
         torch._dynamo.reset()
+
+
+def _compile_stress_batch(i):
+    """고정 버킷 행 수, 꼬리, 패킹 길이와 원래 행동 폭을 독립적으로 변화시킨다."""
+    from test_action_dedup import END, card, make_obs, play
+
+    B = (1371, 519)[i - 48] if i >= 48 else 2048
+    wide = 18 + 176 * i // 49
+    tail_rows = 1 + i % 4 if i % 3 != 1 or i == 49 else 0
+    middle = 30 + i * 5
+    # 같은 카드를 참조해도 후보의 특징이 다르면 별개 행동이다.
+    def frame(cards, unique, width):
+        actions = [play(0, 111, cf={0: float(j + 1)}) for j in range(unique - 1)]
+        return make_obs([card(111)] * cards, actions + [actions[0]] * (width - unique) + [END])
+
+    narrow = frame(2, 4, 4)
+    medium = frame(3, 10, 10)
+    unique = (wide if i else 17) if tail_rows else 10
+    max_len = 35 + 175 * i // 49
+    widest = frame(max_len - N_POOLS - 3 - unique, unique, wide)
+    obs = [narrow] * (B - middle - tail_rows) + [medium] * middle
+    if tail_rows:
+        obs.extend([widest] * tail_rows)
+    else:
+        obs[-1] = widest
+    b = batch_of(obs, [MODE_COMBAT] * B, dedup="all")
+    b = with_meta(b, pk=False)
+    meta = M.cand_attn_meta(*(_np(b[k]) for k in ("core_idx", "core_mask", "cand_step", "cand_slot")),
+                            b["width"], cross=False)
+    b.update(to_t(meta))
+    encounters = i % 2 if i % 7 == 5 else 50 + i
+    rolls = i % 2 if i % 7 == 6 else 70 + 2 * i
+    b["priv_enc"] = b["priv_enc"][:encounters].clone()
+    b["priv_enc_step"] = b["priv_enc_step"][:encounters].clone()
+    b["roll_tok"] = b["glob_tok"][100:100 + rolls].clone()
+    b["roll_step"] = b["priv_enc_step"].new_tensor(range(100, 100 + rolls))
+    del b["ca_dense_flat"], b["ca_dense_W"]
+    return b
+
+
+def _cpu_stress_net(net):
+    # CPU에는 학습기가 쓰는 jagged Flash SDPA가 없다. 각 길이별로 같은 SDPA를 계산한다.
+    @torch.library.custom_op("sts2_compile_test::segmented_sdpa", mutates_args=())
+    def segmented_sdpa(qkv: torch.Tensor, offsets: torch.Tensor) -> torch.Tensor:
+        lengths = offsets.diff()
+        result = qkv.new_empty((qkv.shape[0], qkv.shape[2], qkv.shape[3]))
+        for length in lengths.unique().tolist():
+            indices = offsets[:-1][lengths == length][:, None] + torch.arange(length)
+            q, k, v = qkv[indices].unbind(2)
+            out = torch.nn.functional.scaled_dot_product_attention(
+                q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
+            result[indices] = out.transpose(1, 2)
+        return result
+
+    @segmented_sdpa.register_fake
+    def _(qkv, offsets):
+        return qkv.new_empty((qkv.shape[0], qkv.shape[2], qkv.shape[3]))
+
+    net = packed_cpu(net)
+    net._attend_packed.__globals__["_packed_sdpa_cpu"] = (
+        lambda qkv, offsets, T, d: segmented_sdpa(qkv, offsets).reshape(T, d))
+    return net
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA SDPA 필요"))])
+def test_run8_packed_compile_stability(device):
+    from torch._dynamo.utils import counters
+
+    net = uc_net(**ARCH2, cand_attn_cross=False, future_head=True, combat_aux=True,
+                 value_hl=True, obs_v27=True).train().to(device)
+    net.fast = True
+    if device == "cpu":
+        net = _cpu_stress_net(net)
+    torch._dynamo.reset()
+    counts = []
+    dimensions = []
+    start = counters["stats"]["unique_graphs"]
+    try:
+        cpu_backend = os.environ.get("STS2_RUN8_CPU_BACKEND", "eager")
+        options = {"backend": cpu_backend} if device == "cpu" else {}
+        forward = torch.compile(net.forward_all, dynamic=True, fullgraph=True, **options)
+        for i in range(50):
+            batch = _compile_stress_batch(i)
+            fixed = [g["B"] for g in batch["ca_groups"] if not isinstance(g, M.CaTail)]
+            dimensions.append((batch["upk_T"], batch["upk_max"], batch["width"], *fixed))
+            def to_device(b):
+                return {k: M.batch_to(k, v, lambda t: t.to(device), torch.Tensor) for k, v in b.items()}
+
+            with torch.set_grad_enabled(device != "cpu" or cpu_backend == "eager"), torch.autocast(
+                    device, dtype=torch.bfloat16, enabled=device == "cuda"):
+                ref = net.forward_all(to_device(batch))
+                M.packed_learner_layout(batch, False)
+                got = forward(to_device(batch))
+            torch.testing.assert_close(got, ref, atol=9.99e-7, rtol=0)
+            counts.append(counters["stats"]["unique_graphs"] - start)
+            del got, ref
+        assert [len(set(col)) for col in zip(*dimensions)] == [50] * 5
+        assert 0 < counts[-1] <= 3 and counts[-1] == counts[2], counts
+    finally:
+        torch._dynamo.reset()
+
+
+@pytest.mark.parametrize("sizes", [[0], [3, 9, 17], [4, 6]])
+def test_packed_scratch_rows_gradients(sizes):
+    net = packed_cpu(uc_net(**ARCH2, cand_attn_cross=False))
+    obs = [varied_frame(n, j) for j, n in enumerate(sizes)]
+    raw = with_meta(batch_of(obs, [MODE_COMBAT] * len(obs)), pk=False)
+    raw.update(to_t(M.cand_attn_meta(*(_np(raw[k]) for k in ("core_idx", "core_mask", "cand_step", "cand_slot")),
+                                     raw["width"], cross=False)))
+    prepared = dict(raw)
+    M.packed_learner_layout(prepared, False)
+    original = fwd_bwd(net, raw)
+    actual = fwd_bwd(net, prepared)
+    for got, ref in zip(actual[:3], original[:3]):
+        torch.testing.assert_close(got, ref, atol=9.99e-7, rtol=0)
+    _grads_close(actual[3], original[3])

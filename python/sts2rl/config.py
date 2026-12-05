@@ -34,6 +34,15 @@ def deck_size_ref(character: str) -> tuple:
     return DECK_SIZE_REFS.get(character, DECK_SIZE_REF)
 
 
+class _EngineAlias:
+    """Legacy constructor argument and attribute backed by env_backend."""
+    def __get__(self, instance, owner=None):
+        return None if instance is None else instance.env_backend
+
+    def __set__(self, instance, value):
+        instance.env_backend = value
+
+
 @dataclass
 class TrainConfig:
     run_dir: str = "runs/defect_combat"
@@ -49,6 +58,7 @@ class TrainConfig:
     actor_bf16: bool = False
     learner_device: str = "cpu"     # 学习进程的设备
     ddp_backend: str = field(default="nccl", kw_only=True)
+    ddp_grad_dtype: str = field(default="auto", kw_only=True)
     actor_threads: int = 1          # 采集进程的 torch 线程数（CPU 推理时）
     learner_threads: int = 4
     infer_wait_ms: float = 2.0      # 采集进程凑批的最长等待
@@ -107,6 +117,7 @@ class TrainConfig:
     combat_explore_gate: dict = field(default_factory=lambda: {"loss_frac": 0.5, "kill": True})
     combat_explore_until: int | None = None
     combat_explore_cut: bool = False
+    pub_val_coef: float = 0.5
     vf_coef: float = 0.5
     max_grad_norm: float = 1.0
     # 只读价值诊断：独立哈希抽样，不消费训练 RNG，不改 loss/目标/优化器。
@@ -147,6 +158,7 @@ class TrainConfig:
     # 同上，但收集+组批放在单独的进程里（train.PrepProcessPipeline）：大数组经 /dev/shm 共享内存零拷贝送回，主进程不再与组批争 GIL
     # （线程版在 Vast 4×4090 run7b 上把 PPO 从 18.3 秒拖到 27.7 秒）。打开时不论 async_prep 都用进程版；与 bridge_port（双机协同）不能同时开。
     # 组批进程有自己的随机数状态：combat_value_frac < 1 时抽到的战斗步与同步时不同（统计上等价），其余与线程版逐位相同
+    prep_threads: int = 3  # async_prep_proc column-copy workers (1 for serial copying)
     async_prep_proc: bool = False
     ca_lr_mult: float = 1.0         # cand_attn (ca_) 参数组学习率倍数；1.0 不变，>1.0 加速零初始化候选注意力头收敛
     # 中途开局（技术路线第十四节，2026-10-26）：整局按比例从第一层、第二幕开头、第三幕开头开始。开幕快照取自本采集进程
@@ -316,9 +328,16 @@ class TrainConfig:
     # 路线摘要（观测格式版本 7，2026-10-27 起，用户决定两条线都开）：地图决策时给每个现在可前往的节点加一条记录，
     # 汇总从它出发到本幕 Boss 的全部路线（各类房间最少最多几个、精英与休息处的取舍、精英前有没有火堆），见 观测格式.md
     route_summary: bool = False
-    # 采集用的引擎（2026-10-27 起可选）：csharp 为游戏本体（Sts2Headless），rust 为 rust-engine/ 的重写引擎（快、与 C# 逐步对拍
-    # 约 99.4% 一致；不支持 route_summary 与中途开局 run_start_probs）。评测进程不看这一项，始终用 C#（准绳）
-    engine: str = "csharp"
+    # Rust 수집기는 액터마다 다중 환경 프로세스 하나를 사용한다.
+    engine: dataclasses.InitVar[str | None] = _EngineAlias()
+    env_backend: str | None = field(default=None, kw_only=True)
+    rust_bin: str = field(default="", kw_only=True)
+    rust_env_threads: int = field(default=1, kw_only=True)
+
+    def __post_init__(self, engine):
+        if engine is not None and self.env_backend not in (None, engine):
+            raise ValueError("engine and env_backend disagree")
+        self.env_backend = self.env_backend or engine or "csharp"
     # 战斗课程里用各幕真实快照重打普通战、精英战的比例（占全部战斗，不计入进度调节）及其中打精英战的比例。
     # 第二幕 0.15 → 0.35（构筑训练起）→ 0.4；第一、三幕 0 → 0.15、0.1（真实局面扩到三幕起）
     act1_fraction: float = 0.15
@@ -589,6 +608,7 @@ class TrainConfig:
     log_every: int = 1
     seed: int = 0
     model: ModelConfig = field(default_factory=ModelConfig)
+    actor_compile: bool = False
 
     @staticmethod
     def from_args(argv: list[str] | None = None) -> "TrainConfig":
@@ -598,11 +618,14 @@ class TrainConfig:
         for f in dataclasses.fields(TrainConfig):
             if f.name == "model":
                 continue
-            arg_type = int if f.name == "lr_decay_until" else _parse_bool if f.name in ("action_dedup", "async_prep", "async_prep_proc", "actor_bf16") else type(getattr(cfg, f.name))
+            arg_type = int if f.name == "lr_decay_until" else _parse_bool if f.name in ("action_dedup", "async_prep", "async_prep_proc", "actor_bf16", "actor_compile", "learner_compile") else type(getattr(cfg, f.name))
             p.add_argument("--" + f.name.replace("_", "-"), type=arg_type, default=None)
         for f in dataclasses.fields(ModelConfig):
-            p.add_argument("--model-" + f.name.replace("_", "-"), type=type(getattr(cfg.model, f.name)), default=None)
+            arg_type = _parse_bool if f.name in ("public_value_head", "pub_val_stop_grad") else type(getattr(cfg.model, f.name))
+            p.add_argument("--model-" + f.name.replace("_", "-"), type=arg_type, default=None)
+        p.add_argument("--engine")
         a = p.parse_args(argv)
+        raw = {}
         if a.config:
             raw = json.load(open(a.config, encoding="utf-8"))
             for k, v in raw.items():
@@ -618,6 +641,12 @@ class TrainConfig:
                 setattr(cfg.model, k[len("model_"):], v)
             else:
                 setattr(cfg, k, v)
+        canonical = a.env_backend if a.env_backend is not None else raw.get("env_backend")
+        legacy = a.engine if a.engine is not None else raw.get("engine")
+        if canonical is not None and legacy is not None and canonical != legacy:
+            p.error("engine and env_backend disagree")
+        if cfg.ddp_grad_dtype not in ("auto", "fp32", "bf16"):
+            p.error("--ddp-grad-dtype must be auto, fp32 or bf16")
         if cfg.lr_decay_from and (cfg.lr_decay_until is None or cfg.lr_decay_until <= cfg.lr_decay_from):
             p.error("--lr-decay-until must exceed --lr-decay-from")
         try:

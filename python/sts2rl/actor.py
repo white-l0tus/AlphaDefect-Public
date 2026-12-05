@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import queue
+import signal
 import time
 import traceback
 from collections import Counter, deque
@@ -143,7 +144,18 @@ def run_actor(rank: int, cfg, weights_path: str, out_queue, stop_event) -> None:
         except OSError:
             pass
     try:
-        _actor_loop(rank, cfg, weights_path, out_queue, stop_event)
+        if cfg.env_backend == "rust":
+            from sts2env.rust_collector import RustCollector
+
+            def terminate(signum, frame):
+                raise SystemExit(0)
+
+            signal.signal(signal.SIGTERM, terminate)
+            with open(os.path.join(cfg.run_dir, "engine.log"), "ab") as log:
+                with contextlib.closing(RustCollector(cfg, log)) as env:
+                    _actor_loop(rank, cfg, weights_path, out_queue, stop_event, env)
+        else:
+            _actor_loop(rank, cfg, weights_path, out_queue, stop_event)
     except Exception:
         out_queue.put(("error", rank, traceback.format_exc()))
     finally:
@@ -558,8 +570,25 @@ _BF16_DEVICES = ("cuda",)       # actor_bf16 生效的设备（测试里加上 "
 
 def infer_phi(net, batch: dict, cfg, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """采集进程主循环的一遍前向：(对数几率, 价值, 牌组打分对数几率)，都为 fp32。actor_bf16 关时 .float() 是空操作（返回原张量）。"""
+    forward = net.forward_phi
+    if getattr(cfg, "actor_compile", False):
+        forward = getattr(net, "_compiled_actor_phi", None)
+        if forward is None:
+            # 원본 모듈에 가중치를 적재하므로 버전이 바뀌어도 같은 함수를 사용한다.
+            forward = torch.compile(net.forward_phi, mode="default", dynamic=True)
+            net._compiled_actor_phi = forward
+        batch = batch.copy()
+        for key, ref in (("width", "width_ref"), ("ca_dense_W", "dense_width_ref")):
+            size = batch.get(key)
+            if size is None:
+                continue
+            shape = batch["core_idx"].new_empty((size, 0), dtype=torch.uint8)
+            torch._dynamo.maybe_mark_dynamic(shape, 0)
+            batch[ref] = shape
+        if batch["cand_mult"] is None:
+            batch["cand_mult"] = torch.ones_like(batch["cand_step"], dtype=torch.float32)
     with infer_autocast(cfg, device):
-        logits, values, z = net.forward_phi(batch)
+        logits, values, z = forward(batch)
     return logits.float(), values.float(), z.float()
 
 
@@ -638,7 +667,7 @@ def luck_ended(o) -> bool:
     return bool(o.done or o.stuck or o.num_actions == 0 or not o.in_combat)
 
 
-def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> None:
+def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=None) -> None:
     torch.set_num_threads(cfg.actor_threads); use_tf32()
     parent = os.getppid()
     # actor_device "cuda:1,2,3" spreads actor processes over several GPUs round-robin by rank (multi-GPU rental hosts, 2026-11-25)
@@ -727,7 +756,8 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
             chain.update(mtime=mt, items=items, w=w / w.sum())
             print(f"采集进程 {rank} 读入专项题目 {len(items)} 道", flush=True)
     # 引擎的标准错误（卡住原因、异常堆栈）写到运行目录，便于事后查
-    env = VecEnv(n, log=open(os.path.join(cfg.run_dir, "engine.log"), "ab"), engine=cfg.engine)
+    if env is None:
+        env = VecEnv(n, log=open(os.path.join(cfg.run_dir, "engine.log"), "ab"), engine=cfg.engine)
     trajs: list[Trajectory | None] = [None] * n
     ready_obs: dict[int, object] = {}
     # 运气校正（config.luck_cv）：在途的推演 {引擎下标: 状态}；推演都回来、真实那一步也回来的，等下一次凑批时一起算价值
@@ -1015,10 +1045,10 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
             st["sent_real"] = True
             env.send(i, {"op": "restore", "slot": cfg.luck_cv_slot, "first": st["a"]})
 
-    for i in range(n):
-        start(i)
     last_check = last_labels = time.time()
     try:
+        for i in range(n):
+            start(i)
         while not stop_event.is_set():
             for i, o in env.recv_ready(timeout=0.5):
                 reply(i, o)
@@ -1318,7 +1348,8 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                 if p >= 0:
                     progress, shaping = p, sh
     finally:
-        env.close()
+        if cfg.env_backend != "rust":
+            env.close()
         if srch is not None:
             srch.close()
         if value_probe:

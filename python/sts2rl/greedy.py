@@ -16,6 +16,17 @@ equivalence_classes_ragged（整批向量化）必须与它逐个候选给出相
 from __future__ import annotations
 
 import numpy as np
+import torch
+
+
+def greedy_index(logits):
+    """First finite candidate within 1e-4 of the row maximum, along the last axis."""
+    scores = torch.as_tensor(logits).to(torch.float64)
+    valid = scores.isfinite()
+    if not valid.any(dim=-1).all():
+        raise ValueError("greedy evaluation requires a finite candidate")
+    best = scores.masked_fill(~valid, -torch.inf).amax(dim=-1, keepdim=True)
+    return (valid & (best - scores <= 1e-4)).to(torch.uint8).argmax(dim=-1)
 
 
 def _content(o, j: int, kids: dict[int, list[int]]) -> tuple:
@@ -49,10 +60,12 @@ def merged_argmax(o, probs: np.ndarray) -> int:
     p = np.asarray(probs[:n], dtype=np.float64)
     cls = equivalence_classes(o)
     if len(set(cls)) == n:
-        return int(np.argmax(p))
+        with np.errstate(divide="ignore"):
+            return int(greedy_index(np.log(p)))
     tot = np.zeros(n)
     np.add.at(tot, np.asarray(cls), p)
-    return int(np.argmax(tot))
+    with np.errstate(divide="ignore"):
+        return int(greedy_index(np.log(tot)))
 
 
 # ---------------------------------------------------------------- 整批向量化（动作去重的组批用）

@@ -296,18 +296,25 @@ class Ragged:
         return self.mode if self.mode is not None else np.zeros(len(self), np.int64)
 
     @staticmethod
-    def concat(parts: list["Ragged"]) -> "Ragged":
+    def concat(parts: list["Ragged"], *, join_columns=None) -> "Ragged":
         def offs(key):
             out, base = [np.zeros(1, np.int64)], 0
             for p in parts:
                 o = getattr(p, key)
                 out.append(o[1:] + base); base += o[-1]
             return np.concatenate(out)
-        return Ragged(np.concatenate([_pad_header(p.header) for p in parts]),
-                      np.concatenate([p.tok_ints for p in parts]), np.concatenate([p.tok_feats for p in parts]),
-                      np.concatenate([p.tok_priv for p in parts]), offs("tok_off"),
-                      np.concatenate([p.cand_ints for p in parts]), np.concatenate([_pad_cf(p.cand_feats) for p in parts]), offs("cand_off"),
-                      np.concatenate([p.modes() for p in parts]))
+        columns = {
+            "header": [_pad_header(p.header) for p in parts],
+            "tok_ints": [p.tok_ints for p in parts],
+            "tok_feats": [p.tok_feats for p in parts],
+            "tok_priv": [p.tok_priv for p in parts],
+            "cand_ints": [p.cand_ints for p in parts],
+            "cand_feats": [_pad_cf(p.cand_feats) for p in parts],
+            "mode": [p.modes() for p in parts],
+        }
+        arrays = (join_columns(columns) if join_columns else
+                  {key: np.concatenate(values) for key, values in columns.items()})
+        return Ragged(**arrays, tok_off=offs("tok_off"), cand_off=offs("cand_off"))
 
     def drop_kind(self, kind: int) -> "Ragged":
         """去掉某一类记录（如类型 17 的整局预生成内容），头部记录数与偏移量随之改。只用于每步排在最后输出的类型（引擎最后才写它们），
