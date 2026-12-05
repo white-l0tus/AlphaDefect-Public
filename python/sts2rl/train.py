@@ -986,7 +986,7 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
     t_collect = time.time()
     while n_steps < cfg.batch_steps:
         # 刚启动时引擎要一起初始化（v0.111.0 起 192 个引擎同时启动要 60 多秒），收到第一条轨迹之前多等一会
-        wait = 60 if st.got_any else 600
+        wait = (180 if getattr(cfg, "actor_compile", False) else 60) if st.got_any else 600
         try:
             get_start = time.perf_counter()
             kind, rank, item = _get_item(src, wait, stop)
