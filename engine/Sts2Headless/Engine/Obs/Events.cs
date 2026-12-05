@@ -282,7 +282,15 @@ public sealed partial class Observation
                 {
                     if (j >= 8) break;
                     // 格式 29（G62 J12）：审判的参赛编号（Trial.cs:213-215，Rng.Chaotic 抽的 101–999，界面上的装饰数）不进特征，后面的数值依次前移
-                    if (V29 && em is MegaCrit.Sts2.Core.Models.Events.Trial && dv.Name == "EntrantNumber") continue;
+                    if (em is MegaCrit.Sts2.Core.Models.Events.Trial && dv.Name == "EntrantNumber")
+                    {
+                        if (V29) continue;
+                        var run = RunSession.State;
+                        uint mixed = unchecked((uint)run.Rng.Seed * 2654435761u + (uint)run.TotalFloor);
+                        _f[j < 4 ? 8 + j : 12 + j] = 101 + mixed % 899;
+                        j++;
+                        continue;
+                    }
                     _f[j < 4 ? 8 + j : 12 + j] = (float)dv.BaseValue; j++;
                 }
             }
