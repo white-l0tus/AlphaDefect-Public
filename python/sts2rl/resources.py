@@ -2,10 +2,43 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import threading
 import time
 from pathlib import Path
+
+
+def cpu_thread_budget(requested, root=Path("/sys/fs/cgroup"), membership=Path("/proc/self/cgroup")):
+    """Clamp explicit workers to affinity and enclosing Linux CPU quotas once at startup."""
+    limit = min(max(1, requested), len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else 1)
+    if limit == 1 or not membership.is_file():
+        return limit
+    for line in membership.read_text().splitlines():
+        _, controllers, path = line.split(":", 2)
+        if controllers and "cpu" not in controllers.split(","):
+            continue
+        mounts = (root / "cpu", root / "cpu,cpuacct", root / "cpuacct,cpu") if controllers else (root,)
+        for mount in mounts:
+            if not mount.is_dir():
+                continue
+            # Also check the mount root when a container exposes only its own subtree.
+            directory = mount / path.strip("/")
+            while directory.is_relative_to(mount):
+                try:
+                    if controllers:
+                        quota = int((directory / "cpu.cfs_quota_us").read_text())
+                        period = int((directory / "cpu.cfs_period_us").read_text())
+                    else:
+                        quota_text, period_text = (directory / "cpu.max").read_text().split()
+                        quota = -1 if quota_text == "max" else int(quota_text)
+                        period = int(period_text)
+                    if quota > 0 and period > 0:
+                        limit = min(limit, max(1, quota // period))
+                except (OSError, ValueError):
+                    pass
+                directory = directory.parent
+    return limit
 
 
 def _cpu_times():

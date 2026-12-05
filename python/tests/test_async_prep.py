@@ -786,6 +786,7 @@ def test_proc_actor_error_item_propagates():
 def test_proc_shutdown_while_waiting_for_trajectories():
     pipe = proc_pipe(make_cfg(), [])
     pipe.submit(0)
+    assert pipe.ready.wait(60)
     time.sleep(0.5)
     assert pipe.proc.is_alive()
     t0 = time.time()

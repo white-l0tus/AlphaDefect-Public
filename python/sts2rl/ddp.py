@@ -1,11 +1,14 @@
-"""Single-host, two-rank learner communication. Actors never join this group."""
+"""Single-host, multi-rank learner communication. Actors never join this group."""
 
 import contextlib
 import io
 import mmap
 import multiprocessing as mp
 import os
+import signal
 import tempfile
+import threading
+from multiprocessing.connection import wait
 from pathlib import Path
 from typing import NamedTuple
 
@@ -57,15 +60,39 @@ class FlatGradSync:
 
 
 def learner_devices(spec):
-    if spec == "cpu,cpu":
-        return [torch.device("cpu")] * 2
     parts = spec.split(",")
-    if len(parts) != 2 or not parts[0].startswith("cuda:"):
-        raise ValueError(f"expected cuda:i,j or cpu,cpu, got {spec}")
-    devices = [torch.device(parts[0]), torch.device("cuda:" + parts[1])]
-    if devices[0] == devices[1]:
-        raise ValueError("learner GPUs must be distinct")
-    return devices
+    if 2 <= len(parts) <= 8:
+        if all(part == "cpu" for part in parts):
+            return [torch.device("cpu")] * len(parts)
+        if parts[0].startswith("cuda:"):
+            indices = [parts[0][5:], *parts[1:]]
+            if all(i.isascii() and i.isdecimal() for i in indices):
+                devices = [torch.device("cuda", int(i)) for i in indices]
+                if len(set(devices)) != len(devices):
+                    raise ValueError("learner GPUs must be distinct")
+                return devices
+    raise ValueError(f"expected 2–8 CUDA indices or CPUs, got {spec}")
+
+
+class PeerPipes:
+    def __init__(self):
+        self.connections = []
+        self.stopping = threading.Event()
+
+    def send(self, message):
+        if message is None:
+            self.stopping.set()
+        for pipe in self.connections:
+            pipe.send(message)
+
+    def send_bytes(self, data):
+        for pipe in self.connections:
+            pipe.send_bytes(data)
+
+    def close(self):
+        self.stopping.set()
+        for pipe in self.connections:
+            pipe.close()
 
 
 def _run(cfg, rank, devices, rendezvous, pipe):
@@ -75,7 +102,7 @@ def _run(cfg, rank, devices, rendezvous, pipe):
     if dev.type == "cuda":
         torch.cuda.set_device(dev)
     backend = "gloo" if dev.type == "cpu" else cfg.ddp_backend
-    dist.init_process_group(backend, init_method=rendezvous, rank=rank, world_size=2)
+    dist.init_process_group(backend, init_method=rendezvous, rank=rank, world_size=len(devices))
     try:
         with contextlib.ExitStack() as stack:
             if rank:
@@ -89,41 +116,80 @@ def _run(cfg, rank, devices, rendezvous, pipe):
 def launch(cfg):
     devices = learner_devices(cfg.learner_device)
     ctx = mp.get_context("spawn")
-    parent, child = ctx.Pipe()
+    parents = PeerPipes()
+    peers = []
+
+    failed_rank = None
+
+    def watch_peers():
+        nonlocal failed_rank
+        sentinels = {peer.sentinel: rank for rank, peer in enumerate(peers, 1)}
+        while not parents.stopping.is_set():
+            ready = wait(sentinels, timeout=0.1)
+            if ready:
+                if not parents.stopping.is_set():
+                    failed_rank = sentinels[ready[0]]
+                    os.kill(os.getpid(), signal.SIGUSR1)
+                return
+
+    def peer_failed(*_):
+        raise RuntimeError(f"learner rank {failed_rank} exited unexpectedly")
+
+    def terminate(*_):
+        raise SystemExit(0)
+
+    watcher = None
     with tempfile.TemporaryDirectory() as tmp:
         url = (Path(tmp) / "rendezvous").as_uri()
-        peer = ctx.Process(target=_run, args=(cfg, 1, devices, url, child))
-        peer.start()
-        child.close()
+        previous_failure = signal.signal(signal.SIGUSR1, peer_failed)
+        previous_term = signal.signal(signal.SIGTERM, terminate)
         try:
-            _run(cfg, 0, devices, url, parent)
+            for rank in range(1, len(devices)):
+                parent, child = ctx.Pipe()
+                parents.connections.append(parent)
+                peer = ctx.Process(name=f"learner-rank-{rank}", target=_run, args=(cfg, rank, devices, url, child))
+                try:
+                    peer.start()
+                    peers.append(peer)
+                finally:
+                    child.close()
+            watcher = threading.Thread(target=watch_peers, daemon=True)
+            watcher.start()
+            _run(cfg, 0, devices, url, parents)
         finally:
-            parent.close()
-            peer.join(5)
-            if peer.is_alive():
-                peer.terminate()
+            parents.stopping.set()
+            if watcher is not None:
+                watcher.join()
+            signal.signal(signal.SIGUSR1, previous_failure)
+            parents.close()
+            for peer in peers:
                 peer.join(5)
-            if peer.is_alive():
-                peer.kill()
-                peer.join()
-        if peer.exitcode:
-            raise RuntimeError(f"learner rank 1 exited with status {peer.exitcode}")
+                if peer.is_alive():
+                    peer.terminate()
+                    peer.join(5)
+                if peer.is_alive():
+                    peer.kill()
+                    peer.join()
+            signal.signal(signal.SIGTERM, previous_term)
+        for rank, peer in enumerate(peers, 1):
+            if peer.exitcode:
+                raise RuntimeError(f"learner rank {rank} exited with status {peer.exitcode}")
 
 
-def shard_indices(indices, rank):
-    cut = (len(indices) + 1) // 2
-    return indices[:cut] if rank == 0 else indices[cut:]
+def shard_bounds(n, rank, world_size):
+    base, extra = divmod(n, world_size)
+    start = rank * base + min(rank, extra)
+    return start, start + base + (rank < extra)
+
+
+def shard_indices(indices, rank, world_size):
+    return indices[slice(*shard_bounds(len(indices), rank, world_size))]
 
 
 def total(t):
     out = t.detach().clone()
     dist.all_reduce(out)
     return out
-
-
-def shard_mean(local, solo):
-    # Numerators were scaled by world size before local backward.
-    return (local if solo else total(local)) * 0.5
 
 
 @torch.no_grad()
@@ -184,19 +250,20 @@ def side_updates(pipe, rank, net, opt, muon, device, full=False, phi=False):
 
 def co_inputs(g, per_step, global_idx, rank):
     """Collect only labelled embeddings in original minibatch order on rank zero."""
-    shards = [shard_indices(global_idx, r) for r in range(2)]
-    g = g.detach().float()
+    shards = [shard_indices(global_idx, r, dist.get_world_size()) for r in range(dist.get_world_size())]
     masks = [per_step["co_m"][idx].astype(bool) for idx in shards]
-    peer_rows = int(masks[1].sum())
     if rank:
-        if peer_rows:
-            dist.send(g[masks[1]].contiguous(), dst=0)
+        if masks[rank].any():
+            dist.send(g.detach().float()[masks[rank]].contiguous(), dst=0)
         return None, None
-    embeddings = g[masks[0]]
-    if peer_rows:
-        peer = g.new_empty((peer_rows, g.shape[-1]))
-        dist.recv(peer, src=1)
-        embeddings = torch.cat((embeddings, peer))
+    g = g.detach().float()
+    pieces = [g[masks[0]]]
+    for peer_rank, mask in enumerate(masks[1:], 1):
+        if mask.any():
+            peer = g.new_empty((int(mask.sum()), g.shape[-1]))
+            dist.recv(peer, src=peer_rank)
+            pieces.append(peer)
+    embeddings = torch.cat(pieces)
     selected = np.concatenate([idx[mask] for idx, mask in zip(shards, masks)])
     labels = {
         key: torch.as_tensor(per_step[key][selected], device=g.device)
@@ -221,7 +288,11 @@ class BatchCounts(NamedTuple):
         return self.rows
 
 
-def batch_counts(b, solo):
+def batch_counts(b, device):
+    if b is None:
+        counts = torch.zeros(len(BatchCounts._fields), device=device)
+        dist.all_reduce(counts)
+        return BatchCounts(*counts.unbind())
     weight = b["ppo_w"]
     counts = torch.stack(
         (
@@ -233,8 +304,7 @@ def batch_counts(b, solo):
             weight.new_tensor(len(weight)),
         )
     )
-    if not solo:
-        dist.all_reduce(counts)
+    dist.all_reduce(counts)
     return BatchCounts(*counts.unbind())
 
 
@@ -244,7 +314,7 @@ def check_layout(net, own_clip):
         (name, tuple(p.shape), str(p.dtype), p.requires_grad, groups.get(id(p), 0))
         for name, p in net.named_parameters()
     ]
-    layouts = [None, None]
+    layouts = [None] * dist.get_world_size()
     dist.all_gather_object(layouts, layout)
-    if layouts[0] != layouts[1]:
+    if any(layout != layouts[0] for layout in layouts[1:]):
         raise ValueError("learners have different parameter or clipping layouts")

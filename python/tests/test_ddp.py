@@ -1,6 +1,7 @@
 import hashlib
 from pathlib import Path
 
+import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
@@ -89,11 +90,11 @@ class Learner:
         ratio = (lp + 1.5).exp()
         adv = (i - 15.0) / 10
         counts = torch.stack([w.sum(), keep.sum()])
-        scale = 2 if distributed else 1
+        scale = dist.get_world_size() if distributed else 1
         if distributed:
             dist.all_reduce(counts)
         loss = -scale * (w * torch.minimum(ratio * adv, ratio.clamp(0.8, 1.2) * adv)).sum() / counts[0]
-        loss += ((v - adv) ** 2).mean() - 0.01 * policy.entropy().mean()
+        loss += (((v - adv) ** 2).mean() - 0.01 * policy.entropy().mean()) * (scale * len(i) / 32)
         # Auxiliary labels occur only on the second shard. phi is globally unused.
         if int(i.max()) >= 16:
             mask = i >= 16
@@ -104,7 +105,7 @@ class Learner:
         kl = scale * ((ratio.detach() - 1 - lp.detach() - 1.5) * keep).sum() / counts[1]
         if distributed:
             dist.all_reduce(kl)
-            kl.div_(2)
+            kl.div_(scale)
         return kl.item()
 
     def advance(self, distributed):
@@ -116,19 +117,19 @@ class Learner:
         return not bool(bad)
 
 
-def worker(rank, path):
+def worker(rank, path, ws):
     torch.set_num_threads(1)
     torch.use_deterministic_algorithms(True)
-    dist.init_process_group("gloo", rank=rank, world_size=2, init_method=path)
+    dist.init_process_group("gloo", rank=rank, world_size=ws, init_method=path)
     try:
         a = Learner()
         sync = ddp.FlatGradSync(a.net.parameters())
         ref = Learner() if rank == 0 else None
         for step in range(3):
-            kl = a.backward(list(range(rank * 16, (rank + 1) * 16)), step, True)
+            kl = a.backward(list(ddp.shard_indices(range(32), rank, ws)), step, True)
             if ref:
                 klref = ref.backward(list(range(32)), step, False)
-            if step == 1 and rank == 1:
+            if step == 1 and rank == ws - 1:
                 next(p.grad for p in a.main if p.grad is not None).flatten()[0] = float("nan")
             sync.sync()
             if ref and step != 1:
@@ -142,9 +143,9 @@ def worker(rank, path):
             ok = a.advance(True)
             assert ok == (step != 1)
             h = digest(a.state())
-            hashes = [None, None]
+            hashes = [None] * ws
             dist.all_gather_object(hashes, h)
-            assert hashes[0] == hashes[1]
+            assert len(set(hashes)) == 1
             if ref:
                 assert ref.advance(False) == ok
                 dy = max(
@@ -156,8 +157,9 @@ def worker(rank, path):
         dist.destroy_process_group()
 
 
-def test_training_parity(tmp_path):
-    mp.spawn(worker, args=((tmp_path / "init").as_uri(),), nprocs=2)
+@pytest.mark.parametrize("ws", [2, 3, 4])
+def test_training_parity(tmp_path, ws):
+    mp.spawn(worker, args=((tmp_path / "init").as_uri(), ws), nprocs=ws)
 
 
 def save(path, learner):
@@ -191,8 +193,8 @@ def load(path):
     return learner
 
 
-def checkpoint_rank(rank, directory, expected):
-    dist.init_process_group("gloo", rank=rank, world_size=2, init_method=(directory / "init").as_uri())
+def checkpoint_rank(rank, directory, expected, ws):
+    dist.init_process_group("gloo", rank=rank, world_size=ws, init_method=(directory / "init").as_uri())
     try:
         learner = load(directory / "single.pt")
         assert digest(learner.state()) == expected
@@ -202,13 +204,14 @@ def checkpoint_rank(rank, directory, expected):
         dist.destroy_process_group()
 
 
-def test_checkpoint_roundtrip(tmp_path):
+@pytest.mark.parametrize("ws", [2, 3, 4])
+def test_checkpoint_roundtrip(tmp_path, ws):
     learner = Learner()
     learner.backward(list(range(32)), 0, False)
     learner.advance(False)
     save(tmp_path / "single.pt", learner)
     expected = digest(learner.state())
-    mp.spawn(checkpoint_rank, args=(tmp_path, expected), nprocs=2)
+    mp.spawn(checkpoint_rank, args=(tmp_path, expected, ws), nprocs=ws)
     assert digest(load(tmp_path / "latest.pt").state()) == expected
     blobs = [torch.load(tmp_path / name, weights_only=False) for name in ("single.pt", "latest.pt")]
     assert digest(blobs[0]) == digest(blobs[1])
@@ -346,7 +349,8 @@ def test_sigterm_releases_shared_batch(tmp_path):
     assert not (shm / f"sts2rl_{proc.pid}.pt").exists()
 
 
-def test_fixed_ppo_batch_with_singleton_tail(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("ws", "tail"), [(w, t) for w in (2, 3, 4) for t in range(1, w)])
+def test_fixed_ppo_batch_with_singleton_tail(tmp_path, monkeypatch, ws, tail):
     """Replay the actual learner with unequal shard sizes, masks and a one-row tail."""
     import json
     import signal
@@ -358,7 +362,7 @@ def test_fixed_ppo_batch_with_singleton_tail(tmp_path, monkeypatch):
     from sts2rl.features import Ragged
 
     collect = train.collect_and_prep
-    n = 34
+    n = 33 + tail
 
     def replay(st, src, version, cfg, **kwargs):
         rng = np.random.default_rng(49)
@@ -388,7 +392,7 @@ def test_fixed_ppo_batch_with_singleton_tail(tmp_path, monkeypatch):
         "learner_threads": 1,
         "batch_steps": n,
         "total_steps": n,
-        "minibatch": n - 1,
+        "minibatch": 33,
         "grad_accum": 2,
         "epochs": 3,
         "target_kl": 0.01,
@@ -420,7 +424,7 @@ def test_fixed_ppo_batch_with_singleton_tail(tmp_path, monkeypatch):
     handler = signal.getsignal(signal.SIGTERM)
     rng_state = np.random.get_state()
     try:
-        for device in ["cpu", "cpu,cpu"]:
+        for device in ["cpu", ",".join(["cpu"] * ws)]:
             run_dir = tmp_path / device
             np.random.seed(9876)
             train.main(["--config", str(path), "--learner-device", device, "--run-dir", str(run_dir)])
@@ -433,20 +437,32 @@ def test_fixed_ppo_batch_with_singleton_tail(tmp_path, monkeypatch):
     for metric in ("approx_kl", "co_hp_loss", "co_pot_loss", "co_pot_n", "fh_loss", "aux_win_loss"):
         assert abs(logs[0][metric] - logs[1][metric]) <= 1e-4
     assert blobs[0]["total_steps"] == blobs[1]["total_steps"] == n
-    torch.testing.assert_close(blobs[0]["fh_sd"], blobs[1]["fh_sd"], rtol=0, atol=1e-6)
+    torch.testing.assert_close(blobs[0]["fh_sd"], blobs[1]["fh_sd"], rtol=0, atol=0)
     for key in blobs[0]["state"]:
+        if ws > 2 and key == "fh_res.2.bias":
+            # All rows here are combat decisions. This common offset cancels in
+            # zero-sum logits. Adam's 1e-8 epsilon magnifies FP32 cancellation
+            # noise, so also check the pre-Adam gradient of this scalar.
+            for blob in blobs:
+                group, = blob["fh_opt"]["param_groups"]
+                names = [name for name in blob["state"] if name.startswith(("fh_pred.", "fh_res."))]
+                param = group["params"][names.index(key)]
+                grad = blob["fh_opt"]["state"][param]["exp_avg"] / (1 - group["betas"][0])
+                torch.testing.assert_close(grad, torch.zeros_like(grad), rtol=0, atol=1e-8)
+            torch.testing.assert_close(blobs[0]["state"][key], blobs[1]["state"][key], rtol=0, atol=1e-4)
+            continue
         torch.testing.assert_close(blobs[0]["state"][key], blobs[1]["state"][key], rtol=0, atol=5e-5)
 
 
-def sync_cases(rank, path):
+def sync_cases(rank, path, ws, pipes):
     from sts2rl.train import future_label_stats
 
-    dist.init_process_group("gloo", rank=rank, world_size=2, init_method=path)
+    dist.init_process_group("gloo", rank=rank, world_size=ws, init_method=path)
     try:
         params = [torch.nn.Parameter(torch.zeros(3)) for _ in range(2)]
         sync = ddp.FlatGradSync(params, grad_dtype=torch.bfloat16)
         assert sync.flat.dtype == torch.bfloat16 and sync.flags.dtype == torch.int32
-        for missing in ((), (1,), (0, 1)):
+        for missing in ((), (1,), tuple(range(ws))):
             for i, p in enumerate(params):
                 p.grad = None if rank in missing and i == 1 else torch.full_like(p, rank + 1)
             original = [p.grad for p in params]
@@ -454,15 +470,23 @@ def sync_cases(rank, path):
             for i, (p, grad) in enumerate(zip(params, original)):
                 if grad is not None:
                     assert grad is p.grad
-                if i == 1 and len(missing) == 2:
+                if i == 1 and len(missing) == ws:
                     assert p.grad is None
                 else:
-                    expected = 0.5 if i == 1 and missing else 1.5
+                    expected = sum(r + 1 for r in range(ws) if i != 1 or r not in missing) / ws
+                    expected = torch.tensor(expected, dtype=torch.bfloat16).item()
                     torch.testing.assert_close(p.grad, torch.full_like(p, expected))
+
+        if rank:
+            pipe = pipes[rank - 1][1]
+        else:
+            pipe = ddp.PeerPipes()
+            pipe.connections = [parent for parent, _ in pipes]
+        check_collectives(rank, ws, pipe)
 
         values = torch.arange(48).reshape(24, 2).float() + 1e7
         for mask in (torch.ones(24), (torch.arange(24) > 11).float(), torch.zeros(24)):
-            shard = slice(rank * 12, rank * 12 + 12)
+            shard = slice(*ddp.shard_bounds(24, rank, ws))
             count, sd = future_label_stats(values[shard], mask[shard], True)
             assert count == mask.sum()
             ref = values[mask.bool()].double()
@@ -474,5 +498,114 @@ def sync_cases(rank, path):
         dist.destroy_process_group()
 
 
-def test_grad_storage_and_label_stats(tmp_path):
-    mp.spawn(sync_cases, args=((tmp_path / "init").as_uri(),), nprocs=2)
+@pytest.mark.parametrize("ws", [2, 3, 4])
+def test_grad_storage_and_label_stats(tmp_path, ws):
+    pipes = [mp.get_context("spawn").Pipe() for _ in range(ws - 1)]
+    try:
+        mp.spawn(sync_cases, args=((tmp_path / "init").as_uri(), ws, pipes), nprocs=ws)
+    finally:
+        for parent, child in pipes:
+            parent.close()
+            child.close()
+
+
+@pytest.mark.parametrize("ws", [2, 3, 4])
+def test_device_config(ws):
+    cpus = ",".join(["cpu"] * ws)
+    cuda = "cuda:" + ",".join(map(str, range(ws)))
+    assert ddp.learner_devices(cpus) == [torch.device("cpu")] * ws
+    assert ddp.learner_devices(cuda) == [torch.device("cuda", i) for i in range(ws)]
+    with pytest.raises(ValueError):
+        ddp.learner_devices(cuda + ",0")
+    with pytest.raises(ValueError):
+        ddp.learner_devices(cpus + ",0")
+
+
+def test_env_backend_alias(tmp_path):
+    import json
+
+    cfg = TrainConfig(engine="rust")
+    assert cfg.engine == cfg.to_dict()["env_backend"] == "rust"
+    assert "engine" not in cfg.to_dict()
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"engine": "rust"}))
+    assert TrainConfig.from_args(["--config", str(path)]).env_backend == "rust"
+    with pytest.raises(SystemExit):
+        TrainConfig.from_args(["--config", str(path), "--env-backend", "csharp"])
+
+
+def check_collectives(rank, ws, pipe):
+    import numpy as np
+
+    n = 2 * ws + 1
+    perm = np.arange(n)[::-1].copy()
+    local = ddp.shard_indices(perm, rank, ws)
+    steps = {key: np.arange(n) for key in ("co_hp", "co_vid", "co_y")}
+    steps["co_m"] = np.arange(n) % 3 != 0
+    g, labels = ddp.co_inputs(torch.tensor(local[:, None]), steps, perm, rank)
+    if rank == 0:
+        selected = perm[steps["co_m"][perm]]
+        assert g[:, 0].tolist() == selected.tolist()
+        assert labels["co_vid"].tolist() == selected.tolist()
+    for size in range(1, ws + 2):
+        rows = torch.arange(size)
+        part = ddp.shard_indices(rows, rank, ws)
+        from sts2env.protocol import DecisionKind
+        def fields(ids):
+            return dict(ppo_w=ids.float() / 2, ppo_klw=ids % 2, macro=ids % 3 == 0,
+                        decision=torch.full_like(ids, int(DecisionKind.MAP)), aux_m=ids > 1)
+        counts = ddp.batch_counts(fields(part) if len(part) else None, torch.device("cpu"))
+        expected = (rows.sum() / 2, (rows % 2).sum(), (rows % 3 == 0).sum(), size, (rows > 1).sum(), size)
+        assert tuple(t.item() for t in counts) == expected
+
+    learner = Learner()
+    with torch.no_grad():
+        next(learner.net.parameters()).add_(rank)
+        next(learner.net.phi_mlp.parameters()).add_(rank)
+    learner.ad.param_groups[0]["lr"] += rank
+    for full, phi in [(False, True), (True, False)]:
+        ddp.side_updates(pipe, rank, learner.net, learner.ad, learner.mu, "cpu", full, phi)
+        hashes = [None] * ws
+        state = learner.state() if full else learner.net.phi_mlp.state_dict()
+        dist.all_gather_object(hashes, digest(state))
+        assert len(set(hashes)) == 1
+    ddp.check_layout(learner.net, [])
+    with pytest.raises(ValueError):
+        ddp.check_layout(learner.net, [learner.fh] if rank == ws - 1 else [])
+
+
+@pytest.mark.parametrize("failure", ["peer", "prep"])
+def test_launch_failure_preserves_checkpoint(tmp_path, monkeypatch, failure):
+    import multiprocessing
+    import os
+    import signal
+    import time
+    from sts2rl import train
+
+    args = ["--run-dir", str(tmp_path), "--actors", "0", "--learner-threads", "1",
+            "--model-d", "64", "--model-heads", "4", "--model-layers", "1"]
+    previous = signal.getsignal(signal.SIGTERM)
+    monkeypatch.setattr(train, "start_sampler", lambda *args: None)
+    checkpoint = tmp_path / "latest.pt"
+    try:
+        train.main([*args, "--total-steps", "0"])
+        before = hashlib.sha256(checkpoint.read_bytes()).digest()
+
+        def fail(*args, **kwargs):
+            if failure == "prep":
+                raise RuntimeError("prep failure")
+            peer, = (p for p in multiprocessing.active_children() if p.name == "learner-rank-2")
+            peer.kill()
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                time.sleep(0.05)
+            pytest.fail("peer death did not interrupt the learner")
+
+        monkeypatch.setattr(train, "collect_and_prep", fail)
+        with pytest.raises(RuntimeError, match="learner rank 2|prep failure"):
+            train.main([*args, "--learner-device", "cpu,cpu,cpu", "--total-steps", "1"])
+        assert not any(p.name.startswith("learner-rank-") for p in multiprocessing.active_children())
+        assert hashlib.sha256(checkpoint.read_bytes()).digest() == before
+        assert not list(Path("/dev/shm").glob(f"sts2ddp_{os.getpid()}_*"))
+    finally:
+        signal.signal(signal.SIGTERM, previous)
