@@ -8,3 +8,7 @@ out/
 # downloaded network files (they are release assets; see weights/README.md)
 weights/files*/
 weights/teachers/
+
+# local engine cache and catalog symlink
+.cache/
+/catalog
