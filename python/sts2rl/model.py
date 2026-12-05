@@ -122,6 +122,7 @@ class ModelConfig:
     cand_zero_sum: bool = False
     public_value_head: bool = False
     pub_val_stop_grad: bool = True
+    public_value_hl: bool = False
 
 
 # 预知记录的编码数：类别（0–11）× 本类里的先后（0–3）；子类（稀有度、是否升级、房间类型等，0–31）另一张表。见 features.collate_ragged
@@ -676,6 +677,8 @@ class PolicyValueNet(nn.Module):
             nn.init.zeros_(self.ca_edge_mlp[2].weight); nn.init.zeros_(self.ca_edge_mlp[2].bias)
         if cfg.public_value_head:
             self.value_pub = nn.Sequential(nn.Linear(d, d), nn.ReLU(), nn.Linear(d, 1))
+            if cfg.public_value_hl and cfg.value_hl:
+                self.value_pub_hl = nn.Sequential(nn.Linear(d, d), nn.ReLU(), nn.Linear(d, cfg.hl_bins))
         _features.ATTEND = cfg.macro_attend
         # 学习端提速（2026-10-27，决策记录 144；离线测速见 tools/learner_bench.py、决策记录 141）：fast=True 时注意力改为“打包变长”
         # （所有样本的记录首尾相接，逐记录的层一次算完，注意力用嵌套张量的 SDPA，不分组、不填充），按下标取行改用 index_select
@@ -1121,7 +1124,12 @@ class PolicyValueNet(nn.Module):
         value = _split(self.value_mlp, self.value_mlp_m, x, b["macro"])
         extra = {}
         if self.cfg.public_value_head:
-            extra["v_pub"] = self.value_pub(g.detach() if self.cfg.pub_val_stop_grad else g).squeeze(-1)
+            g_pub = g.detach() if self.cfg.pub_val_stop_grad else g
+            extra["v_pub"] = self.value_pub(g_pub).squeeze(-1)
+            if self.cfg.public_value_hl and self.cfg.value_hl:
+                logits_pub = self.value_pub_hl(g_pub)
+                extra["v_pub_hl_logits"] = logits_pub
+                extra["v_pub_hl"] = logits_pub.float().softmax(-1) @ self.hl_centers
         if self.cfg.value_hl:
             z = _split(self.value_hl, self.value_hl_m, x.detach() if self.cfg.hl_detach else x, b["macro"], self.cfg.hl_bins)
             v_hl = z.float().softmax(-1) @ self.hl_centers

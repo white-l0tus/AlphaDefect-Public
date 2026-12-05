@@ -4,6 +4,11 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 
 
+def public_hl_loss(logits, target):
+    """HL-Gauss의 행별 교차 엔트로피. 분산 학습에서는 전역 행 수로 정규화한다."""
+    return -(target * logits.float().log_softmax(-1)).sum(-1)
+
+
 class DDPLearner:
     def __init__(self, model):
         device = next(model.parameters()).device
@@ -28,7 +33,8 @@ class DDPLearner:
         # DDP backward가 rank 수로 나누므로 전역 합의 기울기를 복원한다.
         return (torch.stack(numerators) / denominators).sum() * self.world_size
 
-    def ppo_loss(self, logits, value, batch, *, clip, vf_coef, entropy_weight, extra_terms=()):
+    def ppo_loss(self, logits, value, batch, *, clip, vf_coef, entropy_weight, extra_terms=(),
+                 public_hl_logits=None, hl_target=None, pub_val_hl_coef=0.1):
         policy = torch.distributions.Categorical(logits=logits.float(), validate_args=False)
         # gather는 빈 마지막 shard에서도 동작한다.
         lp = policy.logits.gather(1, batch["ppo_a"][:, None]).squeeze(1)
@@ -39,6 +45,9 @@ class DDPLearner:
         terms = [(-(weight * surrogate).sum(), weight.sum()),
                  (vf_coef * (value.float() - batch["ppo_ret"]).square().sum(), count),
                  (-(entropy_weight * policy.entropy()).sum(), count)]
+        if public_hl_logits is not None:
+            ce = public_hl_loss(public_hl_logits, hl_target)
+            terms.append((pub_val_hl_coef * ce.sum(), count))
         delta = lp.detach() - batch["ppo_klp"]
         keep = batch["ppo_klw"]
         kl_parts = self._sum(torch.stack([((delta.exp() - 1 - delta) * keep).sum(), keep.sum()]))

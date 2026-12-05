@@ -37,6 +37,7 @@ from .greedy import rep_actions
 from .catalog import Catalog
 from . import features as _features
 from .model import CO_POT_SLOTS, CombatOutcomeHeads, ModelConfig, PolicyValueNet, batch_tensors, batch_to, cand_attn_meta, checkpoint_content_names, load_state, packed_learner_layout, packed_meta, unified_packed_meta, use_tf32, zero_new_vocab
+from .ddp_learner import public_hl_loss
 from .content import CATALOG_VERSION, remap_columns
 from .muon import Muon, select as muon_select
 from .search_kl import kl_loss as search_kl_loss
@@ -141,10 +142,13 @@ def ppg_aux_phase(net, fwd, opt, buf: list[dict], cfg, device, own_clip, hl_coef
             kl = (olp.exp() * (olp - lp)).nan_to_num(0.0, 0.0, 0.0).sum(-1).mean()
             v = v.float()
             if cfg.model.value_hl:
-                l_v = w_scalar * F.mse_loss(ex["v_scalar"].float(), R) + hl_coef_cur * (-(hl_target(R, net.hl_edges, cfg.hl_sigma) * F.log_softmax(ex["hl_logits"].float(), -1)).sum(-1).mean())
+                target_hl = hl_target(R, net.hl_edges, cfg.hl_sigma)
+                l_v = w_scalar * F.mse_loss(ex["v_scalar"].float(), R) + hl_coef_cur * (-(target_hl * F.log_softmax(ex["hl_logits"].float(), -1)).sum(-1).mean())
             else:
                 l_v = F.mse_loss(v, R)
             loss = cfg.vf_coef * l_v + cfg.ppg_beta_clone * kl
+            if "v_pub_hl_logits" in ex:
+                loss = loss + cfg.pub_val_hl_coef * public_hl_loss(ex["v_pub_hl_logits"], target_hl).mean()
             if cfg.model.combat_aux:
                 am = b["aux_m"]; na = am.sum().clamp(min=1); ao = ex["aux"].float()
                 loss = loss + cfg.aux_coef * ((F.binary_cross_entropy_with_logits(ao[:, 0], b["aux_win"], reduction="none") * am).sum() / na
@@ -471,7 +475,23 @@ SWITCH_GROUPS = (("fut", "future_content"), ("hl", "value_hl"), ("aux", "combat_
 
 def switch_groups_of(model_cfg: dict) -> list[str]:
     """模型配置（字典）里打开了的可开关参数组名，按组的顺序。"""
-    return [n for n, k in SWITCH_GROUPS if model_cfg.get(k)]
+    groups = [n for n, k in SWITCH_GROUPS if model_cfg.get(k)]
+    if all(model_cfg.get(k) for k in ("public_value_head", "value_hl", "public_value_hl")):
+        groups.append("pub_hl")
+    return groups
+
+
+def load_resume_weights(net, blob):
+    if hasattr(net, "value_pub_hl"):
+        old = blob["config"]["model"]
+        expected = set()
+        if "pub_hl" not in switch_groups_of(old):
+            expected = {"value_pub_hl." + key for key in net.value_pub_hl.state_dict()}
+        missing, unexpected = net.load_state_dict(blob["state"], strict=False)
+        if set(missing) != expected or unexpected:
+            raise RuntimeError(f"체크포인트 불일치: missing={missing}, unexpected={unexpected}")
+    else:
+        load_state(net, blob["state"], blob.get("content_names"))
 
 
 def align_opt_groups(sd: dict, old_x: list[str], new_x: list[str], sizes: list[int], fresh: dict | None = None, tag: str = "") -> dict:
@@ -966,7 +986,7 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
     t_collect = time.time()
     while n_steps < cfg.batch_steps:
         # 刚启动时引擎要一起初始化（v0.111.0 起 192 个引擎同时启动要 60 多秒），收到第一条轨迹之前多等一会
-        wait = (180 if getattr(cfg, "actor_compile", False) else 60) if st.got_any else 600
+        wait = 60 if st.got_any else 600
         try:
             get_start = time.perf_counter()
             kind, rank, item = _get_item(src, wait, stop)
@@ -1916,21 +1936,25 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
     # uc_in 的权重（二维、两维都不小于 64 时）另由 Muon 管（muon.select 不排除 uc_），uc_type_emb / uc_mult_emb 是一维，走 Adam
     uc_params = [p for n, p in net.named_parameters() if n.startswith("uc_")] if cfg.model.unified_cand else []
     new_ids |= {id(p) for p in hl_params + aux_params + att_params + orc_params + v26_params + v27_params + rcy_params + v29_params + fh_params + ca_params + uc_params}
+    pub_hl_params = list(net.value_pub_hl.parameters()) if hasattr(net, "value_pub_hl") else []
+    new_ids.update(map(id, pub_hl_params))
     own_clip = [g for g in (hl_params, aux_params) if g] if cfg.head_own_clip else None
     if cfg.model.public_value_head:
         own_clip = (own_clip or []) + [list(net.value_pub.parameters())]
+    if pub_hl_params:
+        own_clip.append(pub_hl_params)
     if fh_params:
         own_clip = (own_clip or []) + [fh_params]
     main_params = [p for p in net.parameters() if id(p) not in new_ids]
     groups[0] = main_params
-    groups += [g for g in (hl_params, aux_params, att_params, orc_params, v26_params, v27_params, rcy_params, v29_params, ca_params, uc_params) if g]
+    groups += [g for g in (hl_params, aux_params, att_params, orc_params, v26_params, v27_params, rcy_params, v29_params, ca_params, uc_params, pub_hl_params) if g]
     # 显卡上用融合实现（一次内核更新全部参数，结果与逐个张量的实现等价；2026-10-26 起，原来优化器步骤约占学习进程 6%）
     opt = torch.optim.Adam([{"params": g} for g in groups], lr=cfg.lr, eps=1e-5, fused=device.type == "cuda")
     # 打分头独立（cfg.phi_detach，决策记录 179）：只训练打分头自己的参数，用它自己的优化器（状态不存进检查点，重启后从零开始）
     opt_phi = torch.optim.Adam(phi_params, lr=cfg.lr, eps=1e-5, fused=device.type == "cuda") if cfg.phi_detach and rank == 0 else None
     version, progress, total_steps, phi_steps = 0, cfg.progress_init, 0, 0
     # 专项日程（决策记录 287）：价值一侧的参数（只训价值时只更新它们）与做权重衰减的参数（二维及以上）
-    VALUE_SIDE = ("value_pub", "value_mlp", "value_mlp_m", "value_hl", "value_hl_m", "value_aux", "priv_proj", "priv_enc", "priv_roll", "phi_mlp",
+    VALUE_SIDE = ("value_pub", "value_pub_hl", "value_mlp", "value_mlp_m", "value_hl", "value_hl_m", "value_aux", "priv_proj", "priv_enc", "priv_roll", "phi_mlp",
                   "fut_emb", "fut_slot", "fut_in", "fut_out", "orc_emb", "orc_slot", "orc_sub", "orc_in", "orc_out")
     value_params = [p for n, p in net.named_parameters() if n.split(".")[0] in VALUE_SIDE]
     nonvalue_params = [p for n, p in net.named_parameters() if n.split(".")[0] not in VALUE_SIDE]
@@ -1947,7 +1971,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
         # 换了游戏版本（内容目录）时，内容先验的列按特征名对齐（content.remap_columns）；权重、Adam 的矩、Muon 的动量、滑动平均都要对齐
         cn_old = checkpoint_content_names(net, blob["state"].get("content_proj.weight"), blob.get("content_names"))
         cn_remap = (lambda t: remap_columns(t, cn_old, net.content_names)[0]) if cn_old is not None and cn_old != net.content_names else None
-        load_state(net, blob["state"], blob.get("content_names"))
+        load_resume_weights(net, blob)
         ema_loaded = blob.get("ema")
         if cn_remap is not None and ema_loaded is not None and "content_proj.weight" in ema_loaded:
             ema_loaded = {**ema_loaded, "content_proj.weight": cn_remap(ema_loaded["content_proj.weight"])}
@@ -2316,7 +2340,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
             w_scalar = 1.0 if (cfg.model.hl_detach or cfg.hl_scalar_full) else 1.0 - hl_beta_cur
             # 统计量留在显卡上累加，每遍末尾才取回一次（KL 提前停要用）；原来每个小批约 10 次 .item() / .any()，每次都让主机等显卡
             if cfg.model.public_value_head:
-                pub_metrics = torch.zeros(3, device=device)
+                pub_metrics = torch.zeros(5 if hasattr(net, "value_pub_hl") else 3, device=device)
             acc = torch.zeros(10, device=device)      # loss_pi, loss_v, entropy, kl, clip_frac, ent_macro, v_macro, n_macro, ent_map, n_map
             # 决策记录 261：交叉熵、分类头期望的均方误差、数值头的均方误差（全部与局外各一份）；辅助头输赢交叉熵、掉血均方误差、平均标签、平均预测、有标签的小批数
             acc2 = torch.zeros(11, device=device)
@@ -2406,7 +2430,8 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                     if cfg.model.value_hl:
                         z = ex["hl_logits"].float(); vs = ex["v_scalar"].float()
                         logq = F.log_softmax(z, -1)
-                        l_hl = -(hl_target(R, net.hl_edges, cfg.hl_sigma) * logq).sum(-1).mean()
+                        target_hl = hl_target(R, net.hl_edges, cfg.hl_sigma)
+                        l_hl = -(target_hl * logq).sum(-1).mean()
                         l_vs = F.mse_loss(vs, R)
                         # 只读主干时数值头一直按全权重训练主干（交叉熵传不回主干，再按 1 − β 降数值头，主干就没有价值方面的梯度了）
                         l_vt = w_scalar * l_vs + hl_coef_cur * l_hl
@@ -2420,6 +2445,9 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                     if cfg.model.public_value_head:
                         public = ex["v_pub"].float()
                         loss = loss + cfg.pub_val_coef * F.mse_loss(public, R) * row_scale
+                    if "v_pub_hl_logits" in ex:
+                        pub_ce = public_hl_loss(ex["v_pub_hl_logits"], target_hl)
+                        loss = loss + cfg.pub_val_hl_coef * pub_ce.mean() * row_scale
                     if cfg.model.combat_aux:
                         am = b["aux_m"]
                         aux_n = counts.aux if distributed else am.sum()
@@ -2529,6 +2557,8 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                                            (ent_all * mm).sum() / map_den, (n_mm > 0).float() * sample_count])
                         if cfg.model.public_value_head:
                             sums = torch.stack(((public - R).square().sum(), (public - v).abs().sum(), public.new_tensor(public.numel())))
+                            if "v_pub_hl" in ex:
+                                sums = torch.cat((sums, torch.stack((pub_ce.sum(), (ex["v_pub_hl"] - v).abs().sum()))))
                             pub_metrics += torch.where(bad > 0, 0.0, sums)
                         acc += torch.where(bad > 0, 0.0, row)
                         if cfg.model.value_hl or cfg.model.combat_aux:
@@ -2601,7 +2631,9 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
             stats["entropy_macro"], stats["loss_v_macro"], stats["entropy_map"] = acc[5], acc[6], acc[8]
             for k in stats: stats[k] /= max(nb_macro if k.endswith("_macro") else nb_map if k.endswith("_map") else nb, 1)
             if cfg.model.public_value_head:
-                mse, gap, rows = pub_metrics.tolist()
+                mse, gap, rows, *hl_metrics = pub_metrics.tolist()
+                if hl_metrics:
+                    stats.update(loss_v_pub_hl=hl_metrics[0] / max(rows, 1), v_pub_hl_gap=hl_metrics[1] / max(rows, 1))
                 stats.update(loss_v_pub=mse / max(rows, 1), v_pub_gap=gap / max(rows, 1))
             stats["ent_coef_map"] = map_coef
             a2 = acc2.tolist()

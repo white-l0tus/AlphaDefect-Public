@@ -609,6 +609,7 @@ class TrainConfig:
     seed: int = 0
     model: ModelConfig = field(default_factory=ModelConfig)
     actor_compile: bool = False
+    pub_val_hl_coef: float = 0.1
 
     @staticmethod
     def from_args(argv: list[str] | None = None) -> "TrainConfig":
@@ -621,8 +622,9 @@ class TrainConfig:
             arg_type = int if f.name == "lr_decay_until" else _parse_bool if f.name in ("action_dedup", "async_prep", "async_prep_proc", "actor_bf16", "actor_compile", "learner_compile") else type(getattr(cfg, f.name))
             p.add_argument("--" + f.name.replace("_", "-"), type=arg_type, default=None)
         for f in dataclasses.fields(ModelConfig):
-            arg_type = _parse_bool if f.name in ("public_value_head", "pub_val_stop_grad") else type(getattr(cfg.model, f.name))
+            arg_type = _parse_bool if f.name in ("public_value_head", "pub_val_stop_grad", "public_value_hl") else type(getattr(cfg.model, f.name))
             p.add_argument("--model-" + f.name.replace("_", "-"), type=arg_type, default=None)
+        p.add_argument("--public-value-hl", dest="model_public_value_hl", type=_parse_bool, nargs="?", const=True)
         p.add_argument("--engine")
         a = p.parse_args(argv)
         raw = {}

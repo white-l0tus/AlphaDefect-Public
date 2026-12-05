@@ -36,7 +36,7 @@ def select(net: nn.Module, min_dim: int = 64) -> list[tuple[str, nn.Parameter, i
     for mn, m in net.named_modules():
         if isinstance(m, nn.MultiheadAttention) and m.in_proj_weight is not None and m.in_proj_weight.requires_grad:
             out.append((f"{mn}.in_proj_weight", m.in_proj_weight, 3))
-        elif isinstance(m, nn.Linear) and mn not in last and min(m.weight.shape) >= min_dim and m.weight.requires_grad and not mn.startswith(("fh_", "ca_", "value_pub.")) and not mn.endswith("_v29"):
+        elif isinstance(m, nn.Linear) and mn not in last and min(m.weight.shape) >= min_dim and m.weight.requires_grad and not mn.startswith(("fh_", "ca_", "value_pub.", "value_pub_hl.")) and not mn.endswith("_v29"):
             out.append((f"{mn}.weight", m.weight, 1))
     return out
 
