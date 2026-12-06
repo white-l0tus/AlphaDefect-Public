@@ -1158,8 +1158,8 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
         per_step["aux_m"] = np.concatenate([aux_get(t, "aux_m", bool) for t in trajs]).astype(np.float32) * (~macro)
         per_step["aux_win"] = np.concatenate([aux_get(t, "aux_win", np.float32) for t in trajs])
         per_step["aux_hp"] = np.concatenate([aux_get(t, "aux_hp", np.float32) for t in trajs])
-    if cfg.model.survival_head:      # V4-E 생존 곡선 라벨: 결과를 아는 런(survival_label)의 단계만, 나머지는 마스크 0
-        labs = [t.get("surv") if t.get("deferred") else survival_label(t) for t in trajs]
+    if cfg.model.survival_head:      # V4-E 생존 곡선 라벨: 편향 없는 전체 런(deferred macro_defer)만 사용(segment=False 말단 전투 세그먼트의 1–2막 사망 선택 편향 제거)
+        labs = [t.get("surv") if t.get("deferred") else None for t in trajs]
         per_step["surv_m"] = np.concatenate([np.full(t["len"], lb is not None, np.float32) for t, lb in zip(trajs, labs)])
         per_step["surv_y"] = np.concatenate([np.broadcast_to(lb[0] if lb is not None else np.zeros(SURV_MILESTONES, np.float32),
                                                              (t["len"], SURV_MILESTONES)) for t, lb in zip(trajs, labs)]).astype(np.float32)
