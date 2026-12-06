@@ -123,6 +123,25 @@ class ModelConfig:
     public_value_head: bool = False
     pub_val_stop_grad: bool = True
     public_value_hl: bool = False
+    # ---- v4 (run10_v4a, 2026-12-06; experiments/fool114/fable_arch_training_leap_research_20261206.md 3.2–3.6). 전부 기본 False:
+    # 모두 끄면 건너뛰는 분기만 남아 run9_v3와 출력이 비트 단위로 같다(tests/test_v4_a1_arch.py). 각 플래그는 독립적으로 켜고 끌 수 있어 요소별 분해가 가능하다.
+    # V4-A 교차 주의 메모리(XMem): 주의 밖 토큰(뽑을·버린·소멸 더미, 덱, 유물, 파워·전투 계수, 행동 예고)을 단계별 메모리로 두고,
+    # 활성 토큰(core + 5슬롯 + 후보)이 트렁크 xmem_layers 층(0부터 센 번호) 뒤에서 교차 주의로 읽는다. K·V 투영은 읽기 블록들이 공유한다.
+    # 단계마다 학습되는 null 키 1개를 두어 메모리가 빈 행도 전부 −inf인 소프트맥스가 생기지 않는다. 기존 5슬롯 평균·가산 경로는 그대로 남는다
+    xmem_attn: bool = False
+    xmem_layers: tuple = (1, 3, 5, 7)
+    xmem_gate_init: float = 0.1
+    # V4-B 유형별 수치 스템(TNS): (토큰 종류 16 + 전투 계수 하위 유형 5)별 블록 선형 → SiLU → 선형을 기존 임베딩에 더하고,
+    # 핵심 토큰(플레이어·적·카드·전역·전투 계수)과 후보(전투·비전투)의 핵심 수치 열에 조각 선형 인코딩(PLE)을 붙인다
+    typed_stem: bool = False
+    stem_hidden: int = 128
+    # V4-B 공유 ID 표(경량화 보고서 B-2): 어휘 ID 표 10개(id, aux, cand, boss, boss2, hist_n, hist_e, enc_next, enc_bag, enc_seen)를
+    # shared_id_rows × d 표 하나 + 역할별 학습 gain 벡터(ID_ROLES)로 묶는다. shared_id_rows 이상인 ID는 <unk>(1)로 접는다
+    shared_id_emb: bool = False
+    shared_id_rows: int = 2816
+    # V4-E 생존 곡선 보조 헤드: 전역 표현 g에서 마일스톤 4개(1막 보스, 2막 보스, 3막 보스1, 최종 클리어) 도달 확률(BCE)과
+    # 사망 층 분포(SURV_BINS 범주, 마지막 범주는 클리어; CE)를 예측한다. 보상에는 들어가지 않는 표현 학습용 보조 손실(TrainConfig.survival_coef)
+    survival_head: bool = False
 
 
 # 预知记录的编码数：类别（0–11）× 本类里的先后（0–3）；子类（稀有度、是否升级、房间类型等，0–31）另一张表。见 features.collate_ragged
@@ -132,6 +151,21 @@ ORC_SLOTS, ORC_SUBS = 12 * 4, 32
 FUT_CODES = 3 * 5 * 8 * 2
 RCY_C, RCY_S = 6, 4      # 回灌特征：每个候选 6 维、每一步 4 维（PolicyValueNet._recycle）
 V29_TF, V29_KINDS, V29_CF = 8, 16, 6     # 格式 29：记录新列 8 项（按记录类型 0–15 分块）、候选新列 6 项（战斗内外两块）
+
+# ---- v4 상수 (ModelConfig.xmem_attn / typed_stem / shared_id_emb / survival_head)
+# 공유 ID 표의 역할 순서(sid_gain 행). 각 역할은 기존 표 이름과 1:1로 대응한다
+ID_ROLES = ("id_emb", "aux_emb", "cand_id_emb", "boss_emb", "boss2_emb", "hist_n_emb", "hist_e_emb", "enc_next", "enc_bag", "enc_seen")
+XM_ROLES, XM_OWNERS, XM_SUBS = 8, 12, 10    # features.MEM_* 와 같은 값(메모리 역할 / 소유자 / 하위 코드의 개수)
+STEM_F = 30                                  # 스템이 읽는 토큰 특징 열 수(TOK_FEATS; 옛 형식은 0으로 채움)
+STEM_TYPES = 21                              # 토큰 종류 0–15 + 전투 계수 하위 유형 0–4
+# 조각 선형 인코딩: 원값 구간 경계 18개(17구간). 입력 특징은 squash(부호 log1p)된 값이라 경계도 같은 변환을 거친다
+PLE_EDGES = (0, 1, 2, 3, 4, 5, 6, 8, 10, 13, 17, 22, 30, 45, 70, 110, 200, 400)
+# 핵심 수치 열(토큰): 0 플레이어 생물, 1 적 생물, 2 카드(손패 등 모든 카드·선택된 카드), 3 전역, 4 전투 계수
+PLE_TOK_COLS = ((0, 1, 2, 16, 17, 18, 19, 3), (0, 1, 2, 6, 7, 8, 16, 17), (0, 5, 6, 16, 17, 7, 8, 3), (4, 5, 6, 7, 9, 3, 1, 12), (1, 2, 3, 4, 5, 6, 7, 8))
+# 핵심 수치 열(후보): 0 전투 후보(목표 피해, 타수, 총피해, 즉시 방어, 냉기 변화, 턴 종료 예상 피해, 남는 HP, 얻는 에너지), 1 비전투 후보(가격 등)
+PLE_CAND_COLS = ((4, 5, 6, 8, 9, 10, 11, 12), (0, 1, 2, 3, 4, 5, 6, 7))
+SURV_MILESTONES = 4                          # 1막 보스, 2막 보스, 3막 보스1, 최종 클리어
+SURV_BINS = 56                               # 사망 층 0–54 + 클리어(55)
 
 
 def packed_meta(core_idx: np.ndarray, core_mask: np.ndarray) -> dict:
@@ -351,6 +385,10 @@ def packed_learner_layout(batch, cross):
                     batch[key] = np.concatenate((a, np.full(size, fill, dtype=a.dtype)))
 
     batch["width_ref"] = shape_ref(batch["width"])
+    if batch.get("ca_dense_W") is not None:
+        batch["dense_width_ref"] = shape_ref(batch.pop("ca_dense_W"))
+    if batch.get("mem_W") is not None:      # V4-A 메모리 깔개 폭(Dynamo가 정수로 특수화하지 않게 모양으로 넘기고 정수 키 제거)
+        batch["mem_width_ref"] = shape_ref(batch.pop("mem_W"))
     for prefix in ("upk", "pk"):
         key = prefix + "_max"
         if key in batch:
@@ -399,7 +437,7 @@ def batch_to(k: str, v, conv, kind=np.ndarray):
     其余（整数、字符串、None 等）原样。"""
     if isinstance(v, kind):
         t = conv(v)
-        if k in ("width_ref", "pk_max_ref", "upk_max_ref", "b_ref", "w_ref") and torch.is_tensor(t):
+        if k in ("width_ref", "dense_width_ref", "pk_max_ref", "upk_max_ref", "b_ref", "w_ref", "mem_width_ref") and torch.is_tensor(t):
             # Equal sizes in the first batch need not stay equal in the next.
             torch._dynamo.maybe_mark_dynamic(t, 0)
         return t
@@ -459,13 +497,41 @@ class CandAttnBlock(nn.Module):
         return x + self.ff2(F.gelu(self.ff1(self.n3(x))))
 
 
+class XRead(nn.Module):
+    """V4-A 메모리 읽기 블록(ModelConfig.xmem_attn): 활성 토큰 → 단계 메모리 교차 주의의 잔차 증분.
+    질의 투영만 블록마다 따로 두고 K·V는 PolicyValueNet.xm_kv가 한 번 계산해 모든 블록이 공유한다.
+    x [N, L, d], k·v [N, H, Wk, dh], bias [N, 1, 1, Wk](유효 0, 무효 −inf; 첫 키는 항상 유효한 null) → [N, L, d]."""
+
+    def __init__(self, d: int, heads: int, gate_init: float):
+        super().__init__()
+        self.heads = heads
+        self.nq, self.q, self.o = nn.LayerNorm(d), nn.Linear(d, d), nn.Linear(d, d)
+        self.gate = nn.Parameter(torch.full((d,), float(gate_init)))
+
+    def forward(self, x: torch.Tensor, k: torch.Tensor, v: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+        N, L, d = x.shape
+        q = self.q(self.nq(x)).view(N, L, self.heads, d // self.heads).transpose(1, 2)
+        o = F.scaled_dot_product_attention(q, k.to(q.dtype), v.to(q.dtype), attn_mask=bias.to(q.dtype))
+        return self.o(o.transpose(1, 2).reshape(N, L, d)) * self.gate.to(q.dtype)
+
+    def forward_packed(self, x: torch.Tensor, offsets: torch.Tensor, k_nt: torch.Tensor, v_nt: torch.Tensor,
+                       min_len: int | None, max_len: int | None) -> torch.Tensor:
+        """T1-1 jagged XRead: 패킹 활성 토큰 [T, d] → 패킹 메모리 중첩 텐서 (k_nt, v_nt) 교차 주의(패딩·마스크 0)."""
+        T, d = x.shape
+        q = self.q(self.nq(x)).view(T, self.heads, d // self.heads)
+        q = torch.nested.nested_tensor_from_jagged(q, offsets, min_seqlen=min_len, max_seqlen=max_len).transpose(1, 2)
+        o = F.scaled_dot_product_attention(q, k_nt, v_nt).transpose(1, 2).values().reshape(T, d)
+        return self.o(o) * self.gate.to(x.dtype)
+
+
 class PolicyValueNet(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
         self.cfg = cfg
         d = cfg.d
-        self.id_emb = nn.Embedding(cfg.vocab_size, d, padding_idx=0)
-        self.aux_emb = nn.Embedding(cfg.vocab_size, d, padding_idx=0)
+        sid = cfg.shared_id_emb     # V4-B 공유 ID 표: 어휘 표 10개를 만들지 않고(None) sid_emb + sid_gain으로 대신한다(_vemb)
+        self.id_emb = None if sid else nn.Embedding(cfg.vocab_size, d, padding_idx=0)
+        self.aux_emb = None if sid else nn.Embedding(cfg.vocab_size, d, padding_idx=0)
         self.kind_emb = nn.Embedding(cfg.n_kinds, d)
         self.zone_emb = nn.Embedding(cfg.n_zones, d)
         self.feat = nn.Linear(16, d)
@@ -476,7 +542,7 @@ class PolicyValueNet(nn.Module):
         self.encoder = nn.TransformerEncoder(layer, cfg.layers, enable_nested_tensor=False)
         self.norm = nn.LayerNorm(d)
         self.act_emb = nn.Embedding(cfg.n_actions, d)
-        self.cand_id_emb = nn.Embedding(cfg.vocab_size, d, padding_idx=0)
+        self.cand_id_emb = None if sid else nn.Embedding(cfg.vocab_size, d, padding_idx=0)
         self.cand_feat = nn.Linear(4, d)
         self.none_ref = nn.Parameter(torch.zeros(d))
         self.cand_mlp = nn.Sequential(nn.Linear(4 * d, 2 * d), nn.GELU(), nn.Linear(2 * d, 1))
@@ -489,11 +555,13 @@ class PolicyValueNet(nn.Module):
         self.value_mlp_m = nn.Sequential(nn.Linear(2 * d, 2 * d), nn.GELU(), nn.Linear(2 * d, 1))
         # 本幕 Boss（及第二个 Boss）的嵌入，加到全局记录上（编码前，所有记录都能注意到）。清零初始化：
         # 刚加上时网络输出与没有它时完全一样，之后靠梯度慢慢学会按 Boss 调整
-        self.boss_emb = nn.Embedding(cfg.vocab_size, d, padding_idx=0)
-        nn.init.zeros_(self.boss_emb.weight)
+        self.boss_emb = None if sid else nn.Embedding(cfg.vocab_size, d, padding_idx=0)
+        if not sid:
+            nn.init.zeros_(self.boss_emb.weight)
         # 第二个 Boss 另加一张表（决策记录 183）：两场 Boss 共用 boss_emb 求和时交换顺序编码不变；清零初始化，上线时输出不变
-        self.boss2_emb = nn.Embedding(cfg.vocab_size, d, padding_idx=0)
-        nn.init.zeros_(self.boss2_emb.weight)
+        self.boss2_emb = None if sid else nn.Embedding(cfg.vocab_size, d, padding_idx=0)
+        if not sid:
+            nn.init.zeros_(self.boss2_emb.weight)
         # 招式预告（观测格式版本 3）：记录嵌入经 MLP 加到所属怪物上，不进注意力。最后一层清零：刚加上时输出与没有它时完全一样
         self.move_in = nn.Linear(d, d)
         self.move_out = nn.Linear(d, d)
@@ -536,9 +604,10 @@ class PolicyValueNet(nn.Module):
         nn.init.zeros_(self.feat_v14.weight)
         self.hist_lin = nn.Linear(3, d, bias=False)
         nn.init.zeros_(self.hist_lin.weight)
-        self.hist_n_emb = nn.Embedding(cfg.vocab_size, d, padding_idx=0)
-        self.hist_e_emb = nn.Embedding(cfg.vocab_size, d, padding_idx=0)
-        nn.init.zeros_(self.hist_n_emb.weight); nn.init.zeros_(self.hist_e_emb.weight)
+        self.hist_n_emb = None if sid else nn.Embedding(cfg.vocab_size, d, padding_idx=0)
+        self.hist_e_emb = None if sid else nn.Embedding(cfg.vocab_size, d, padding_idx=0)
+        if not sid:
+            nn.init.zeros_(self.hist_n_emb.weight); nn.init.zeros_(self.hist_e_emb.weight)
         # 观测格式版本 15（决策记录 194）：充能球记录 3（回合结束被动结算几次，镀金缆线）走单独的清零映射；
         # 全局记录加本幕已打赢、还要打的 Boss 数（头部 24、25，连打练习与整局对齐），也是清零映射。上线时输出不变
         self.feat_v15 = nn.Linear(20, d, bias=False)
@@ -550,11 +619,12 @@ class PolicyValueNet(nn.Module):
         self.cand_feat_v15 = nn.Linear(4, d, bias=False)
         nn.init.zeros_(self.cand_feat_v15.weight)
         # 出怪池（版本 15）：每种遭遇三张清零的嵌入表，分别乘“下一场是它的概率”“还在这一轮的袋子里”“本幕打过几次”，加到全局记录上
-        self.enc_next = nn.Embedding(cfg.vocab_size, d, padding_idx=0)
-        self.enc_bag = nn.Embedding(cfg.vocab_size, d, padding_idx=0)
-        self.enc_seen = nn.Embedding(cfg.vocab_size, d, padding_idx=0)
-        for m in (self.enc_next, self.enc_bag, self.enc_seen):
-            nn.init.zeros_(m.weight)
+        self.enc_next = None if sid else nn.Embedding(cfg.vocab_size, d, padding_idx=0)
+        self.enc_bag = None if sid else nn.Embedding(cfg.vocab_size, d, padding_idx=0)
+        self.enc_seen = None if sid else nn.Embedding(cfg.vocab_size, d, padding_idx=0)
+        if not sid:
+            for m in (self.enc_next, self.enc_bag, self.enc_seen):
+                nn.init.zeros_(m.weight)
         # 观测格式版本 16（cfg.obs_v16 打开时才建，全部清零初始化，上线时输出不变）：
         # draw_lin 全局记录上的出牌途中能否抽牌、手牌空位（决策记录 204）；feat_v16 选项记录的 12–14（药水的未来的牌型与稀有度、
         # 休息前确定的回血与这次休息实际多出的入场生命）；cand_feat_v16 购买候选的 4–7（会员卡折后价、是不是会员卡、店里在卖会员卡）；
@@ -679,7 +749,45 @@ class PolicyValueNet(nn.Module):
             self.value_pub = nn.Sequential(nn.Linear(d, d), nn.ReLU(), nn.Linear(d, 1))
             if cfg.public_value_hl and cfg.value_hl:
                 self.value_pub_hl = nn.Sequential(nn.Linear(d, d), nn.ReLU(), nn.Linear(d, cfg.hl_bins))
+        # ---- v4 층(모두 플래그 뒤, 맨 끝에 등록: 끈 설정의 파라미터 순서와 난수 초기값은 그대로)
+        if cfg.shared_id_emb:       # V4-B 공유 ID 표 + 역할 gain(ID_ROLES 순서)
+            if cfg.shared_id_rows < 2 or cfg.shared_id_rows > cfg.vocab_size:
+                raise ValueError(f"shared_id_rows={cfg.shared_id_rows}는 2 이상 vocab_size={cfg.vocab_size} 이하여야 합니다")
+            self.sid_emb = nn.Embedding(cfg.shared_id_rows, d, padding_idx=0)
+            self.sid_gain = nn.Parameter(torch.ones(len(ID_ROLES), d))
+        if cfg.typed_stem:          # V4-B 유형별 수치 스템 + PLE(_typed_stem, _cand_stem)
+            H = cfg.stem_hidden
+            self.ts_in = nn.Linear(STEM_TYPES * STEM_F, H)
+            self.ts_out = nn.Linear(H, d)
+            n_bins = len(PLE_EDGES) - 1
+            self.ts_ple = nn.Linear(len(PLE_TOK_COLS) * len(PLE_TOK_COLS[0]) * n_bins, d)
+            self.ts_cple = nn.Linear(len(PLE_CAND_COLS) * len(PLE_CAND_COLS[0]) * n_bins, d)
+            e_sq = torch.tensor([float(np.sign(x) * np.log1p(abs(x))) for x in PLE_EDGES])      # features.squash와 같은 변환
+            self.register_buffer("ple_lo", e_sq[:-1].clone(), persistent=False)
+            self.register_buffer("ple_w", (e_sq[1:] - e_sq[:-1]).clone(), persistent=False)
+            self.register_buffer("ple_tok_cols", torch.tensor(PLE_TOK_COLS, dtype=torch.long), persistent=False)
+            self.register_buffer("ple_cand_cols", torch.tensor(PLE_CAND_COLS, dtype=torch.long), persistent=False)
+        if cfg.xmem_attn:           # V4-A 교차 주의 메모리
+            layers = tuple(int(i) for i in cfg.xmem_layers)
+            if not layers or len(set(layers)) != len(layers) or min(layers) < 0 or max(layers) >= cfg.layers:
+                raise ValueError(f"xmem_layers={cfg.xmem_layers}는 0..{cfg.layers - 1} 범위의 서로 다른 층 번호여야 합니다")
+            self._xm_slot = {i: j for j, i in enumerate(layers)}       # 층 번호 → xm_read 번호
+            self.xm_role = nn.Embedding(XM_ROLES, d)
+            self.xm_owner = nn.Embedding(XM_OWNERS, d)
+            self.xm_sub = nn.Embedding(XM_SUBS, d)
+            for m in (self.xm_role, self.xm_owner, self.xm_sub):
+                nn.init.normal_(m.weight, std=0.02)
+            self.xm_null = nn.Parameter(torch.empty(d))
+            nn.init.normal_(self.xm_null, std=0.02)
+            self.xm_norm = nn.LayerNorm(d)
+            self.xm_kv = nn.Linear(d, 2 * d)
+            self.xm_read = nn.ModuleList([XRead(d, cfg.heads, cfg.xmem_gate_init) for _ in layers])
+        else:
+            self._xm_slot = {}
+        if cfg.survival_head:       # V4-E 생존 곡선 보조 헤드(g를 읽음, detach 없음: 표현 학습용)
+            self.surv_head = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, SURV_MILESTONES + SURV_BINS))
         _features.ATTEND = cfg.macro_attend
+        _features.XMEM = cfg.xmem_attn
         # 学习端提速（2026-10-27，决策记录 144；离线测速见 tools/learner_bench.py、决策记录 141）：fast=True 时注意力改为“打包变长”
         # （所有样本的记录首尾相接，逐记录的层一次算完，注意力用嵌套张量的 SDPA，不分组、不填充），按下标取行改用 index_select
         # （反向是 index_add，不走按下标排序的 indexing_backward）。与原实现数学等价（fp32 下输出差约 1e-5），只在显卡上生效。
@@ -689,6 +797,107 @@ class PolicyValueNet(nn.Module):
     def _take(self, t: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
         """按下标取行：fast 时用 index_select，否则用下标取值（两者结果相同，反向的实现不同）。"""
         return torch.index_select(t, 0, idx) if self.fast else t[idx]
+
+    # ---------------------------------------------------------------- v4 보조 함수
+
+    def _vemb(self, role: str, ids: torch.Tensor) -> torch.Tensor:
+        """어휘 ID 임베딩(role은 ID_ROLES의 기존 표 이름). 공유 ID 표(shared_id_emb)가 꺼져 있으면 그 표를 그대로 부른다(기존과 같은 연산).
+        켜져 있으면 sid_emb[id] ⊙ sid_gain[역할]; shared_id_rows 이상인 ID는 <unk>로 접는다."""
+        if not self.cfg.shared_id_emb:
+            return getattr(self, role)(ids)
+        ids = torch.where(ids < self.cfg.shared_id_rows, ids, torch.full_like(ids, UNK_ID))
+        return self.sid_emb(ids) * self.sid_gain[ID_ROLES.index(role)]
+
+    def _ple(self, x: torch.Tensor) -> torch.Tensor:
+        """조각 선형 인코딩: x [N, C](squash된 값) → [N, C × 17]. 구간마다 (x − 하한) / 폭을 0–1로 자른다."""
+        return ((x.float()[..., None] - self.ple_lo) / self.ple_w).clamp(0, 1).flatten(1)
+
+    def _typed_stem(self, b: dict, kind: torch.Tensor) -> torch.Tensor:
+        """V4-B 유형별 수치 스템 [S, d]: 토큰 유형(종류 0–15, 전투 계수는 16 + 하위 유형 0–4)별 블록 선형 → SiLU → 선형,
+        더하기 핵심 토큰(플레이어·적·카드·전역·전투 계수)의 핵심 열 PLE를 유형 블록으로 나눈 선형. 블록은 원-핫 외적으로 만든다(feat_v29와 같은 패턴,
+        불리언 인덱싱·주기 동기화 없음). 전투 계수 하위 유형은 squash된 특징 0을 되돌려(expm1) 반올림한다."""
+        tf = b["tok_feats"]
+        x = tf[:, :STEM_F] if tf.shape[1] >= STEM_F else F.pad(tf, (0, STEM_F - tf.shape[1]))
+        sub = torch.round(torch.expm1(x[:, 0].float().clamp(0, 2))).long().clamp(0, 4)
+        cstat = kind == COMBAT_STAT
+        t = torch.where(cstat, 16 + sub, kind.clamp(0, 15))
+        oh = F.one_hot(t, STEM_TYPES).to(x.dtype)
+        h = self.ts_out(F.silu(self.ts_in((oh[:, :, None] * x[:, None, :]).reshape(x.shape[0], -1))))
+        # PLE 그룹: 0 플레이어 생물, 1 적 생물, 2 카드·선택된 카드, 3 전역, 4 전투 계수, 그 밖은 0(기여 없음)
+        cre = kind == CREATURE
+        player = x[:, 5] > 0.3        # 생물 특징 5 = 플레이어 여부(squash(1) ≈ 0.69)
+        grp = torch.where(cre & player, 0, torch.where(cre, 1, torch.where((kind == CARD) | (kind == SELECTED_CARD), 2,
+                          torch.where(kind == GLOBAL, 3, torch.where(cstat, 4, -1)))))
+        go = F.one_hot(grp.clamp(min=0), len(PLE_TOK_COLS)).to(x.dtype) * (grp >= 0).to(x.dtype)[:, None]       # [S, 5]
+        cols = self.ple_tok_cols[grp.clamp(min=0)]                       # [S, 8] 행마다 자기 그룹의 열
+        p = self._ple(torch.gather(x, 1, cols)).to(x.dtype)              # [S, 8 × 17]
+        return (h + self.ts_ple((go[:, :, None] * p[:, None, :]).reshape(x.shape[0], -1))).to(x.dtype)
+
+    def _cand_stem(self, b: dict) -> torch.Tensor:
+        """V4-B 후보 핵심 열 PLE [C, d]: 전투 후보와 비전투 후보 두 블록(행이 비전투 결정인지로 나눔)."""
+        cf = b["cand_feats"]
+        n = max(max(c) for c in PLE_CAND_COLS) + 1
+        x = cf if cf.shape[1] >= n else F.pad(cf, (0, n - cf.shape[1]))
+        mac = b["macro"][b["cand_step"]].long()
+        p = self._ple(torch.gather(x, 1, self.ple_cand_cols[mac])).to(x.dtype)
+        go = F.one_hot(mac, 2).to(x.dtype)
+        return self.ts_cple((go[:, :, None] * p[:, None, :]).reshape(x.shape[0], -1))
+
+    def _xmem_kv(self, b: dict, e: torch.Tensor):
+        """V4-A 단계 메모리 → (K, V, 키 편향). 메모리 토큰 = 기록 임베딩(소유자에 더하기 전의 e) + 역할·소유자·하위 코드 임베딩, LayerNorm.
+        단계마다 [null, 메모리 토큰 0..n−1, 패딩]으로 [B, 1 + W, d]에 깔고(features.collate_ragged의 mem_flat), K·V를 한 번에 투영한다.
+        null 키는 항상 유효라 메모리가 빈 단계도 소프트맥스가 정의된다(NaN 없음). 호스트 동기화 없음(W는 mem_width_ref 모양 또는 정수)."""
+        if b.get("mem_tok") is None:
+            raise RuntimeError("xmem_attn 망에는 메모리 토큰이 있는 배치가 필요합니다(features.collate_ragged(xmem=True) 또는 features.XMEM)")
+        B, d = b["core_idx"].shape[0], e.shape[1]
+        W = b["mem_width_ref"].shape[0] if "mem_width_ref" in b else b["mem_W"]
+        m = (self._take(e, b["mem_tok"]) + self.xm_role(b["mem_role"]).to(e.dtype) + self.xm_owner(b["mem_owner"]).to(e.dtype)
+             + self.xm_sub(b["mem_sub"]).to(e.dtype))
+        m = self.xm_norm(m).to(e.dtype)
+        flat = b["mem_flat"]
+        body = e.new_zeros(B * W, d).index_copy(0, flat, m).view(B, W, d)
+        keys = torch.cat([self.xm_null.to(e.dtype).expand(B, 1, d), body], 1)
+        valid = torch.cat([torch.ones(B, 1, dtype=torch.bool, device=e.device),
+                           torch.zeros(B * W, dtype=torch.bool, device=e.device).index_fill(0, flat, True).view(B, W)], 1)
+        H = self.cfg.heads
+        kv = self.xm_kv(keys).view(B, 1 + W, 2, H, d // H)
+        k, v = kv[:, :, 0].transpose(1, 2), kv[:, :, 1].transpose(1, 2)        # [B, H, 1 + W, dh]
+        bias = torch.zeros(valid.shape, dtype=e.dtype, device=e.device).masked_fill(~valid, float("-inf"))[:, None, None, :]
+        return k, v, bias
+
+    def _xmem_kv_packed(self, b: dict, e: torch.Tensor):
+        """T1-1 패킹 단계 메모리 → 중첩 텐서 (k_nt, v_nt). 단계마다 [null, 메모리 토큰 0..n-1]만 연속 배치해 패딩·마스크를 없앤다."""
+        if b.get("mem_tok") is None:
+            raise RuntimeError("xmem_attn 망에는 메모리 토큰이 있는 배치가 필요합니다(features.collate_ragged(xmem=True) 또는 features.XMEM)")
+        B, d, H = b["core_idx"].shape[0], e.shape[1], self.cfg.heads
+        off = b["mem_off"]
+        m = (self._take(e, b["mem_tok"]) + self.xm_role(b["mem_role"]).to(e.dtype) + self.xm_owner(b["mem_owner"]).to(e.dtype)
+             + self.xm_sub(b["mem_sub"]).to(e.dtype))
+        m = self.xm_norm(m).to(e.dtype)
+        keys = (e.new_zeros(m.shape[0] + B, d).index_copy(0, b["mem_dest"], m)
+                .index_copy(0, off[:-1], self.xm_null.to(e.dtype).expand(B, d)))
+        w, bias = self.xm_kv.weight, self.xm_kv.bias
+        k = F.linear(keys, w[:d], bias[:d]).to(e.dtype).view(-1, H, d // H)
+        v = F.linear(keys, w[d:], bias[d:]).to(e.dtype).view(-1, H, d // H)
+        wmax = 1 + (b["mem_width_ref"].shape[0] if "mem_width_ref" in b else b["mem_W"])
+        k_nt = torch.nested.nested_tensor_from_jagged(k, off, min_seqlen=1, max_seqlen=wmax).transpose(1, 2)
+        v_nt = torch.nested.nested_tensor_from_jagged(v, off, min_seqlen=1, max_seqlen=wmax).transpose(1, 2)
+        return k_nt, v_nt
+
+    def _run_encoder(self, x: torch.Tensor, pad: torch.Tensor, xm, idx=None) -> torch.Tensor:
+        """패딩 경로(그룹·단일)의 트렁크. 메모리가 없으면(xm None) 기존과 같은 self.encoder 한 번 호출.
+        있으면 층을 하나씩 돌며 xmem_layers 층 뒤에서 메모리를 읽는다(idx: 이 그룹의 단계 번호, None이면 전체 B 순서)."""
+        if xm is None:
+            return self.encoder(x, src_key_padding_mask=pad)
+        k, v, bias = xm
+        if idx is not None:
+            k, v, bias = k[idx], v[idx], bias[idx]
+        for i, layer in enumerate(self.encoder.layers):
+            x = layer(x, src_key_padding_mask=pad)
+            j = self._xm_slot.get(i)
+            if j is not None:
+                x = x + self.xm_read[j](x, k, v, bias).to(x.dtype)
+        return x
 
     def _encode(self, b: dict, rec: dict | None = None, act: torch.Tensor | None = None):
         """rec：回灌第二遍要加的量（_recycle 的结果；None 为普通的一遍）。
@@ -712,7 +921,7 @@ class PolicyValueNet(nn.Module):
         tf, tf_new = _split_v11(tf, kind)
         content = self._content()
         # 按 ID 取行用 F.embedding：反向时按 ID 排序累加，不像下标取值那样在打击、防御这类高频 ID 上抢原子加（显卡上学习曾因此慢了六成）
-        e = (self.id_emb(ids.clamp(0, vs - 1)) + self.aux_emb(aux.clamp(0, vs - 1)) + self.kind_emb(kind.clamp(0, self.cfg.n_kinds - 1))
+        e = (self._vemb("id_emb", ids.clamp(0, vs - 1)) + self._vemb("aux_emb", aux.clamp(0, vs - 1)) + self.kind_emb(kind.clamp(0, self.cfg.n_kinds - 1))
              + self.zone_emb(zone.clamp(0, self.cfg.n_zones - 1)) + self.feat(tf[:, :16]) + self._feat_tail(tf, kind)
              + (F.embedding(ids.clamp(0, vs - 1), content) + F.embedding(aux.clamp(0, vs - 1), content)).to(tf.dtype))     # [S, d]
         # 版本 11 的新特征走单独的清零映射；战斗计数记录（类型 15）只用它和类型嵌入（升级时那一行清零），上线时输出与版本 10 相同
@@ -726,7 +935,7 @@ class PolicyValueNet(nn.Module):
         if self.cfg.obs_v16:
             e = e + self.feat_v16(tf16[:, 12:15]).to(e.dtype)
             if b.get("gain_tok") is not None and b["gain_tok"].numel():
-                e = e.index_add(0, b["gain_tok"], (self.aux_emb(b["gain_id"].clamp(0, vs - 1)) * self.gain_gate).to(e.dtype))
+                e = e.index_add(0, b["gain_tok"], (self._vemb("aux_emb", b["gain_id"].clamp(0, vs - 1)) * self.gain_gate).to(e.dtype))
         if self.cfg.obs_v17:
             e = e + self.pw_order(tf17[:, 7:8]).to(e.dtype)
         if self.cfg.obs_v18:
@@ -739,20 +948,26 @@ class PolicyValueNet(nn.Module):
             tf29 = b["tok_feats"][:, 22:22 + V29_TF]
             kb = F.one_hot(kind.clamp(0, V29_KINDS - 1), V29_KINDS).to(tf29.dtype) * (kind < V29_KINDS).to(tf29.dtype)[:, None]
             e = e + self.feat_v29((kb[:, :, None] * tf29[:, None, :]).reshape(tf29.shape[0], -1)).to(e.dtype)
+        if self.cfg.typed_stem:     # V4-B 유형별 수치 스템 + 토큰 PLE(전투 계수도 포함: 위의 where 뒤에 더한다)
+            e = e + self._typed_stem(b, kind).to(e.dtype)
         gb = b["glob_boss"].clamp(0, vs - 1)
         gl = b["glob_last"].clamp(0, vs - 1)
-        e = e.index_add(0, b["glob_tok"], (self.boss_emb(gb).sum(1) + self.boss2_emb(gb[:, 1]) + self.hist_lin(b["glob_hist"])
-                                         + self.hist_n_emb(gl[:, 0]) + self.hist_e_emb(gl[:, 1]) + self.stage_lin(b["glob_stage"])
+        e = e.index_add(0, b["glob_tok"], (self._vemb("boss_emb", gb).sum(1) + self._vemb("boss2_emb", gb[:, 1]) + self.hist_lin(b["glob_hist"])
+                                         + self._vemb("hist_n_emb", gl[:, 0]) + self._vemb("hist_e_emb", gl[:, 1]) + self.stage_lin(b["glob_stage"])
                                          + (self.draw_lin(b["glob_draw"]) if self.cfg.obs_v16 else 0)
                                          + (self.shop_lin(b["glob_shop"]) if self.cfg.obs_v17 else 0)
                                          + (self.v18_lin(b["glob_v18"]) if self.cfg.obs_v18 else 0)
                                          + (self.v19_lin(b["glob_v19"]) if self.cfg.obs_v19 and b.get("glob_v19") is not None else 0)).to(e.dtype))
         if b.get("enc_src") is not None and b["enc_src"].numel():
             es = b["enc_src"]; eid = ids[es].clamp(0, vs - 1); ef = b["tok_feats"][es]
-            e = e.index_add(0, b["enc_dst"], (self.enc_next(eid) * ef[:, 5:6] + self.enc_bag(eid) * ef[:, 4:5] + self.enc_seen(eid) * ef[:, 3:4]).to(e.dtype))
+            e = e.index_add(0, b["enc_dst"], (self._vemb("enc_next", eid) * ef[:, 5:6] + self._vemb("enc_bag", eid) * ef[:, 4:5] + self._vemb("enc_seen", eid) * ef[:, 3:4]).to(e.dtype))
         d = e.shape[1]
         B, K = b["core_idx"].shape
 
+        # V4-A 메모리: 소유자에 더하기 전의 기록 임베딩으로 만든다(파워·예고도 자기 자신의 표현으로 메모리에 들어간다)
+        use_jagged_xm = self.fast and e.is_cuda and b.get("mem_off") is not None
+        xm = (self._xmem_kv_packed(b, e) if use_jagged_xm else self._xmem_kv(b, e)) if self.cfg.xmem_attn else None
+        xkw = {} if xm is None else {"xm": xm}      # 꺼져 있으면 주의 함수 호출 형태가 v4 이전과 같다(테스트·도구의 바꿔치기 호환)
         # 能力加到所属生物；招式预告加到所属怪物（两者都按加之前的记录嵌入算）
         mv = self.move_out(F.gelu(self.move_in(self._take(e, b["mv_src"])))).to(e.dtype)   # 学习进程 bf16 混合精度下 MLP 输出为 bf16，index_add 要求同类型
         pw = self._take(e, b["pw_src"])
@@ -786,10 +1001,10 @@ class PolicyValueNet(nn.Module):
                 act = self._cand_act(b, rec["cand"] if rec is not None else None)
             u_cand = self._uc_tokens(b, e, act)
             if self.fast and e.is_cuda:
-                return self._attend_packed(b, e, pools, u_cand)
-            return self._attend_grouped_uc(b, e, pools, u_cand)
+                return self._attend_packed(b, e, pools, u_cand, **xkw)
+            return self._attend_grouped_uc(b, e, pools, u_cand, **xkw)
         if self.fast and e.is_cuda:
-            return self._attend_packed(b, e, pools)
+            return self._attend_packed(b, e, pools, **xkw)
 
         # 注意力：核心记录 + 汇总槽；按核心数分组，各组只填充到组内最长。
         # 上下文表示按记录存成 [S, d]（非核心记录的行为 0，不会被引用），不按整批最长的核心数填充成 [B, K, d]：
@@ -800,7 +1015,7 @@ class PolicyValueNet(nn.Module):
             ci, cm = b["core_idx"][idx, :kg], b["core_mask"][idx, :kg]
             x = torch.cat([e[ci], pools[idx]], 1)
             pad = torch.cat([~cm, no_pad[idx]], 1)
-            h = self.norm(self.encoder(x, src_key_padding_mask=pad))
+            h = self.norm(self._run_encoder(x, pad, xm, idx))
             valid = (~pad).to(h.dtype)[..., None]
             pos.append(ci[cm]); val.append(h[:, :kg][cm])
             # .to(g.dtype)：fp32 下是空操作；推理用 bf16 / fp16 自动混合精度时 h 是半精度、g 是 fp32，index_put 要求同类型
@@ -810,7 +1025,7 @@ class PolicyValueNet(nn.Module):
         g = g + self.dec_emb(b["decision"].clamp(0, self.cfg.n_decisions - 1)) + self.mode_emb(b["mode"].clamp(0, self.cfg.n_modes - 1))
         return e, ctx, g
 
-    def _attend_packed(self, b: dict, e: torch.Tensor, pools: torch.Tensor, u_cand: torch.Tensor | None = None):
+    def _attend_packed(self, b: dict, e: torch.Tensor, pools: torch.Tensor, u_cand: torch.Tensor | None = None, xm=None):
         """打包变长的注意力（fast）：样本 i 的序列 = 它的核心记录（按 core_idx 顺序）+ N_POOLS 个汇总槽，各样本首尾相接成 [总长, d]；
         归一化、投影、前馈逐记录一次算完，注意力用嵌套张量（jagged）的 scaled_dot_product_attention，每个样本只看自己的记录。
         与 _encode 里按核心数分组、组内填充的做法等价（含编码后归一化、全局表示取所有有效记录的平均）。
@@ -867,7 +1082,11 @@ class PolicyValueNet(nn.Module):
             x = x.index_copy(0, dest_cand, u_cand.to(e.dtype))
         H = self.cfg.heads
         dh = d // H
-        for layer in self.encoder.layers:       # 与 nn.TransformerEncoderLayer(norm_first=True, 激活 relu, 无 dropout) 相同的计算
+        xm_jagged = xm is not None and len(xm) == 2
+        if xm is not None and not xm_jagged:      # 조밀 폴백(mem_off 없는 구 배치)
+            Lq = max_len if max_len is not None else int(L.max())
+            xm_flat = seg * Lq + (torch.arange(T, device=e.device) - offsets[seg])
+        for li, layer in enumerate(self.encoder.layers):       # 与 nn.TransformerEncoderLayer(norm_first=True, 激活 relu, 无 dropout) 相同的计算
             h = layer.norm1(x)
             qkv = F.linear(h, layer.self_attn.in_proj_weight, layer.self_attn.in_proj_bias).view(T, 3, H, dh)
             q, k, v = (torch.nested.nested_tensor_from_jagged(qkv[:, j], offsets, min_seqlen=N_POOLS if max_len is not None else None, max_seqlen=max_len).transpose(1, 2)
@@ -875,6 +1094,13 @@ class PolicyValueNet(nn.Module):
             o = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).values().reshape(T, d)
             x = x + layer.self_attn.out_proj(o)
             x = x + layer.linear2(F.relu(layer.linear1(layer.norm2(x))))
+            j = self._xm_slot.get(li) if xm is not None else None
+            if j is not None:
+                if xm_jagged:
+                    x = x + self.xm_read[j].forward_packed(x, offsets, xm[0], xm[1], N_POOLS if max_len is not None else None, max_len).to(x.dtype)
+                else:
+                    xq = x.new_zeros(B * Lq, d).index_copy(0, xm_flat, x).view(B, Lq, d)
+                    x = x + torch.index_select(self.xm_read[j](xq, *xm).reshape(B * Lq, d), 0, xm_flat).to(x.dtype)
         x = self.norm(x)
         g = x.new_zeros(B, d).index_add_(0, seg, x) / L[:, None].to(x.dtype)
         ctx = x.new_zeros(e.shape[0], d).index_copy(0, core_tok, torch.index_select(x, 0, dest_core))
@@ -887,7 +1113,7 @@ class PolicyValueNet(nn.Module):
         """候选的动作嵌入 [C, d]（动作类型、候选词表 ID、候选数值的各映射，回灌第二遍的加量 cand_add，格式 29 的新列），与 forward_all 里写在一起的那段逐位相同。"""
         vs = self.cfg.vocab_size
         ci = b["cand_ints"]
-        act = self.act_emb(ci[:, 0].clamp(0, self.cfg.n_actions - 1)) + self.cand_id_emb(ci[:, 3].clamp(0, vs - 1)) + self.cand_feat(b["cand_feats"][:, :4]) + self._cand_tail(b["cand_feats"][:, 4:8], ci[:, 0])
+        act = self.act_emb(ci[:, 0].clamp(0, self.cfg.n_actions - 1)) + self._vemb("cand_id_emb", ci[:, 3].clamp(0, vs - 1)) + self.cand_feat(b["cand_feats"][:, :4]) + self._cand_tail(b["cand_feats"][:, 4:8], ci[:, 0])
         if self.cfg.obs_v19 and b["cand_feats"].shape[1] >= 12:
             act = act + self.cand_v19(b["cand_feats"][:, 8:12])
         if self.cfg.obs_v26 and b["cand_feats"].shape[1] >= 14:
@@ -895,6 +1121,8 @@ class PolicyValueNet(nn.Module):
         if cand_add is not None:
             act = act + cand_add.to(act.dtype)
         act = act + self._cand_v29(b, act)
+        if self.cfg.typed_stem:     # V4-B 후보 핵심 열 PLE
+            act = act + self._cand_stem(b).to(act.dtype)
         return act
 
     def _uc_tokens(self, b: dict, e: torch.Tensor, act: torch.Tensor) -> torch.Tensor:
@@ -912,24 +1140,25 @@ class PolicyValueNet(nn.Module):
             u = u + torch.log(mult).to(u.dtype)[:, None] * self.uc_mult_emb.to(u.dtype)
         return u
 
-    def _attend_grouped_uc(self, b: dict, e: torch.Tensor, pools: torch.Tensor, u_cand: torch.Tensor):
+    def _attend_grouped_uc(self, b: dict, e: torch.Tensor, pools: torch.Tensor, u_cand: torch.Tensor, xm=None):
         """架构 1 不打包时（采集、评测、CPU）的注意力：按 b["groups"] 分组，每组的序列 = 核心记录（填充到组内最长）+ N_POOLS 个汇总槽
         + 本组各步的候选（填充到组内最多的候选数 M_g），过主干编码器（src_key_padding_mask 遮住填充）。与 _attend_packed 的 unified_cand 路径数学等价。
         返回 (e, ctx, g, c_ctx)。M_g = 0（局面视图、已结束的对局）时候选那一段为空。
         只有一组、含全部 B 步时（B < MIN_GROUPED 的采集 / 评测批总是如此）走 _attend_single_uc，其余走 _attend_multi_uc。"""
+        xkw = {} if xm is None else {"xm": xm}
         B = b["core_idx"].shape[0]
         if "dense_width_ref" in b and "identity_group_idx" in b:
-            return self._attend_single_uc(b, e, pools, u_cand, b["core_idx"].shape[1])
+            return self._attend_single_uc(b, e, pools, u_cand, b["core_idx"].shape[1], **xkw)
         groups = b["groups"]
         if len(groups) == 1 and groups[0][0].shape[0] == B:
             idx, kg = groups[0]
             if idx is b.get("identity_group_idx") or (
                 idx.device.type == "cpu" and torch.equal(idx, torch.arange(B, device=idx.device))
             ):
-                return self._attend_single_uc(b, e, pools, u_cand, kg)
-        return self._attend_multi_uc(b, e, pools, u_cand)
+                return self._attend_single_uc(b, e, pools, u_cand, kg, **xkw)
+        return self._attend_multi_uc(b, e, pools, u_cand, **xkw)
 
-    def _attend_multi_uc(self, b: dict, e: torch.Tensor, pools: torch.Tensor, u_cand: torch.Tensor):
+    def _attend_multi_uc(self, b: dict, e: torch.Tensor, pools: torch.Tensor, u_cand: torch.Tensor, xm=None):
         """_attend_grouped_uc 的一般路径（任意多组）。"""
         d = e.shape[1]
         B = b["core_idx"].shape[0]
@@ -954,7 +1183,7 @@ class PolicyValueNet(nn.Module):
             cand_mask = torch.zeros(Bg * Mg, dtype=torch.bool, device=e.device).index_fill(0, flat, True).view(Bg, Mg)
             x = torch.cat([e[ci], pools[idx].to(e.dtype), cand_pad], 1)
             pad = torch.cat([~cm, no_pad[idx], ~cand_mask], 1)
-            h = self.norm(self.encoder(x, src_key_padding_mask=pad))
+            h = self.norm(self._run_encoder(x, pad, xm, idx))
             valid = (~pad).to(h.dtype)[..., None]
             pos.append(ci[cm]); val.append(h[:, :kg][cm])
             g = g.index_put((idx,), ((h * valid).sum(1) / valid.sum(1).clamp(min=1)).to(g.dtype))
@@ -967,7 +1196,7 @@ class PolicyValueNet(nn.Module):
         g = g + self.dec_emb(b["decision"].clamp(0, self.cfg.n_decisions - 1)) + self.mode_emb(b["mode"].clamp(0, self.cfg.n_modes - 1))
         return e, ctx, g, c_ctx
 
-    def _attend_single_uc(self, b: dict, e: torch.Tensor, pools: torch.Tensor, u_cand: torch.Tensor, kg: int):
+    def _attend_single_uc(self, b: dict, e: torch.Tensor, pools: torch.Tensor, u_cand: torch.Tensor, kg: int, xm=None):
         """_attend_grouped_uc 只有一组、组里正好是全部 B 步时的快路径（采集 / 评测的小批：features._groups 在 B < MIN_GROUPED 时只给一组）。
         各步互不相同，长 B 的一组就是全部步：按步号的自然顺序排行（与组内顺序无关，编码器逐行独立），于是不需要 gpos / sel 这层映射——
         全部候选都在这一组里，行号就是 cand_step。比一般路径少：bincount（显卡上要读最大值）、nonzero、两处布尔压缩（ci[cm]、h[cm]）
@@ -1002,7 +1231,7 @@ class PolicyValueNet(nn.Module):
             cand_mask = torch.zeros(B, 0, dtype=torch.bool, device=dev)
         x = torch.cat([e[ci], pools.to(e.dtype), cand_pad], 1)
         pad = torch.cat([~cm, torch.zeros(B, N_POOLS, dtype=torch.bool, device=dev), ~cand_mask], 1)
-        h = self.norm(self.encoder(x, src_key_padding_mask=pad))
+        h = self.norm(self._run_encoder(x, pad, xm))
         valid = (~pad).to(h.dtype)[..., None]
         g = ((h * valid).sum(1) / valid.sum(1).clamp(min=1)).to(e.dtype)
         hc = h[:, :k]
@@ -1080,7 +1309,7 @@ class PolicyValueNet(nn.Module):
         if self.cfg.unified_cand:
             zc = torch.cat([ha, hb, act + c_ctx.to(act.dtype), self._take(g, b["cand_step"])], -1)
         else:
-            act = self.act_emb(ci[:, 0].clamp(0, self.cfg.n_actions - 1)) + self.cand_id_emb(ci[:, 3].clamp(0, vs - 1)) + self.cand_feat(b["cand_feats"][:, :4]) + self._cand_tail(b["cand_feats"][:, 4:8], ci[:, 0])
+            act = self.act_emb(ci[:, 0].clamp(0, self.cfg.n_actions - 1)) + self._vemb("cand_id_emb", ci[:, 3].clamp(0, vs - 1)) + self.cand_feat(b["cand_feats"][:, :4]) + self._cand_tail(b["cand_feats"][:, 4:8], ci[:, 0])
             if self.cfg.obs_v19 and b["cand_feats"].shape[1] >= 12:
                 act = act + self.cand_v19(b["cand_feats"][:, 8:12])
             if self.cfg.obs_v26 and b["cand_feats"].shape[1] >= 14:
@@ -1088,6 +1317,8 @@ class PolicyValueNet(nn.Module):
             if rec is not None:     # 回灌：候选自己的动作嵌入加上第一遍对它的看法
                 act = act + rec["cand"].to(act.dtype)
             act = act + self._cand_v29(b, act)
+            if self.cfg.typed_stem:     # V4-B 후보 핵심 열 PLE(_cand_act와 같은 순서)
+                act = act + self._cand_stem(b).to(act.dtype)
             zc = torch.cat([ha, hb, act, self._take(g, b["cand_step"])], -1)
         cmac = b["macro"][b["cand_step"]]
         score = _split(self.cand_mlp, self.cand_mlp_m, zc, cmac)
@@ -1139,6 +1370,8 @@ class PolicyValueNet(nn.Module):
             extra["aux"] = self.value_aux(x)
         if fh is not None:
             extra["fh"] = fh        # [候选行, fh_dims]，行序同 cand_step / cand_slot
+        if self.cfg.survival_head:      # V4-E 생존 곡선: [B, 4 + SURV_BINS] 로짓(앞 4개 마일스톤 BCE, 뒤는 사망 층 CE)
+            extra["surv"] = self.surv_head(g)
         extra["g"] = g      # 主干的全局表示（跳过稳赢战斗的结果头读它的 detach 副本，见 CombatOutcomeHeads）
         if rec is not None:
             extra["rcy_l1"] = rec["l1"]     # 第一遍的对数几率（学习端据此记“回灌改了多少”）
@@ -1401,9 +1634,9 @@ class PolicyValueNet(nn.Module):
             priv = F.pad(priv, (0, 0, 0, 1))
         vs = self.cfg.vocab_size
         d = priv.shape[-1]
-        pe = self.id_emb(b["priv_enc"].clamp(0, vs - 1)).reshape(-1, 2 * d)
+        pe = self._vemb("id_emb", b["priv_enc"].clamp(0, vs - 1)).reshape(-1, 2 * d)
         priv = priv.index_add(0, b["priv_enc_step"], self.priv_enc(pe).to(priv.dtype))
-        pr = self.id_emb(self._take(b["tok_ints"][:, 1], b["roll_tok"]).clamp(0, vs - 1))
+        pr = self._vemb("id_emb", self._take(b["tok_ints"][:, 1], b["roll_tok"]).clamp(0, vs - 1))
         priv = priv.index_add(0, b["roll_step"], self.priv_roll(pr).to(priv.dtype))
         return priv[:-1] if b.get("priv_scratch", False) else priv
 
@@ -1431,6 +1664,7 @@ class PolicyValueNet(nn.Module):
 
 
 POWER, CREATURE, RELIC, ORB, MOVE, SPHERE_CELL, ROUTE_SUMMARY, COMBAT_STAT, MAP_NODE = 3, 2, 5, 7, 10, 11, 14, 15, 8     # 记录类型（sts2env.protocol.TokenKind）
+GLOBAL, CARD, SELECTED_CARD = 1, 4, 13      # v4 유형별 스템의 PLE 그룹용
 MINIGAME_CELL, BUY = 18, 14      # 候选类型（sts2env.protocol.ActionKind）
 OPTION = 9              # 记录类型：选项
 
@@ -1530,11 +1764,13 @@ _NEW_HEADS = {"rcy_": None, "feat_v29.": None, "cand_v29.": None, "phi_mlp.": No
               "fut_emb.": None, "fut_slot.": None, "fut_in.": None, "fut_out.": None,
               "orc_emb.": None, "orc_slot.": None, "orc_sub.": None, "orc_in.": None, "orc_out.": None,
               "value_hl.": None, "value_hl_m.": None, "hl_beta": None, "value_aux.": None, "kind_x.": None,
-              "fh_pred.": None, "fh_res.": None, "ca_": None, "uc_": None, "ca_edge_": None}
+              "fh_pred.": None, "fh_res.": None, "ca_": None, "uc_": None, "ca_edge_": None,
+              # v4(xmem_attn, typed_stem, survival_head): run9_v3 검사점을 이 플래그만 켠 망에 실을 때 새 층은 초기값 그대로(공유 ID 표는 이식 불가)
+              "xm_": None, "ts_": None, "surv_": None}
 
 
 # 嵌入表里按词表 ID 取行的三张表；游戏更新后词表只追加，新 ID 的行要清零（见 zero_new_vocab）
-_VOCAB_TABLES = ("id_emb.weight", "aux_emb.weight", "cand_id_emb.weight", "fut_emb.weight", "orc_emb.weight")
+_VOCAB_TABLES = ("id_emb.weight", "aux_emb.weight", "cand_id_emb.weight", "fut_emb.weight", "orc_emb.weight", "sid_emb.weight")
 UNK_ID = 1          # 词表的 <unk>（vocab.txt 第 2 行；引擎 Vocab.Unknown）
 
 # 旧版游戏里就有、只是当时不在词表里（观测记为 <unk>）的键，按前缀列出。后来补进了词表，对老检查点来说它们是新 ID：
@@ -1564,8 +1800,9 @@ def zero_new_vocab(net: nn.Module | dict, lo: int, hi: int, was_unk: list[int] |
     for k in _VOCAB_TABLES:
         if k in sd:         # fut_emb 只在 future_content 打开时才有
             sd[k][lo:hi] = 0
-            if ids:
-                sd[k][ids] = sd[k][UNK_ID].clone()
+            ids_k = [i for i in ids if i < sd[k].shape[0]]      # 공유 ID 표(sid_emb)는 vocab_size보다 행이 적을 수 있다
+            if ids_k:
+                sd[k][ids_k] = sd[k][UNK_ID].clone()
     return len(ids)
 
 

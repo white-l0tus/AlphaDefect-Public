@@ -36,7 +36,7 @@ from .features import Ragged, collate_ragged, dedup_mode, dedup_rows, set_dedup
 from .greedy import rep_actions
 from .catalog import Catalog
 from . import features as _features
-from .model import CO_POT_SLOTS, CombatOutcomeHeads, ModelConfig, PolicyValueNet, batch_tensors, batch_to, cand_attn_meta, checkpoint_content_names, load_state, packed_learner_layout, packed_meta, unified_packed_meta, use_tf32, zero_new_vocab
+from .model import CO_POT_SLOTS, SURV_BINS, SURV_MILESTONES, CombatOutcomeHeads, ModelConfig, PolicyValueNet, batch_tensors, batch_to, cand_attn_meta, checkpoint_content_names, load_state, packed_learner_layout, packed_meta, unified_packed_meta, use_tf32, zero_new_vocab
 from .ddp_learner import public_hl_loss
 from .content import CATALOG_VERSION, remap_columns
 from .muon import Muon, select as muon_select
@@ -411,7 +411,22 @@ def macro_defer(item: dict, pending: dict, version: int, cfg) -> dict | None:
             "ragged": Ragged.concat([p["ragged"] for p in pieces]), "actions": cat("actions"), "logp": cat("logp"), "logp_mu": cat("logp_mu"),
             "forced": forced, "anc": cat("anc"), "values": v, "rewards": R.astype(np.float32), "vers": vers, "macro": np.ones(n, bool),
             "adv": adv, "ret": ret, "boot": 0.0, "sig": cat("sig"),
-            "fresh": (version - vers >= 0) & (version - vers <= cfg.macro_defer_lag)}
+            "fresh": (version - vers >= 0) & (version - vers <= cfg.macro_defer_lag),
+            "surv": survival_label(item)}       # 마지막 단계의 결과로 이 런의 모든 비전투 단계에 생존 라벨(V4-E)
+
+
+def survival_label(item: dict) -> tuple[np.ndarray, int] | None:
+    """V4-E 생존 곡선 라벨(model.ModelConfig.survival_head): 끝까지 간 정규 런(整局, 최종 단계, 卡住 아님)에서만 만든다.
+    마일스톤 4개 = [1막 보스 통과, 2막 보스 통과, 3막 첫 보스 통과, 최종 클리어](幕은 0부터: 최종 幕 ≥ 1이면 1막 보스 통과),
+    사망 층 범주 = 진 런은 최종 층(0..SURV_BINS−2로 자름), 이긴 런은 SURV_BINS−1. 보상과 무관한 보조 손실용이다."""
+    if item.get("mode") != MODE_RUN or item.get("segment") or item.get("stuck"):
+        return None
+    win = bool(item.get("win"))
+    fa = int(item.get("final_act", 0) or 0)
+    won3 = any(str(bs[0]).startswith("2:") and bool(bs[1]) for bs in (item.get("bosses") or []))
+    y = np.array([win or fa >= 1, win or fa >= 2, win or (fa >= 2 and won3), win], np.float32)
+    cls = SURV_BINS - 1 if win else int(np.clip(int(item.get("floor", 0) or 0), 0, SURV_BINS - 2))
+    return y, cls
 
 
 def group_release(members: list, version: int, cfg, acc: dict, c: float = 1.0) -> list[dict]:
@@ -470,7 +485,7 @@ def save_checkpoint(path: Path, net, opt, cfg, version: int, progress: float, to
 # 排在最后的几组可开关的参数：（组名, ModelConfig 的开关），顺序即参数组的顺序（train 里 groups 的末尾几组）
 SWITCH_GROUPS = (("fut", "future_content"), ("hl", "value_hl"), ("aux", "combat_aux"), ("att", "macro_attend"), ("orc", "oracle"),
                  ("v26", "obs_v26"), ("v27", "obs_v27"), ("rcy", "recycle"), ("v29", "obs_v29"), ("ca", "cand_attn"),
-                 ("uc", "unified_cand"))
+                 ("uc", "unified_cand"), ("xm", "xmem_attn"), ("ts", "typed_stem"), ("surv", "survival_head"))
 
 
 def switch_groups_of(model_cfg: dict) -> list[str]:
@@ -549,11 +564,13 @@ def build_teacher(tb: dict, student_mcfg: ModelConfig, device) -> PolicyValueNet
     if bool(t_mcfg.macro_attend) != bool(student_mcfg.macro_attend):
         raise SystemExit(f"老师检查点的 macro_attend={t_mcfg.macro_attend} 与学生的 macro_attend={student_mcfg.macro_attend} 不同："
                          "两者吃同一批数据，组批的局外注意力扩展只能有一种（决策记录 262）")
-    saved = _features.ATTEND
+    if bool(t_mcfg.xmem_attn) and not bool(student_mcfg.xmem_attn):
+        raise SystemExit("메모리 읽기(xmem_attn) 교사에 메모리 없는 학생은 지원하지 않는다: 두 망이 한 배치를 읽고 배치의 mem_* 는 학생 설정을 따른다")
+    saved, saved_x = _features.ATTEND, _features.XMEM
     try:
         teacher = PolicyValueNet(t_mcfg)
     finally:
-        _features.ATTEND = saved
+        _features.ATTEND, _features.XMEM = saved, saved_x
     if teacher.cfg.macro_attend != student_mcfg.macro_attend:
         raise SystemExit(f"老师网络 macro_attend={teacher.cfg.macro_attend} 与学生 {student_mcfg.macro_attend} 不一致")
     ema = tb.get("ema") or tb.get("ema_state")
@@ -1141,6 +1158,12 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
         per_step["aux_m"] = np.concatenate([aux_get(t, "aux_m", bool) for t in trajs]).astype(np.float32) * (~macro)
         per_step["aux_win"] = np.concatenate([aux_get(t, "aux_win", np.float32) for t in trajs])
         per_step["aux_hp"] = np.concatenate([aux_get(t, "aux_hp", np.float32) for t in trajs])
+    if cfg.model.survival_head:      # V4-E 생존 곡선 라벨: 결과를 아는 런(survival_label)의 단계만, 나머지는 마스크 0
+        labs = [t.get("surv") if t.get("deferred") else survival_label(t) for t in trajs]
+        per_step["surv_m"] = np.concatenate([np.full(t["len"], lb is not None, np.float32) for t, lb in zip(trajs, labs)])
+        per_step["surv_y"] = np.concatenate([np.broadcast_to(lb[0] if lb is not None else np.zeros(SURV_MILESTONES, np.float32),
+                                                             (t["len"], SURV_MILESTONES)) for t, lb in zip(trajs, labs)]).astype(np.float32)
+        per_step["surv_c"] = np.concatenate([np.full(t["len"], lb[1] if lb is not None else 0, np.int64) for t, lb in zip(trajs, labs)])
     if want_fh:      # 候选未来读数头的标签：旧采集端、局外步没有，按没有标签算
         fh_get = lambda t, k, shape, dt: (t[k] if t.get(k) is not None and len(t[k]) == t["len"] else np.zeros((t["len"],) + shape, dt))
         per_step["fh_m"] = np.concatenate([fh_get(t, "fh_m", (), bool) for t in trajs]).astype(np.float32) * (~macro)
@@ -1848,8 +1871,11 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
     net.fast = cfg.learner_fast and device.type == "cuda"
     # PPO 小批循环里的前向（learner_compile 时编译；参数与 net 共用，存检查点、牌组打分仍走 net）
     # forward_all 多给分类价值头、辅助头的输出（决策记录 261）
-    if cfg.learner_compile and device.type == "cuda" and hasattr(torch._dynamo.config, "recompile_limit"):
-        torch._dynamo.config.recompile_limit = 32
+    if cfg.learner_compile and device.type == "cuda":
+        if hasattr(torch._dynamo.config, "recompile_limit"):
+            torch._dynamo.config.recompile_limit = 32
+        torch.fx.experimental._config.use_duck_shape = False
+        torch._inductor.config.triton.mix_order_reduction = False
     fwd = torch.compile(net.forward_all, dynamic=True) if cfg.learner_compile and device.type == "cuda" else net.forward_all
     teacher = None      # 战斗锚定（决策记录 267）：冻结的老师网络，只做前向
     if cfg.combat_anchor_coef > 0:
@@ -1885,7 +1911,9 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
     # 后来新增的头各自一个参数组，按新增顺序排在后面：旧检查点的优化器状态只有前几组，缺的组从零开始
     phi_params = list(net.phi_mlp.parameters())
     macro_params = list(net.cand_mlp_m.parameters()) + list(net.value_mlp_m.parameters())
-    boss_params = list(net.boss_emb.parameters())
+    # 공유 ID 표(model.shared_id_emb)일 때 어휘 표들은 None: 해당 그룹은 빈 목록(빈 파라미터 그룹은 Adam이 허용)이고 sid_* 는 주 그룹에 든다
+    _mp = lambda *mods: [p for m in mods if m is not None for p in m.parameters()]
+    boss_params = _mp(net.boss_emb)
     move_params = list(net.move_in.parameters()) + list(net.move_out.parameters())
     v9_params = list(net.feat_x.parameters()) + list(net.cand_feat_x.parameters()) + list(net.content_proj.parameters())   # 观测格式版本 9 与内容先验
     new_ids = {id(p) for p in phi_params + macro_params + boss_params + move_params + v9_params}
@@ -1895,11 +1923,11 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
     v11_params = list(net.priv_enc.parameters()) + list(net.priv_roll.parameters()) + list(net.feat_v11.parameters())     # 观测格式版本 11
     # 观测格式版本 13 与汇总前的小网络（决策记录 181）
     v13_params = [p for m in (net.feat_v13, net.bind_pw_in, net.bind_pw_out, net.bind_pool_in, net.bind_pool_out) for p in m.parameters()]
-    boss2_params = list(net.boss2_emb.parameters())     # 第二个 Boss 单独的嵌入表（决策记录 183）
+    boss2_params = _mp(net.boss2_emb)     # 第二个 Boss 单独的嵌入表（决策记录 183）
     # 观测格式版本 14（决策记录 185）：遗物与战斗计数的新特征、本幕遭遇历史
-    v14_params = [p for m in (net.feat_v14, net.hist_lin, net.hist_n_emb, net.hist_e_emb) for p in m.parameters()]
+    v14_params = _mp(net.feat_v14, net.hist_lin, net.hist_n_emb, net.hist_e_emb)
     # 观测格式版本 15（决策记录 194）：球被动次数、Boss 场数、占卜
-    v15_params = [p for m in (net.feat_v15, net.stage_lin, net.cand_feat_v15, net.enc_next, net.enc_bag, net.enc_seen) for p in m.parameters()]
+    v15_params = _mp(net.feat_v15, net.stage_lin, net.cand_feat_v15, net.enc_next, net.enc_bag, net.enc_seen)
     # 观测格式版本 16（决策记录 204、205）：有效抽牌、事件选项展示过的信息、休息前确定的回血、会员卡折后价
     v16_params = [p for m in (net.draw_lin, net.feat_v16, net.cand_feat_v16) for p in m.parameters()] + [net.gain_gate] if cfg.model.obs_v16 else []
     # 观测格式版本 17（决策记录 209）：商店删牌、能力先后、回手资格
@@ -1935,7 +1963,12 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
     # 架构 1（model.unified_cand）的 uc_ 各层：可开关组，排在 ca 之后（续训时新开的组从零开始，旧检查点的组照常对齐）；
     # uc_in 的权重（二维、两维都不小于 64 时）另由 Muon 管（muon.select 不排除 uc_），uc_type_emb / uc_mult_emb 是一维，走 Adam
     uc_params = [p for n, p in net.named_parameters() if n.startswith("uc_")] if cfg.model.unified_cand else []
-    new_ids |= {id(p) for p in hl_params + aux_params + att_params + orc_params + v26_params + v27_params + rcy_params + v29_params + fh_params + ca_params + uc_params}
+    # v4(run10_v4a): 메모리 읽기(xm_), 유형별 스템(ts_), 생존 헤드(surv_)는 각자 스위치 그룹(SWITCH_GROUPS 끝, pub_hl 앞). 공유 ID 표 sid_* 는 주 그룹
+    xm_params = [p for n, p in net.named_parameters() if n.startswith("xm_")] if cfg.model.xmem_attn else []
+    ts_params = [p for n, p in net.named_parameters() if n.startswith("ts_")] if cfg.model.typed_stem else []
+    surv_params = [p for n, p in net.named_parameters() if n.startswith("surv_")] if cfg.model.survival_head else []
+    new_ids |= {id(p) for p in hl_params + aux_params + att_params + orc_params + v26_params + v27_params + rcy_params + v29_params + fh_params + ca_params + uc_params
+                + xm_params + ts_params + surv_params}
     pub_hl_params = list(net.value_pub_hl.parameters()) if hasattr(net, "value_pub_hl") else []
     new_ids.update(map(id, pub_hl_params))
     own_clip = [g for g in (hl_params, aux_params) if g] if cfg.head_own_clip else None
@@ -1947,7 +1980,8 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
         own_clip = (own_clip or []) + [fh_params]
     main_params = [p for p in net.parameters() if id(p) not in new_ids]
     groups[0] = main_params
-    groups += [g for g in (hl_params, aux_params, att_params, orc_params, v26_params, v27_params, rcy_params, v29_params, ca_params, uc_params, pub_hl_params) if g]
+    groups += [g for g in (hl_params, aux_params, att_params, orc_params, v26_params, v27_params, rcy_params, v29_params, ca_params, uc_params,
+                           xm_params, ts_params, surv_params, pub_hl_params) if g]
     # 显卡上用融合实现（一次内核更新全部参数，结果与逐个张量的实现等价；2026-10-26 起，原来优化器步骤约占学习进程 6%）
     opt = torch.optim.Adam([{"params": g} for g in groups], lr=cfg.lr, eps=1e-5, fused=device.type == "cuda")
     # 打分头独立（cfg.phi_detach，决策记录 179）：只训练打分头自己的参数，用它自己的优化器（状态不存进检查点，重启后从零开始）
@@ -2130,6 +2164,10 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
     # 跳过稳赢战斗的结果头（config.co_heads，model.CombatOutcomeHeads）：单独的模块与 Adam，读主干的 detach 副本，不影响策略与价值的学习；
     # 随检查点保存（co、co_opt）、随权重文件发给采集进程（co_state）。检查点里没有时用 co_init 的头作初值（tools/combat_model.py 训好的冻结主干模型）
     co = co_opt = None
+    if cfg.co_heads and cfg.model.shared_id_emb:
+        raise SystemExit("co_heads는 net.id_emb를 직접 읽는다: 공유 ID 표(shared_id_emb)와 함께 쓸 수 없다")
+    if cfg.survival_coef > 0 and not cfg.model.survival_head:
+        raise SystemExit("survival_coef > 0에는 model.survival_head=True가 필요하다")
     if rank == 0 and cfg.co_heads:
         co = CombatOutcomeHeads(cfg.model.d).to(device)
         co_opt = torch.optim.Adam(co.parameters(), lr=cfg.co_lr)
@@ -2331,6 +2369,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
             epochs_done = 0; timing = {}
             co_acc = torch.zeros(4, device=device)    # 结果头：血量交叉熵之和、药水交叉熵之和、训了的小批数、药水标签数
             fh_acc = torch.zeros(2, device=device)    # 未来读数头：归一化均方误差之和、有标签的小批数
+            surv_acc = torch.zeros(3, device=device)  # V4-E 생존 곡선: 마일스톤 BCE 합, 사망 층 CE 합, 라벨 있는 소배치 수
             rcy_acc = torch.zeros(3, device=device)   # 回灌（第 26 条）：第二遍对第一遍的 KL 之和、首选相同的比例之和、小批数
             hl_beta_cur = float(net.hl_beta) if cfg.model.value_hl else 0.0
             # 分类头交叉熵的系数（决策记录 261 补记四）：hl_coef_from 给出时从那一版起用 hl_coef_ramp 版从 0 线性升到 hl_coef；
@@ -2456,6 +2495,16 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                         l_aw = (F.binary_cross_entropy_with_logits(ao[:, 0], b["aux_win"], reduction="none") * am).sum() / na
                         l_ah = (((ao[:, 1] - b["aux_hp"]) ** 2) * am).sum() / na
                         loss = loss + cfg.aux_coef * (l_aw + cfg.aux_hp_w * l_ah)
+                    if cfg.model.survival_head and cfg.survival_coef > 0:    # V4-E 생존 곡선 보조 손실(BCE 4 + 사망 층 CE), 결과를 아는 런의 단계 평균
+                        sm_ = b["surv_m"]
+                        surv_n = ddp.total(sm_.sum()) if distributed else sm_.sum()     # 전 랭크 라벨 행 수(BatchCounts는 그대로 둠)
+                        ns_ = surv_n.clamp_min(1) * inv
+                        so_ = ex["surv"].float()
+                        l_sb = (F.binary_cross_entropy_with_logits(so_[:, :SURV_MILESTONES], b["surv_y"], reduction="none").mean(1) * sm_).sum() / ns_
+                        l_sc = (F.cross_entropy(so_[:, SURV_MILESTONES:], b["surv_c"], reduction="none") * sm_).sum() / ns_
+                        loss = loss + cfg.survival_coef * (l_sb + l_sc)
+                        has_s = (surv_n > 0).float()
+                        surv_acc += torch.stack([l_sb.detach() * has_s, l_sc.detach() * has_s, has_s * sample_count])
                     if fh_opt is not None:      # 候选未来读数头：真实所选候选的读数，均方误差按各维滑动标准差归一（愚者决策记录第 25 条）
                         fm_ = b["fh_m"]
                         rows = (chosen_cand_rows(b["cand_step"], a, logits.shape[0]) if b.get("dedup", "off") == "off"
@@ -2594,7 +2643,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                 if epoch_kl / max(epoch_nb, 1) > 1.5 * cfg.target_kl:
                     break
             if distributed:
-                for metric in (acc, acc2, acc3, fh_acc, rcy_acc):
+                for metric in (acc, acc2, acc3, fh_acc, rcy_acc, surv_acc):
                     ddp.dist.all_reduce(metric)
                     metric.mul_(inv)
                 if cfg.model.public_value_head:
@@ -2652,6 +2701,9 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                 f_ = fh_acc.tolist()
                 stats |= {"fh_loss": f_[0] / max(f_[1], 1), "fh_n": int(per_step["fh_m"][use].sum()), **{f"fh_sd_{n_}": x for n_, x in zip(("adv", "hp", "left", "win", "lose"), fh_sd.tolist())},
                           "fh_res_w": round(float(net.fh_res[2].weight.detach().norm()), 5), "fh_res_b": round(float(net.fh_res[2].bias.detach().abs().sum()), 5)}
+            if cfg.model.survival_head and cfg.survival_coef > 0:
+                s_ = surv_acc.tolist()
+                stats |= {"loss_surv_ms": s_[0] / max(s_[2], 1), "loss_surv_floor": s_[1] / max(s_[2], 1), "surv_n": int(per_step["surv_m"][use].sum())}
             if co is not None:
                 c_ = co_acc.tolist()
                 stats |= {"co_hp_loss": c_[0] / max(c_[2], 1), "co_pot_loss": c_[1] / max(c_[2], 1), "co_n": int(per_step["co_m"][use].sum()),

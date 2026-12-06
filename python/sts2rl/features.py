@@ -31,6 +31,11 @@ POOL_OF_ZONE = {Zone.DRAW: 0, Zone.DISCARD: 1, Zone.EXHAUST: 2, Zone.DECK: 3}
 ATTEND = False
 BOSS_REF = 18
 
+# V4-A 교차 주의 메모리(model.ModelConfig.xmem_attn): 주의 밖 토큰(汇总槽 0–4의 카드·유물, 能力·战斗计数, 招式预告)을 단계별 메모리로 내보낸다.
+# XMEM은 collate_ragged의 기본값(PolicyValueNet 생성 시 설정, 교사 생성 전후로 train.build_teacher가 보존). False면 mem_* 는 None이고 배치는 기존과 같다.
+XMEM = False
+MEM_ROLES, MEM_OWNERS, MEM_SUBS = 8, 12, 10     # model.XM_ROLES / XM_OWNERS / XM_SUBS
+
 
 # 动作去重（Action Deduplication，TrainConfig.action_dedup / action_dedup_scope，默认关）：观测上完全分不出的候选（sts2rl.greedy.equivalence_classes，
 # 如手里四张一模一样的打击）只留下标最小的代表候选进候选打分，其余候选不进 cand_mlp、对数几率保持 −inf（概率 0），这样同一个动作只有一个
@@ -249,6 +254,17 @@ class Batch:
     cand_mult: np.ndarray = None
     ca_dense_W: int | None = None
     ca_dense_flat: np.ndarray | None = None
+    # V4-A 메모리(xmem=True일 때만; 아니면 None): 메모리 토큰의 배치 내 기록 번호, 역할(0–4 汇总槽, 5 能力, 6 战斗计数, 7 招式预告),
+    # 소유자 코드(0 없음, 1 플레이어, 2–9 적 생물(站位 0–7), 10 카드, 11 그 밖), 하위 코드(招式 단계 0–3, 战斗计数 하위 유형 4–8, 그 밖 9),
+    # [B, mem_W] 깔개에서의 위치(단계 × mem_W + 단계 내 순번). mem_W = max(1, 단계별 메모리 수의 최댓값)
+    mem_tok: np.ndarray | None = None
+    mem_role: np.ndarray | None = None
+    mem_owner: np.ndarray | None = None
+    mem_sub: np.ndarray | None = None
+    mem_flat: np.ndarray | None = None
+    mem_W: int | None = None
+    mem_off: np.ndarray | None = None
+    mem_dest: np.ndarray | None = None
 
     def to(self, device):
         import torch
@@ -374,13 +390,16 @@ def _add_boss_refs(r: Ragged) -> Ragged:
     return Ragged(h, ti, tf, tp, off, r.cand_ints, r.cand_feats, r.cand_off, r.modes())
 
 
-def collate_ragged(r: Ragged, attend: bool | None = None, dedup: str | None = None, *, dense_candidates: bool = True) -> Batch:
+def collate_ragged(r: Ragged, attend: bool | None = None, dedup: str | None = None, *, dense_candidates: bool = True,
+                   xmem: bool | None = None) -> Batch:
     """全向量化的组批（无逐条 Python 循环）。attend：局外帧扩展注意力（决策记录 262），None 时用 ATTEND（建网时按配置设好）。
-    dedup：动作去重模式（DEDUP_MODES），None 时用 DEDUP（各进程按配置设好）；"off" 时与原来逐位相同。"""
+    dedup：动作去重模式（DEDUP_MODES），None 时用 DEDUP（各进程按配置设好）；"off" 时与原来逐位相同。
+    xmem：V4-A 메모리 토큰(mem_*)을 붙일지, None이면 XMEM. False면 mem_* 는 None(기존 배치와 동일)."""
     if r.header.shape[1] < HEADER_INTS:
         r = dataclasses.replace(r, header=_pad_header(r.header))
     attend = ATTEND if attend is None else attend
     dedup = DEDUP if dedup is None else dedup
+    xmem = XMEM if xmem is None else xmem
     # 去重在补 Boss 记录之前按原始记录算（补的记录在每步末尾、不挂在任何记录上，不影响等价类）
     keep = cand_mult = None
     if dedup != "off":
@@ -456,6 +475,7 @@ def collate_ragged(r: Ragged, attend: bool | None = None, dedup: str | None = No
     orc = np.flatnonzero(role == -6)
     orc_n = np.bincount(step_t[orc], minlength=N)
     otf = r.tok_feats[orc]      # 原值（未压缩）：0 类别、1 先后、2 子类
+    mem = _mem_meta(r, role, step_t, n_tok, N) if xmem else {}
     return Batch(r.tok_ints.astype(np.int64), squash(r.tok_feats).astype(np.float32), pw, pw_dst, mv, mv_dst, pool_tok, pool_dst, pool_cnt,
                  core_idx, core_mask, ci_k.astype(np.int64), squash(cf_k).astype(np.float32), step_c, loc_c,
                  ref(1), ref(2), n_cand > 0, draw, step_t[draw], draw_w, draw_wsum,
@@ -479,7 +499,37 @@ def collate_ragged(r: Ragged, attend: bool | None = None, dedup: str | None = No
                  orc_slot=(np.clip(np.rint(otf[:, 0]), 0, 11) * 4 + np.clip(np.rint(otf[:, 1]), 0, 3)).astype(np.int64),
                  orc_sub=np.clip(np.rint(otf[:, 2]), 0, 31).astype(np.int64),
                  orc_w=(1.0 / np.maximum(orc_n[step_t[orc]], 1)).astype(np.float32), attend=bool(attend), dedup=dedup,
-                 cand_mult=cand_mult, ca_dense_W=dense_width, ca_dense_flat=dense_flat)
+                 cand_mult=cand_mult, ca_dense_W=dense_width, ca_dense_flat=dense_flat, **mem)
+
+
+def _mem_meta(r: Ragged, role: np.ndarray, step_t: np.ndarray, n_tok: np.ndarray, N: int) -> dict:
+    """V4-A 메모리 토큰(Batch.mem_*)을 numpy로 만든다. 메모리 = 汇总槽(0–4)·能力与战斗计数(−2)·招式预告(−3) 역할의 모든 기록.
+    출신 경로(汇总槽 평균, 소유 생물에 가산)는 그대로 두고 이 기록들을 따로 한 번 더 노출할 뿐이다. 특징은 원값(squash 전)을 읽는다."""
+    kind = r.tok_ints[:, 0].astype(np.int64)
+    mt = np.flatnonzero((role >= 0) | (role == -2) | (role == -3))
+    k = kind[mt]
+    mrole = np.where(role[mt] >= 0, role[mt], np.where(k == TokenKind.COMBAT_STAT, 6, np.where(k == TokenKind.MOVE, 7, 5))).astype(np.int64)
+    # 소유자: 本步内下标 → 배치 번호; 생물이면 플레이어 / 적 站位(aux, 0–7), 카드면 10, 그 밖(전역 등) 11, 없으면 0
+    st = step_t[mt]
+    own = r.tok_ints[mt, 3].astype(np.int64)
+    ok = (own >= 0) & (own < n_tok[st])
+    og = np.where(ok, r.tok_off[st] + np.where(ok, own, 0), 0)
+    ok_kind = np.where(ok, kind[og] if len(og) else og, -1)
+    is_player = r.tok_feats[og, 5] > 0.5 if len(og) else np.zeros(0, bool)
+    slot = np.clip(r.tok_ints[og, 4].astype(np.int64), 0, 7) if len(og) else og
+    owner = np.where(~ok, 0, np.where(ok_kind == TokenKind.CREATURE, np.where(is_player, 1, 2 + slot),
+                                       np.where((ok_kind == TokenKind.CARD) | (ok_kind == TokenKind.SELECTED_CARD), 10, 11))).astype(np.int64)
+    f0 = np.rint(r.tok_feats[mt, 0]).astype(np.int64) if len(mt) else np.zeros(0, np.int64)
+    sub = np.where(k == TokenKind.MOVE, np.clip(f0, 0, 3), np.where(k == TokenKind.COMBAT_STAT, 4 + np.clip(f0, 0, 4), 9)).astype(np.int64)
+    cnt = np.bincount(st, minlength=N) if len(mt) else np.zeros(N, np.int64)
+    W = max(1, int(cnt.max(initial=0)))
+    rank = np.arange(len(mt), dtype=np.int64) - (np.cumsum(cnt) - cnt)[st]       # mt는 오름차순 → 단계 번호도 오름차순
+    moff = np.zeros(N + 1, np.int64)
+    moff[1:] = np.cumsum(cnt + 1)                                                # 단계마다 null 키 1개 포함
+    mdest = (moff[st] + 1 + rank).astype(np.int64)                               # 패킹 K·V 버퍼에서의 위치
+    return {"mem_tok": mt.astype(np.int64), "mem_role": mrole, "mem_owner": owner, "mem_sub": sub,
+            "mem_flat": (st * W + rank).astype(np.int64), "mem_W": W,
+            "mem_off": moff, "mem_dest": mdest}
 
 
 def _draw_feats(r: Ragged, step_t: np.ndarray, glob_tok: np.ndarray) -> np.ndarray:

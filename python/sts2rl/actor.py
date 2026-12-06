@@ -37,7 +37,7 @@ from .catalog import Catalog
 from .config import deck_size_ref
 from .curriculum import CombatCurriculum, CurriculumConfig, SnapshotPools
 from .features import Ragged, collate_ragged, deck_view, dedup_mode, dedup_rep, dedup_valid, set_dedup
-from .model import CO_POT_SLOTS, CombatOutcomeHeads, PolicyValueNet, held_potion_ids, load_state, use_tf32
+from .model import CO_POT_SLOTS, CombatOutcomeHeads, PolicyValueNet, held_potion_ids, load_state, unified_packed_meta, use_tf32
 from .replay import describe
 from .room_log import RoomLog
 from .solver_pool import SolverPool
@@ -574,12 +574,14 @@ def infer_phi(net, batch: dict, cfg, device: torch.device) -> tuple[torch.Tensor
     if getattr(cfg, "actor_compile", False):
         forward = getattr(net, "_compiled_actor_phi", None)
         if forward is None:
+            torch.fx.experimental._config.use_duck_shape = False
+            torch._inductor.config.triton.mix_order_reduction = False
             # 원본 모듈에 가중치를 적재하므로 버전이 바뀌어도 같은 함수를 사용한다.
             forward = torch.compile(net.forward_phi, mode="default", dynamic=True)
             net._compiled_actor_phi = forward
         batch = batch.copy()
-        for key, ref in (("width", "width_ref"), ("ca_dense_W", "dense_width_ref")):
-            size = batch.get(key)
+        for key, ref in (("width", "width_ref"), ("ca_dense_W", "dense_width_ref"), ("mem_W", "mem_width_ref"), ("upk_max", "upk_max_ref")):
+            size = batch.pop(key, None) if key != "width" else batch.get(key)
             if size is None:
                 continue
             shape = batch["core_idx"].new_empty((size, 0), dtype=torch.uint8)
@@ -727,6 +729,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
         if version < 0:
             time.sleep(0.2)
     net.to(device)
+    net.fast = bool(getattr(cfg, "actor_fast", False)) and device.type == "cuda"
     if co is not None:
         co["mod"].to(device)
     det_rooms = {r for r in cfg.det_greedy_rooms.split(",") if r}     # 整局里按贪心确定性出手的房间（det），默认空
@@ -1069,7 +1072,12 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
                 # 运气校正的推演帧（config.luck_cv）拼在局面视图之后，同一遍前向得到它们的价值
                 cvo = [b for e in cv_ready for b in e[2]]
                 cvm = np.array([e[0].mode for e in cv_ready for _ in e[2]], dtype=modes.dtype)
-                batch = collate_ragged(Ragged.from_obs(obs + views + cvo, np.concatenate([modes, np.full(len(views), MODE_RUN), cvm])), dedup=dd).to(device)
+                bt = collate_ragged(Ragged.from_obs(obs + views + cvo, np.concatenate([modes, np.full(len(views), MODE_RUN), cvm])), dedup=dd)
+                batch = bt.to(device)
+                if net.fast and net.cfg.unified_cand:
+                    upk = unified_packed_meta(bt.core_idx, bt.core_mask, bt.cand_step)
+                    batch.update({k: (torch.from_numpy(v).to(device, non_blocking=True) if isinstance(v, np.ndarray) else v)
+                                  for k, v in upk.items()})
                 with torch.no_grad():
                     logits, values, z = infer_phi(net, batch, cfg, device)     # actor_bf16：前向 bf16，输出转回 fp32
                     values_cv = values[len(ids) + len(views):].float().cpu().numpy() if cvo else None

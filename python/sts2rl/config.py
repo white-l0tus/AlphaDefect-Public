@@ -118,6 +118,8 @@ class TrainConfig:
     combat_explore_until: int | None = None
     combat_explore_cut: bool = False
     pub_val_coef: float = 0.5
+    # V4-E 생존 곡선 보조 손실 계수(model.survival_head): 마일스톤 BCE 평균 + 사망 층 CE, 결과를 아는 런(train.survival_label)의 단계만. 0이면 끔(헤드가 있어도 손실 없음)
+    survival_coef: float = 0.0
     vf_coef: float = 0.5
     max_grad_norm: float = 1.0
     # 只读价值诊断：独立哈希抽样，不消费训练 RNG，不改 loss/目标/优化器。
@@ -609,6 +611,7 @@ class TrainConfig:
     seed: int = 0
     model: ModelConfig = field(default_factory=ModelConfig)
     actor_compile: bool = False
+    actor_fast: bool = False
     pub_val_hl_coef: float = 0.1
 
     @staticmethod
@@ -619,10 +622,12 @@ class TrainConfig:
         for f in dataclasses.fields(TrainConfig):
             if f.name == "model":
                 continue
-            arg_type = int if f.name == "lr_decay_until" else _parse_bool if f.name in ("action_dedup", "async_prep", "async_prep_proc", "actor_bf16", "actor_compile", "learner_compile") else type(getattr(cfg, f.name))
+            arg_type = int if f.name == "lr_decay_until" else _parse_bool if f.name in ("action_dedup", "async_prep", "async_prep_proc", "actor_bf16", "actor_compile", "actor_fast", "learner_compile") else type(getattr(cfg, f.name))
             p.add_argument("--" + f.name.replace("_", "-"), type=arg_type, default=None)
         for f in dataclasses.fields(ModelConfig):
-            arg_type = _parse_bool if f.name in ("public_value_head", "pub_val_stop_grad", "public_value_hl") else type(getattr(cfg.model, f.name))
+            arg_type = (_parse_bool if f.name in ("public_value_head", "pub_val_stop_grad", "public_value_hl") or isinstance(getattr(cfg.model, f.name), bool)
+                        else (lambda v: tuple(int(x) for x in str(v).split(",") if x.strip())) if isinstance(getattr(cfg.model, f.name), tuple)
+                        else type(getattr(cfg.model, f.name)))
             p.add_argument("--model-" + f.name.replace("_", "-"), type=arg_type, default=None)
         p.add_argument("--public-value-hl", dest="model_public_value_hl", type=_parse_bool, nargs="?", const=True)
         p.add_argument("--engine")
