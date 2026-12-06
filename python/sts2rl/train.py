@@ -82,7 +82,7 @@ def gae(values: np.ndarray, rewards: np.ndarray, gamma: float, lam: float, cut: 
 
 
 # 梯度分解（诊断）：主干 = 编码器与各类嵌入、汇总、绑定网络等策略和价值共用的部分；这些前缀是各个头与只进价值头的特权通道
-_HEAD_PREFIX = ("cand_mlp", "value_mlp", "value_hl", "value_aux", "phi_mlp", "priv_", "fut_", "act_emb", "cand_id_emb", "cand_feat", "none_ref", "cand_v19")
+_HEAD_PREFIX = ("cand_mlp", "value_mlp", "value_hl", "value_aux", "value_pub", "surv_head", "phi_mlp", "fh_", "ca_", "priv_", "fut_", "act_emb", "cand_id_emb", "cand_feat", "none_ref", "cand_v19")
 
 
 def grad_decomp_step(net, terms: dict, acc: dict) -> None:
@@ -2509,7 +2509,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                     logits, v = logits.float(), v.float()
                     dist = torch.distributions.Categorical(logits=logits, validate_args=False)     # 参数校验会同步
                     lp = dist.log_prob(a); ratio = torch.exp(lp - olp)
-                    l_pi = -(W * torch.min(ratio * A, ratio.clamp(1 - cfg.clip, 1 + cfg.clip) * A)).sum() / ((counts.weight * inv) if distributed else W.sum())
+                    l_pi = -(W * torch.min(ratio * A, ratio.clamp(1 - cfg.clip, 1 + cfg.clip) * A)).sum() / ((counts.weight.clamp_min(1e-8) * inv) if distributed else W.sum().clamp_min(1e-8))
                     l_v = F.mse_loss(v, R)
                     l_vt = l_v      # 进损失的价值项；分类价值头打开时换成 (1 − β) × 数值头均方误差 + hl_coef × 交叉熵
                     if cfg.model.value_hl:
