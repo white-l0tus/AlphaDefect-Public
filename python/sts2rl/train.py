@@ -900,6 +900,7 @@ class PreparedBatch:
     cur: dict
     phi_fresh: list
     new_wp: list
+    new_surv: list
     group_c: float
     n_macro_pending: int
     n_group_pending: int
@@ -999,6 +1000,7 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
     cur: dict[str, list[float]] = {}
     phi_fresh = []      # 这一批新到的打分标签：训练打分头之前先打一次分，看它在没见过的局面上的区分能力
     new_wp = []         # 这一批新到的胜率势能样本（主线程按顺序追加进 wp_buf）
+    new_surv = []       # V4-E 생존 곡선 균등 추출 샘플: (Ragged, surv_y[4], surv_cls)
     get_seconds = 0.0
     t_collect = time.time()
     while n_steps < cfg.batch_steps:
@@ -1022,6 +1024,11 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
             new_wp.extend(item["wp"])
         if item.get("phi_label"):
             phi_fresh.append(item["phi_label"])
+        surv_rag = item.pop("surv_ragged", None)
+        if surv_rag is not None and cfg.model.survival_head and cfg.survival_coef > 0:
+            lb_s = survival_label(item)
+            if lb_s is not None:
+                new_surv.append((surv_rag, lb_s[0], lb_s[1]))
         # 版本差为负（回退之后作废时间线上的轨迹，版本号比现在大）也算过旧（决策记录 196）
         item["fresh"] = (version - item["vers"] >= 0) & (version - item["vers"] <= cfg.max_policy_lag)
         if cfg.long_keep_steps and item["len"] >= cfg.long_keep_steps:      # 超长局整份入训，不按过旧丢（用户，2026-11-07）
@@ -1158,12 +1165,6 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
         per_step["aux_m"] = np.concatenate([aux_get(t, "aux_m", bool) for t in trajs]).astype(np.float32) * (~macro)
         per_step["aux_win"] = np.concatenate([aux_get(t, "aux_win", np.float32) for t in trajs])
         per_step["aux_hp"] = np.concatenate([aux_get(t, "aux_hp", np.float32) for t in trajs])
-    if cfg.model.survival_head:      # V4-E 생존 곡선 라벨: 편향 없는 전체 런(deferred macro_defer)만 사용(segment=False 말단 전투 세그먼트의 1–2막 사망 선택 편향 제거)
-        labs = [t.get("surv") if t.get("deferred") else None for t in trajs]
-        per_step["surv_m"] = np.concatenate([np.full(t["len"], lb is not None, np.float32) for t, lb in zip(trajs, labs)])
-        per_step["surv_y"] = np.concatenate([np.broadcast_to(lb[0] if lb is not None else np.zeros(SURV_MILESTONES, np.float32),
-                                                             (t["len"], SURV_MILESTONES)) for t, lb in zip(trajs, labs)]).astype(np.float32)
-        per_step["surv_c"] = np.concatenate([np.full(t["len"], lb[1] if lb is not None else 0, np.int64) for t, lb in zip(trajs, labs)])
     if want_fh:      # 候选未来读数头的标签：旧采集端、局外步没有，按没有标签算
         fh_get = lambda t, k, shape, dt: (t[k] if t.get(k) is not None and len(t[k]) == t["len"] else np.zeros((t["len"],) + shape, dt))
         per_step["fh_m"] = np.concatenate([fh_get(t, "fh_m", (), bool) for t in trajs]).astype(np.float32) * (~macro)
@@ -1188,7 +1189,7 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
     return PreparedBatch(
         version_ref=version_ref, trajs=trajs, ended=ended, run_items=run_items, n_steps=n_steps, dropped=dropped, stale=stale,
         n_deferred=n_deferred, long_kept=long_kept, grp_acc=grp_acc, lag_split=lag_split, rank_lag=rank_lag, cur=cur,
-        phi_fresh=phi_fresh, new_wp=new_wp, group_c=st.group_c, n_macro_pending=len(st.macro_pending), n_group_pending=len(st.group_pending),
+        phi_fresh=phi_fresh, new_wp=new_wp, new_surv=new_surv, group_c=st.group_c, n_macro_pending=len(st.macro_pending), n_group_pending=len(st.group_pending),
         luck=luck, fight_end=fight_end, data=data, actions=actions, old_logp=old_logp, beh_logp=beh_logp, adv=adv, ret=ret, macro=macro,
         fresh=fresh, forced=forced, legacy=legacy, det=det, use=use, adv_n=adv_n, w_pi=w_pi, det_used=det_used, N=N, dec=dec, multi=multi,
         macro_eff=macro_eff, per_step=per_step, health_ev=health_ev, t_collect=t_collect, t_prep=t_prep)
@@ -1806,6 +1807,47 @@ def phi_update(net, opt, items: list[dict], cfg, device):
     return z, y, l_phi, skip
 
 
+def surv_update(net, opt_surv, buf: deque, cfg, device, steps: int = 2, runs_per_step: int = 32) -> dict:
+    """V4-E 생존 곡선 보조 헤드 전용 업데이트(rank 0, g.detach() + 전용 AdamW).
+    완료된 정규 런 전체(1–3막, 전투+비전투 균등 추출)에서만 학습해 세그먼트·지연 선택 편향을 원천 제거한다."""
+    if len(buf) < 8:
+        return {}
+    n_runs = min(len(buf), runs_per_step)
+    ms_sum, fl_sum, total_n, skipped = 0.0, 0.0, 0, 0
+    was_fast = net.fast
+    net.fast = False
+    try:
+        for _ in range(steps):
+            pick = np.random.choice(len(buf), n_runs, replace=False)
+            items = [buf[j] for j in pick]
+            rag = Ragged.concat([x[0] for x in items])
+            vb = collate_ragged(rag).to(device)
+            sy = torch.tensor(np.concatenate([np.broadcast_to(x[1], (len(x[0]), SURV_MILESTONES)) for x in items]).copy(),
+                              dtype=torch.float32, device=device)
+            sc = torch.tensor(np.concatenate([np.full(len(x[0]), x[2], np.int64) for x in items]),
+                              dtype=torch.long, device=device)
+            with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=cfg.learner_bf16 and device.type == "cuda"):
+                g = net.forward_all(vb)[3]["g"]
+            so = net.surv_head(g.detach().float())
+            l_sb = F.binary_cross_entropy_with_logits(so[:, :SURV_MILESTONES], sy)
+            l_sc = F.cross_entropy(so[:, SURV_MILESTONES:], sc)
+            opt_surv.zero_grad(set_to_none=True)
+            (l_sb + l_sc).backward()
+            bad = guarded_step(net.surv_head, opt_surv, cfg.max_grad_norm)
+            skip = int(guarded_step.last_bad_host if guarded_step.last_bad_host is not None else bad.item())
+            skipped += skip
+            if not skip:
+                ms_sum += float(l_sb.detach())
+                fl_sum += float(l_sc.detach())
+                total_n += len(rag)
+    finally:
+        net.fast = was_fast
+    if total_n == 0:
+        return {}
+    ok = max(steps - skipped, 1)
+    return {"loss_surv_ms": ms_sum / ok, "loss_surv_floor": fl_sum / ok, "surv_n": total_n, "surv_buf": len(buf)}
+
+
 @torch.no_grad()
 def phi_holdout(net, items: list[dict], device) -> list[list]:
     """新到的打分标签在进入训练之前的成绩，按幕：[样本数, 平方误差和, 实际成绩和, 实际成绩平方和, 打赢局的预测分档计数, 打输局的预测分档计数]。
@@ -2258,6 +2300,9 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
         label_stats = LabelStats(cfg.run_dir)
         distill = DistillBuffer(cfg) if cfg.distill_on else None
         phi_buf: deque = deque(maxlen=cfg.phi_buffer)      # 牌组打分的标签：(局面视图, 幕, 成绩)
+        surv_buf: deque = deque(maxlen=512)                # V4-E 생존 곡선 균등 런 샘플 버퍼: 최근 512개 완료 정규 런
+        opt_surv = (torch.optim.AdamW(net.surv_head.parameters(), lr=3e-4, weight_decay=0.0)
+                    if (cfg.model.survival_head and cfg.survival_coef > 0) else None)
         ppg_buf: list = []              # 阶段式策略梯度（决策记录 266）存下的最近几版局面
         # 收集 + 组批独占的跨批状态（macro_pending、group_pending、group_c、got_any，见 PrepState）：async_prep 时只有组批线程碰它
         prep_state = PrepState()
@@ -2314,6 +2359,8 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                         else:
                             wp_buf[wp_pos] = r; wp_pos = (wp_pos + 1) % cfg.wp_buffer
                 phi_buf.extend(B.phi_fresh)
+                if B.new_surv:
+                    surv_buf.extend(B.new_surv)
                 trajs, ended, run_items, dropped, stale, n_deferred, long_kept = B.trajs, B.ended, B.run_items, B.dropped, B.stale, B.n_deferred, B.long_kept
                 grp_acc, lag_split, rank_lag, cur, phi_fresh, luck, fight_end = B.grp_acc, B.lag_split, B.rank_lag, B.cur, B.phi_fresh, B.luck, B.fight_end
                 data, actions, beh_logp, adv, ret = B.data, B.actions, B.beh_logp, B.adv, B.ret
@@ -2369,7 +2416,6 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
             epochs_done = 0; timing = {}
             co_acc = torch.zeros(4, device=device)    # 结果头：血量交叉熵之和、药水交叉熵之和、训了的小批数、药水标签数
             fh_acc = torch.zeros(2, device=device)    # 未来读数头：归一化均方误差之和、有标签的小批数
-            surv_acc = torch.zeros(3, device=device)  # V4-E 생존 곡선: 마일스톤 BCE 합, 사망 층 CE 합, 라벨 있는 소배치 수
             rcy_acc = torch.zeros(3, device=device)   # 回灌（第 26 条）：第二遍对第一遍的 KL 之和、首选相同的比例之和、小批数
             hl_beta_cur = float(net.hl_beta) if cfg.model.value_hl else 0.0
             # 分类头交叉熵的系数（决策记录 261 补记四）：hl_coef_from 给出时从那一版起用 hl_coef_ramp 版从 0 线性升到 hl_coef；
@@ -2495,16 +2541,6 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                         l_aw = (F.binary_cross_entropy_with_logits(ao[:, 0], b["aux_win"], reduction="none") * am).sum() / na
                         l_ah = (((ao[:, 1] - b["aux_hp"]) ** 2) * am).sum() / na
                         loss = loss + cfg.aux_coef * (l_aw + cfg.aux_hp_w * l_ah)
-                    if cfg.model.survival_head and cfg.survival_coef > 0:    # V4-E 생존 곡선 보조 손실(BCE 4 + 사망 층 CE), 결과를 아는 런의 단계 평균
-                        sm_ = b["surv_m"]
-                        surv_n = ddp.total(sm_.sum()) if distributed else sm_.sum()     # 전 랭크 라벨 행 수(BatchCounts는 그대로 둠)
-                        ns_ = surv_n.clamp_min(1) * inv
-                        so_ = ex["surv"].float()
-                        l_sb = (F.binary_cross_entropy_with_logits(so_[:, :SURV_MILESTONES], b["surv_y"], reduction="none").mean(1) * sm_).sum() / ns_
-                        l_sc = (F.cross_entropy(so_[:, SURV_MILESTONES:], b["surv_c"], reduction="none") * sm_).sum() / ns_
-                        loss = loss + cfg.survival_coef * (l_sb + l_sc)
-                        has_s = (surv_n > 0).float()
-                        surv_acc += torch.stack([l_sb.detach() * has_s, l_sc.detach() * has_s, has_s * sample_count])
                     if fh_opt is not None:      # 候选未来读数头：真实所选候选的读数，均方误差按各维滑动标准差归一（愚者决策记录第 25 条）
                         fm_ = b["fh_m"]
                         rows = (chosen_cand_rows(b["cand_step"], a, logits.shape[0]) if b.get("dedup", "off") == "off"
@@ -2643,7 +2679,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                 if epoch_kl / max(epoch_nb, 1) > 1.5 * cfg.target_kl:
                     break
             if distributed:
-                for metric in (acc, acc2, acc3, fh_acc, rcy_acc, surv_acc):
+                for metric in (acc, acc2, acc3, fh_acc, rcy_acc):
                     ddp.dist.all_reduce(metric)
                     metric.mul_(inv)
                 if cfg.model.public_value_head:
@@ -2701,9 +2737,6 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                 f_ = fh_acc.tolist()
                 stats |= {"fh_loss": f_[0] / max(f_[1], 1), "fh_n": int(per_step["fh_m"][use].sum()), **{f"fh_sd_{n_}": x for n_, x in zip(("adv", "hp", "left", "win", "lose"), fh_sd.tolist())},
                           "fh_res_w": round(float(net.fh_res[2].weight.detach().norm()), 5), "fh_res_b": round(float(net.fh_res[2].bias.detach().abs().sum()), 5)}
-            if cfg.model.survival_head and cfg.survival_coef > 0:
-                s_ = surv_acc.tolist()
-                stats |= {"loss_surv_ms": s_[0] / max(s_[2], 1), "loss_surv_floor": s_[1] / max(s_[2], 1), "surv_n": int(per_step["surv_m"][use].sum())}
             if co is not None:
                 c_ = co_acc.tolist()
                 stats |= {"co_hp_loss": c_[0] / max(c_[2], 1), "co_pot_loss": c_[1] / max(c_[2], 1), "co_n": int(per_step["co_m"][use].sum()),
@@ -2771,6 +2804,12 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                                        np.array([r[3] for r in rows], np.float32), device)
                     wp_steps += 1; wp_loss = l if wp_loss is None else 0.98 * wp_loss + 0.02 * l
                 wp_rounds += 1
+            # ---- V4-E 생존 곡선 보조 헤드: 완료된 정규 런 전체 균등 샘플로 rank 0 전용 업데이트
+            surv_stats = {}
+            if opt_surv is not None and len(surv_buf) >= 8:
+                surv_stats = surv_update(net, opt_surv, surv_buf, cfg, device)
+                if surv_stats:
+                    stats |= surv_stats
             # ---- 搜索蒸馏：收新标签（先记一致率），再抽一批训练一步
             distill_stats = {}
             if distill is not None:
@@ -2806,8 +2845,9 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
             sync_start = time.perf_counter()
             if distributed:
                 phi_changed = "phi_skipped" in phi_stats
+                surv_changed = bool(surv_stats)
                 full = bool(ppg_stats or distill is not None or (phi_changed and opt_phi is None))
-                ddp.side_updates(pipe, rank, net, opt, muon, device, full, phi_changed)
+                ddp.side_updates(pipe, rank, net, opt, muon, device, full, phi_changed, surv_changed)
             sync_seconds = time.perf_counter() - sync_start
             if ema is not None:
                 with torch.no_grad():

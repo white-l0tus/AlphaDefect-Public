@@ -1427,8 +1427,11 @@ def combat_aux_labels(obs: list, after) -> tuple[np.ndarray, np.ndarray, np.ndar
             j += 1
         nxt = obs[j + 1] if j + 1 < n else after
         if nxt is not None and not getattr(nxt, "stuck", False) and getattr(nxt, "hp", None) is not None:
-            lost = bool(getattr(nxt, "done", False)) and not bool(getattr(nxt, "victory", False))
-            end = 0 if lost else int(nxt.hp)
+            done = bool(getattr(nxt, "done", False))
+            vic = bool(getattr(nxt, "victory", False))
+            lost = done and not vic
+            # 승리(3막 2보스 격파) 시 엔진 종국 프레임의 hp는 연출상 0이므로 전투 마지막 결정 프레임의 hp를 사용
+            end = 0 if lost else (int(obs[j].hp) if done and vic else int(nxt.hp))
             for k in range(i, j + 1):
                 m[k] = True; win[k] = 0.0 if lost else 1.0
                 hp[k] = float(np.clip((int(obs[k].hp) - end) / max(int(obs[k].max_hp), 1), -1.0, 1.0))
@@ -1475,8 +1478,10 @@ def future_labels(obs: list, values, rewards, boot: float, after, H: int) -> tup
             j += 1
         nxt = obs[j + 1] if j + 1 < n else after
         if nxt is not None and not getattr(nxt, "stuck", False) and getattr(nxt, "hp", None) is not None:
-            lost = bool(getattr(nxt, "done", False)) and not bool(getattr(nxt, "victory", False))
-            v_end = 0.0 if bool(getattr(nxt, "done", False)) else (float(values[j + 1]) if j + 1 < n else float(boot))
+            done = bool(getattr(nxt, "done", False))
+            vic = bool(getattr(nxt, "victory", False))
+            lost = done and not vic
+            v_end = 0.0 if done else (float(values[j + 1]) if j + 1 < n else float(boot))
             for k in range(i, j + 1):
                 if left[k] is None:
                     left[k] = _enemy_left(obs[k])
@@ -1488,7 +1493,7 @@ def future_labels(obs: list, values, rewards, boot: float, after, H: int) -> tup
                     y[t] = (cum[e + 1] - cum[t] + float(values[e + 1]) - float(values[t]), (int(o2.hp) - int(obs[t].hp)) / mx,
                             left[e + 1] - left[t], 0.0, 0.0)
                 else:
-                    hp_end = 0 if lost else int(nxt.hp)
+                    hp_end = 0 if lost else (int(obs[j].hp) if done and vic else int(nxt.hp))
                     l_end = left[j] if lost else 0.0
                     y[t] = (cum[j + 1] - cum[t] + v_end - float(values[t]), (hp_end - int(obs[t].hp)) / mx, l_end - left[t],
                             0.0 if lost else 1.0, 1.0 if lost else 0.0)
@@ -1520,10 +1525,13 @@ def co_labels(obs: list, after) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.
         while j + 1 < n and h(obs[j + 1], 11) and (h(obs[j + 1], 7), h(obs[j + 1], 23)) == key:
             j += 1
         nxt = obs[j + 1] if j + 1 < n else after
+        done = bool(getattr(nxt, "done", False)) if nxt is not None else False
+        vic = bool(getattr(nxt, "victory", False)) if nxt is not None else False
         if (nxt is not None and not getattr(nxt, "stuck", False) and getattr(nxt, "hp", None) is not None
-                and not (bool(getattr(nxt, "done", False)) and not bool(getattr(nxt, "victory", False)))):
+                and not (done and not vic)):
             m[i] = True
-            hp[i] = float(np.clip(int(nxt.hp) / max(int(obs[i].max_hp), 1), 0.0, 1.0))
+            end_hp = int(obs[j].hp) if done and vic else int(nxt.hp)
+            hp[i] = float(np.clip(end_hp / max(int(obs[i].max_hp), 1), 0.0, 1.0))
             vid[i] = held_potion_ids(obs[i])
             if not bool(getattr(nxt, "done", False)) and getattr(nxt, "tok_ints", None) is not None:
                 end = Counter(int(x) for x in held_potion_ids(nxt) if x > 0)
@@ -1645,8 +1653,15 @@ def _finish(cfg, t: Trajectory, final, out_queue, rank: int) -> bool:
                            else cfg.phi_dmg_weight * ((t.stage2 is not None)
                                                       + (boss_score(t, False, 1.0, first=t.stage2 or 0) if (t.stage2 or 0) < len(t.obs) else 0.0)) / 2),
                      "probe": bool(t.spec.get("probe"))}
+    surv_ragged = None
+    if t.mode == MODE_RUN and not final.stuck and not t.spec.get("start_act") and cfg.model.survival_head and cfg.survival_coef > 0:
+        # V4-E 생존 곡선: 완료된 정규 런 전체(1–3막, 전투+비전투)에서 균등 무작위 최대 24프레임 추출(선택·지연 편향 제거)
+        k_s = min(len(t.obs), 24)
+        idx_s = np.sort(np.random.choice(len(t.obs), k_s, replace=False))
+        surv_ragged = Ragged.from_obs([t.obs[i] for i in idx_s], np.full(k_s, MODE_RUN))
     _put(out_queue, ("traj", rank, {
         **_steps(t, 0.0, final),
+        "surv_ragged": surv_ragged,
         "shaped": t.shaped, "phi_label": phi_label, "hp_shaped": t.hp_shaped, "choices": dict(t.choices),
         "pot_wasted": t.pot_wasted, "deck_shaped": t.deck_shaped,
         "dmg_shaped": t.dmg_shaped, "pot_cost": t.pot_cost, "skip_cost": t.skip_cost, "relic_shaped": t.relic_shaped,

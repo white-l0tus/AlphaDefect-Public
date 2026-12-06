@@ -223,12 +223,12 @@ def share_batch(batch):
     return meta
 
 
-def side_updates(pipe, rank, net, opt, muon, device, full=False, phi=False):
-    """Only non-PPO writes require copying optimizer state. Detached phi has its own Adam."""
+def side_updates(pipe, rank, net, opt, muon, device, full=False, phi=False, surv=False):
+    """Only non-PPO writes require copying optimizer state. Detached phi/surv have their own Adam."""
     if rank == 0:
-        pipe.send((full, phi))
+        pipe.send((full, phi, surv))
     else:
-        full, phi = pipe.recv()
+        full, phi, surv = pipe.recv()
     if full:
         if rank == 0:
             buf = io.BytesIO()
@@ -243,6 +243,9 @@ def side_updates(pipe, rank, net, opt, muon, device, full=False, phi=False):
                 muon.load_state_dict(momentum)
     if full or phi:
         for p in (net if full else net.phi_mlp).parameters():
+            dist.broadcast(p.detach(), 0)
+    if surv and not full:
+        for p in net.surv_head.parameters():
             dist.broadcast(p.detach(), 0)
     if net.cfg.value_hl:
         dist.broadcast(net.hl_beta, 0)
