@@ -65,6 +65,7 @@ from .prep_worker import (  # noqa: F401
 from .ppo_step import chosen_cand_rows, future_label_stats, hl_consts, hl_target, update_future_scale  # noqa: F401
 from .train_stats import _HEAD_PREFIX, _health_groups, grad_decomp_report, grad_decomp_step, macro_diag  # noqa: F401
 from .aux_phases import PHI_BINS, phi_holdout, phi_update, ppg_aux_phase, surv_update  # noqa: F401
+from .optim_setup import SWITCH_GROUPS, align_opt_groups, switch_groups_of  # noqa: F401
 
 # 检查点开始记录词表大小（vocab_n）之前，词表都是 v0.107.1 的 1,873 项
 VOCAB_N_LEGACY = 1873
@@ -136,20 +137,6 @@ def save_checkpoint(path: Path, net, opt, cfg, version: int, progress: float, to
     os.replace(tmp, path)
 
 
-# 排在最后的几组可开关的参数：（组名, ModelConfig 的开关），顺序即参数组的顺序（train 里 groups 的末尾几组）
-SWITCH_GROUPS = (("fut", "future_content"), ("hl", "value_hl"), ("aux", "combat_aux"), ("att", "macro_attend"), ("orc", "oracle"),
-                 ("v26", "obs_v26"), ("v27", "obs_v27"), ("rcy", "recycle"), ("v29", "obs_v29"), ("ca", "cand_attn"),
-                 ("uc", "unified_cand"), ("xm", "xmem_attn"), ("ts", "typed_stem"), ("surv", "survival_head"))
-
-
-def switch_groups_of(model_cfg: dict) -> list[str]:
-    """模型配置（字典）里打开了的可开关参数组名，按组的顺序。"""
-    groups = [n for n, k in SWITCH_GROUPS if model_cfg.get(k)]
-    if all(model_cfg.get(k) for k in ("public_value_head", "value_hl", "public_value_hl")):
-        groups.append("pub_hl")
-    return groups
-
-
 def load_resume_weights(net, blob):
     if hasattr(net, "value_pub_hl"):
         old = blob["config"]["model"]
@@ -161,38 +148,6 @@ def load_resume_weights(net, blob):
             raise RuntimeError(f"체크포인트 불일치: missing={missing}, unexpected={unexpected}")
     else:
         load_state(net, blob["state"], blob.get("content_names"))
-
-
-def align_opt_groups(sd: dict, old_x: list[str], new_x: list[str], sizes: list[int], fresh: dict | None = None, tag: str = "") -> dict:
-    """优化器状态字典（Adam 或免调度 Adam）按现在的参数组对齐：检查点与现在可开关组（SWITCH_GROUPS）的开关不同时，按名字把检查点的组
-    对到现在的组上，关掉的组连同状态去掉，参数编号按新顺序重排；新开的组从零开始（没有状态，组的超参数抄第 0 组，再用 fresh 覆盖，
-    免调度时是这一组自己的步数与平均权重）。sizes 为现在各组的参数个数。原有参数的状态（矩、步数、z）一律原样保留。"""
-    nb = len(sd["param_groups"]) - len(old_x)
-    if old_x != new_x and nb == len(sizes) - len(new_x):
-        names = [f"b{i}" for i in range(nb)] + old_x
-        byname = dict(zip(names, sd["param_groups"]))
-        pgs, state, nid = [], {}, 0
-        for n in [f"b{i}" for i in range(nb)] + [x for x in new_x if x in byname]:
-            g = dict(byname[n]); ids = []
-            for pid in g["params"]:
-                if pid in sd["state"]:
-                    state[nid] = sd["state"][pid]
-                ids.append(nid); nid += 1
-            g["params"] = ids; pgs.append(g)
-        sd = {"state": state, "param_groups": pgs}
-        print(f"{tag or '优化器'}：可开关参数组 {old_x} → {new_x}，状态按名字对齐（去掉 {[x for x in old_x if x not in new_x]}）", flush=True)
-        # 新开的组若排在保留的组之前，要等补组后按新顺序排：只有 new_x 里新开的都排在保留的之后时才能直接补在末尾
-        kept = [x for x in new_x if x in byname]
-        if new_x[:len(kept)] != kept:
-            raise SystemExit(f"可开关参数组的新顺序 {new_x} 不能在保留的 {kept} 之后直接补齐，需要手工迁移优化器状态")
-    else:
-        sd = {"state": dict(sd["state"]), "param_groups": [dict(g) for g in sd["param_groups"]]}
-    while len(sd["param_groups"]) < len(sizes):
-        g = dict(sd["param_groups"][0]); n0 = sum(len(x["params"]) for x in sd["param_groups"])
-        g["params"] = list(range(n0, n0 + sizes[len(sd["param_groups"])]))
-        g.update(fresh or {})
-        sd["param_groups"].append(g)
-    return sd
 
 
 def params_finite(net) -> bool:
