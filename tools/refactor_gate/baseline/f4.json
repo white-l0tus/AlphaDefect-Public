@@ -1,0 +1,132 @@
+{
+ "tool": "refactor_gate.replay.cross/1",
+ "host": {
+  "cpu": "AMD EPYC 7B13",
+  "vendor": "AuthenticAMD",
+  "family": "25",
+  "model": "1",
+  "isa": "AVX2",
+  "torch": "2.15.0+cpu",
+  "numpy": "2.5.5",
+  "python": "3.12.3",
+  "env": {},
+  "key": "9416a5d975beac08"
+ },
+ "items_content_digest": "4c3628444516af5c172c0cd3b3ab9a26bcc99930e4b4bc331a9702c00eba370d",
+ "config": {
+  "path": "tools/refactor_gate/baseline/run10_v4a_config.json",
+  "sha256": "ec636595d651ea1c611c4c7c6e050a2ed385cd979f1b67f0e879291b8b7375a9",
+  "source": "/home/bluearan/sts2/experiments/fool114/run10_v4a_config.json",
+  "source_sha256": "ec636595d651ea1c611c4c7c6e050a2ed385cd979f1b67f0e879291b8b7375a9",
+  "same_as_source": true
+ },
+ "ref_root": "/home/bluearan/wt/core_w0_close",
+ "root": "/home/bluearan/wt/core_w0_close",
+ "k_versions": 2,
+ "seconds": 70.3,
+ "cases": {
+  "V-A|cpu": {
+   "pairs": {
+    "ref>ref": {
+     "ckpt_content": "ac9fd2651ef8b19aa9e67e509a64e347644f06005c38084f23f845d312c47acc",
+     "log": "eae201c33190b554624269f057331d1ef64f822b094e4a2ae5a5c24666080035",
+     "seconds": 30.5,
+     "nan_skipped": [
+      0,
+      0,
+      0,
+      0
+     ]
+    },
+    "ref>cand": {
+     "ckpt_content": "ac9fd2651ef8b19aa9e67e509a64e347644f06005c38084f23f845d312c47acc",
+     "log": "eae201c33190b554624269f057331d1ef64f822b094e4a2ae5a5c24666080035",
+     "seconds": 30.3,
+     "nan_skipped": [
+      0,
+      0,
+      0,
+      0
+     ]
+    },
+    "cand>ref": {
+     "ckpt_content": "ac9fd2651ef8b19aa9e67e509a64e347644f06005c38084f23f845d312c47acc",
+     "log": "eae201c33190b554624269f057331d1ef64f822b094e4a2ae5a5c24666080035",
+     "seconds": 30.0,
+     "nan_skipped": [
+      0,
+      0,
+      0,
+      0
+     ]
+    },
+    "cand>cand": {
+     "ckpt_content": "ac9fd2651ef8b19aa9e67e509a64e347644f06005c38084f23f845d312c47acc",
+     "log": "eae201c33190b554624269f057331d1ef64f822b094e4a2ae5a5c24666080035",
+     "seconds": 30.1,
+     "nan_skipped": [
+      0,
+      0,
+      0,
+      0
+     ]
+    }
+   },
+   "identical": true,
+   "ckpt_content": "ac9fd2651ef8b19aa9e67e509a64e347644f06005c38084f23f845d312c47acc",
+   "log": "eae201c33190b554624269f057331d1ef64f822b094e4a2ae5a5c24666080035"
+  },
+  "V-A|cpu,cpu,cpu": {
+   "pairs": {
+    "ref>ref": {
+     "ckpt_content": "49ed60929fd2f11f6c9e286a1a0791457785113298da608bbd803daff62e310c",
+     "log": "98e990274c68d1042fdb30aaae51f408f41fa157cc7e88029bb8b97e6e4014b5",
+     "seconds": 39.0,
+     "nan_skipped": [
+      0,
+      0,
+      0,
+      0
+     ]
+    },
+    "ref>cand": {
+     "ckpt_content": "49ed60929fd2f11f6c9e286a1a0791457785113298da608bbd803daff62e310c",
+     "log": "98e990274c68d1042fdb30aaae51f408f41fa157cc7e88029bb8b97e6e4014b5",
+     "seconds": 39.8,
+     "nan_skipped": [
+      0,
+      0,
+      0,
+      0
+     ]
+    },
+    "cand>ref": {
+     "ckpt_content": "49ed60929fd2f11f6c9e286a1a0791457785113298da608bbd803daff62e310c",
+     "log": "98e990274c68d1042fdb30aaae51f408f41fa157cc7e88029bb8b97e6e4014b5",
+     "seconds": 38.9,
+     "nan_skipped": [
+      0,
+      0,
+      0,
+      0
+     ]
+    },
+    "cand>cand": {
+     "ckpt_content": "49ed60929fd2f11f6c9e286a1a0791457785113298da608bbd803daff62e310c",
+     "log": "98e990274c68d1042fdb30aaae51f408f41fa157cc7e88029bb8b97e6e4014b5",
+     "seconds": 38.6,
+     "nan_skipped": [
+      0,
+      0,
+      0,
+      0
+     ]
+    }
+   },
+   "identical": true,
+   "ckpt_content": "49ed60929fd2f11f6c9e286a1a0791457785113298da608bbd803daff62e310c",
+   "log": "98e990274c68d1042fdb30aaae51f408f41fa157cc7e88029bb8b97e6e4014b5"
+  }
+ },
+ "ok": true
+}

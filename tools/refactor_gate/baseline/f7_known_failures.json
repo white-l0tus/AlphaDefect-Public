@@ -1,0 +1,52 @@
+{
+ "tool": "refactor_gate.f7/1",
+ "doc": "F7 (design §6.1): python/tests failures that already occur on the baseline tree in the sts2-builder CPU-only environment. A candidate passes F7 when its failure set (minus `flaky`) equals `known_failures` and nothing new fails. Measured 2026-12-07 on sts2-builder c2d-standard-16 (AMD EPYC 7B13, 16 vCPU), /home/bluearan/fable_opt_test/.venv (Python 3.12.3, torch 2.15.0+cpu, pytest-xdist 3.8.0), worktree feat/sts2rl-core-w0-close, STS2_HEADLESS_DLL / STS2_BIN_DIR / STS2_RUST_BIN set, OMP_NUM_THREADS=1.",
+ "command": {
+  "fast": "cd python && python -m pytest tests -n 12 -m \"not slow\" -q -p no:cacheprovider",
+  "full": "cd python && python -m pytest tests -n 12 -q -p no:cacheprovider"
+ },
+ "known_failures": {
+  "tests/test_actor_cg.py::test_parity[False-False-cpu]": "B-6: PolicyValueNet.forward_actor is not in the repository (pod-only actor_cg path)",
+  "tests/test_actor_cg.py::test_parity[False-True-cpu]": "B-6: PolicyValueNet.forward_actor missing",
+  "tests/test_actor_cg.py::test_parity[True-True-cpu]": "B-6: CUDAGraphActorRunner on CPU (RuntimeError: cannot reshape tensor of 0 elements)",
+  "tests/test_actor_cg.py::test_actor_entrypoint_dedup_and_heads": "B-6: --actor-cudagraph is not a TrainConfig flag (SystemExit 2)",
+  "tests/test_actor_cg.py::test_memory_overflow_preserves_full_batch": "B-6: PolicyValueNet.forward_actor missing",
+  "tests/test_run9_v3.py::test_onnx": "environment: onnxruntime is not installed in the test venv (experiments/advisor/check_framenet.py)"
+ },
+ "flaky": {
+  "tests/test_cand_attn.py::test_bucket_parity_forward_all[False-all]": "order-dependent tolerance miss (grad diff 1.16e-05 > 1e-05) when the whole file runs serially; passes alone and under -n 12; same on a743fdb",
+  "tests/test_cand_attn.py::test_bucket_parity_forward_all[True-all]": "same as [False-all]",
+  "tests/test_async_prep.py::test_real_engine_smoke_proc": "-n 12 only: its /dev/shm leak check globs sts2prep_* blocks that belong to other xdist workers",
+  "tests/test_v4_a1_arch.py::test_rust_ddp_a1_teacher_survival[cpu]": "-n 12 full run only: needs a finished Rust-engine run inside 2 versions for loss_surv_ms; load-sensitive"
+ },
+ "slow_marker": {
+  "registered_in": "python/pytest.ini",
+  "functions": [
+   "tests/test_unified_cand.py::test_compile_dynamic_smoke",
+   "tests/test_unified_cand.py::test_forward_all_compiles_split",
+   "tests/test_unified_cand.py::test_packed_forward_dynamic_bucket_layout",
+   "tests/test_unified_cand.py::test_run8_packed_compile_stability",
+   "tests/test_cand_attn.py::test_compile_dynamic_bucketed_forward_all",
+   "tests/test_cand_attn.py::test_compile_dynamic",
+   "tests/test_cand_attn.py::test_compile_forward_all_tail_shapes_no_recompile",
+   "tests/test_cand_attn.py::test_compile_dynamic_bucketed_direct",
+   "tests/test_cand_attn.py::test_compile_tail_shapes_no_recompile",
+   "tests/test_v4_a1_arch.py::test_compile_cpu_padded_a1",
+   "tests/test_muon_opt.py::test_muon_real_scale_parity",
+   "tests/test_run9_v3.py::test_compile_run9_width",
+   "tests/test_actor_compile.py::test_dynamic_actor",
+   "tests/test_muon_merge.py::test_muon_merge_bitwise[real=True]"
+  ],
+  "serial_seconds": 1755
+ },
+ "timing_seconds": {
+  "fast_n12_not_slow": 131.4,
+  "full_n12": 511.2,
+  "full_serial_perf_probe": 2216.6,
+  "full_xdist_perf_probe": 907.1
+ },
+ "counts": {
+  "fast_n12_not_slow": {"passed": 876, "failed": 8, "skipped": 25, "note": "8 = 6 known + test_refactor_gate::test_f6_replay_matches_baseline (stale v1 baseline before this commit) + flaky test_real_engine_smoke_proc"},
+  "full_n12": {"passed": 893, "failed": 8, "skipped": 29, "note": "8 = 6 known + stale test_f6_replay_matches_baseline + flaky test_rust_ddp_a1_teacher_survival[cpu]"}
+ }
+}
