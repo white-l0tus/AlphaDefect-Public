@@ -85,6 +85,13 @@ def prod_model() -> dict:
     return dict(run10_config()["model"])
 
 
+# Module-level cells the code mutates at run time (design §2.5): list / set cells, re-bound flags and timers. Their identity is
+# their type, not their current value — otherwise a fingerprint taken in a warm process (a pytest worker that already built a
+# CaTail flips _CA_EAGER to [True]) differs from a fresh one. Constant containers (_NEW_HEADS, EXPLORE_KINDS, ...) keep value digests.
+RUNTIME_STATE = frozenset({"_GC2", "_gc2_start", "_REMAP_SEEN", "_CA_EAGER", "_CA_EAGER_LOCK", "_weights_mtime", "_DEDUP_MODE",
+                           "_cur_version", "_FH_LABELS", "_CO_LABELS", "_STOP", "_pipe_seq"})
+
+
 # ---------------------------------------------------------------- code identity helpers (shared by F0-a / F0-e)
 
 def code_fp(co: types.CodeType) -> str:
@@ -144,7 +151,7 @@ def ident(obj) -> str:
 def resolve(fn, name: str) -> str:
     g = fn.__globals__
     if name in g:
-        return ident(g[name])
+        return f"state:{type(g[name]).__name__}" if name in RUNTIME_STATE else ident(g[name])
     if hasattr(builtins, name):
         return ident(getattr(builtins, name))
     return "MISSING"
@@ -309,7 +316,8 @@ def f0c() -> dict:
 
 def namespace(modname: str) -> dict[str, str]:
     mod = importlib.import_module(modname)
-    return {k: ident(v) for k, v in sorted(vars(mod).items()) if not (k.startswith("__") and k.endswith("__"))}
+    return {k: (f"state:{type(v).__name__}" if k in RUNTIME_STATE else ident(v))
+            for k, v in sorted(vars(mod).items()) if not (k.startswith("__") and k.endswith("__"))}
 
 
 def sts2rl_modules(root: Path) -> list[str]:

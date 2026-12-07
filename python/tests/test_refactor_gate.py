@@ -131,6 +131,18 @@ def test_frozen_constants_are_exactly_what_frozen_code_reads():
     assert {"N_POOLS", "UNK_ID"} <= set(read) and not {"CA_BUCKETS", "CA_BUCKETS_NOCROSS"} & set(read)
 
 
+def test_f0a_ignores_runtime_state_of_mutable_cells():
+    """A warm process (CaTail already built → _CA_EAGER == [True]) must fingerprint like a fresh one."""
+    import sts2rl.model as M
+    before = FP.f0a()["extras"]
+    old = list(M._CA_EAGER)
+    try:
+        M._CA_EAGER[0] = not M._CA_EAGER[0]
+        assert FP.f0a()["extras"] == before
+    finally:
+        M._CA_EAGER[:] = old
+
+
 def test_prod_model_matches_design_b3_counts():
     rec = FP.net_record(dict(FP.model_grid())["prod"])
     assert (len(rec["params"]), len(rec["buffers"]), rec["n_state"]) == (296, 8, 297)
