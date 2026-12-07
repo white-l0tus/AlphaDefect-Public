@@ -128,7 +128,7 @@ _pipe_seq = 0
 #   torch 난수  manual_seed → 학생 망(build_net) → 교사 망(load_teacher) → 승률 망 → 결과 헤드(build_side_models, rank 0)
 #   DDP 집합   (교사가 있으면 barrier, load_teacher) → check_layout → broadcast_module(net) → broadcast_module(teacher)  (main)
 #   옵티마이저 Adam·opt_phi(build_adam) → SF-Adam·Muon(finish_optimizers) → wp_opt·co_opt(build_side_models) → fh_opt(restore_fh_opt)
-#             → opt_surv(rank 0, start_runtime 뒤) → 시작 단언(verify_ownership)
+#             → opt_surv(rank 0, start_runtime 안의 옛 자리: 생존 버퍼 뒤, t_last·조립 파이프라인 앞) → 시작 단언(verify_ownership)
 # 학습 루프가 다시 대입하는 스칼라·버퍼와 클로저(shaping, wp_coef, wp_state, pub_extra, ck_extra, terminate)는 main() 의 지역에 남는다.
 # start_runtime 과 build_side_models 는 이 모듈에 둔다: 테스트·게이트가 sts2rl.train 의 run_actor / collect_and_prep / start_sampler 를
 # 바꿔 끼우고(이 모듈 전역으로 해석돼야 한다), wp_opt·co_opt 생성 위치는 test_optim_ownership 의 정적 허용 목록(train.py)이다.
@@ -294,6 +294,7 @@ class Runtime(NamedTuple):
     distill: object
     phi_buf: deque
     surv_buf: deque
+    opt_surv: object
     ppg_buf: list
     t_last: float
     steps_since: int
@@ -302,9 +303,11 @@ class Runtime(NamedTuple):
     prep_pipe: object
 
 
-def start_runtime(cfg, run_dir: Path, weights_path: Path, version: int, dd: str, *, want_wp: bool, want_fh: bool, want_co: bool) -> Runtime:
+def start_runtime(cfg, run_dir: Path, weights_path: Path, version: int, dd: str, *, net, plan, want_wp: bool, want_fh: bool,
+                  want_co: bool) -> Runtime:
     """M7 rank 0 런타임(첫 발행 뒤): 수집 큐와 액터·평가 프로세스, 취수 스레드, 두 기계 협동 브리지, 자원 표본기, 가치 진단,
-    기록 파일, 학습 쪽 버퍼, 수집·조립 파이프라인. 본문은 옛 main() 그대로다(run_actor·collect_and_prep 등은 이 모듈 전역으로 해석)."""
+    기록 파일, 학습 쪽 버퍼, 생존 헤드 옵티마이저(opt_surv), 수집·조립 파이프라인. 본문은 옛 main() 그대로다(run_actor·collect_and_prep
+    등은 이 모듈 전역으로 해석). opt_surv 도 옛 자리(생존 버퍼 바로 뒤, t_last 와 조립 파이프라인 앞)에서 만든다."""
     if cfg.async_prep_proc and cfg.bridge_port:
         raise SystemExit("async_prep_proc 不能与 bridge_port（双机协同）同时用：远程轨迹进的是主进程里的取数缓冲，组批进程拿不到；"
                          "请改用 async_prep（线程版）或关掉 async_prep_proc")
@@ -346,6 +349,7 @@ def start_runtime(cfg, run_dir: Path, weights_path: Path, version: int, dd: str,
     distill = DistillBuffer(cfg) if cfg.distill_on else None
     phi_buf: deque = deque(maxlen=cfg.phi_buffer)      # 牌组打分的标签：(局面视图, 幕, 成绩)
     surv_buf: deque = deque(maxlen=512)                # V4-E 생존 곡선 균등 런 샘플 버퍼: 최근 512개 완료 정규 런
+    opt_surv = build_opt_surv(net, plan)               # 생존 헤드 전용 AdamW(소유자 opt_surv: survival_coef > 0, rank 0)
     ppg_buf: list = []              # 阶段式策略梯度（决策记录 266）存下的最近几版局面
     # 收集 + 组批独占的跨批状态（macro_pending、group_pending、group_c、got_any，见 PrepState）：async_prep 时只有组批线程碰它
     prep_state = PrepState()
@@ -372,7 +376,7 @@ def start_runtime(cfg, run_dir: Path, weights_path: Path, version: int, dd: str,
     else:
         prep_pipe = None
     return Runtime(stop, actors, feeder, bridge, sampler_stop, value_probe, started_at, log, recent, label_stats, distill, phi_buf, surv_buf,
-                   ppg_buf, t_last, steps_since, card_acc, _collect_and_prep, prep_pipe)
+                   opt_surv, ppg_buf, t_last, steps_since, card_acc, _collect_and_prep, prep_pipe)
 
 
 def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
@@ -477,9 +481,9 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
     if rank == 0:
         publish(net, weights_path, version, progress, shaping(), pub_extra())
         (stop, actors, feeder, bridge, sampler_stop, value_probe, started_at, log, recent, label_stats, distill, phi_buf, surv_buf,
-         ppg_buf, t_last, steps_since, card_acc, _collect_and_prep, prep_pipe) = start_runtime(                  # M7
-            cfg, run_dir, weights_path, version, dd, want_wp=wp_net is not None, want_fh=fh_opt is not None, want_co=co is not None)
-        opt_surv = build_opt_surv(net, plan)               # 생존 헤드 전용 AdamW(소유자 opt_surv: survival_coef > 0, rank 0)
+         opt_surv, ppg_buf, t_last, steps_since, card_acc, _collect_and_prep, prep_pipe) = start_runtime(        # M7
+            cfg, run_dir, weights_path, version, dd, net=net, plan=plan,
+            want_wp=wp_net is not None, want_fh=fh_opt is not None, want_co=co is not None)
     if rank:
         prep_pipe = value_probe = None
     # 2026-12-07 Fable 5.2 训练提速报告 Wave 1：L1-a 的 HL 常数（只在这里等一次显卡）、附录 D.1 的生存头（主优化器走之前清梯度）、

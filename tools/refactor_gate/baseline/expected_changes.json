@@ -332,7 +332,7 @@
   }
  },
  "sts2rl.train:main": {
-  "reason": "설계서 4.2절·5.3절 Wave 2A: main() 의 준비 구간 M1–M7 을 함수로 뺐다(parse_entry·check_entry·build_net·load_teacher·build_search_kl·build_side_models·start_runtime 은 train.py, load_resume 은 ckpt_io.py, finish_optimizers·restore_fh_opt·value_side_params 는 optim_setup.py). 본문·문장 순서 불변(난수 소비·DDP 집합 연산·옵티마이저 생성 순서, 부록 D). ckpt.exists() 재검사는 load_resume 의 blob is not None 으로. 학습 루프(M8–M15)와 클로저(shaping·wp_coef·wp_state·pub_extra·ck_extra·terminate)는 그대로. Wave 1Z 의 M3 교체·시작 단언·첫 버전 감사를 포함한다.",
+  "reason": "설계서 4.2절·5.3절 Wave 2A: main() 의 준비 구간 M1–M7 을 함수로 뺐다(parse_entry·check_entry·build_net·load_teacher·build_search_kl·build_side_models·start_runtime 은 train.py, load_resume 은 ckpt_io.py, finish_optimizers·restore_fh_opt·value_side_params 는 optim_setup.py). 본문·문장 순서 불변(난수 소비·DDP 집합 연산·옵티마이저 생성 순서, 부록 D). ckpt.exists() 재검사는 load_resume 의 blob is not None 으로. 학습 루프(M8–M15)와 클로저(shaping·wp_coef·wp_state·pub_extra·ck_extra·terminate)는 그대로. Wave 1Z 의 M3 교체·시작 단언·첫 버전 감사를 포함한다. (Wave 2Z) rank 0 의 opt_surv 는 start_runtime 안의 옛 자리(생존 버퍼 뒤, t_last·조립 파이프라인 앞)에서 만들어 Runtime 으로 받는다.",
   "inventoried": true,
   "fields": [
    "code",
@@ -407,10 +407,6 @@
    "build_net": [
     null,
     "func:build_net:c0091c4ba6cebe67"
-   ],
-   "build_opt_surv": [
-    null,
-    "func:build_opt_surv:48eaab0917d398a4"
    ],
    "build_search_kl": [
     null,
@@ -518,7 +514,7 @@
    ],
    "start_runtime": [
     null,
-    "func:start_runtime:79b5535f8952da38"
+    "func:start_runtime:a3bf7c0a91a50bac"
    ],
    "start_sampler": [
     "func:start_sampler:c8d5b68c81d0ece4",
@@ -550,8 +546,8 @@
    ]
   },
   "record": {
-   "code": "976922de43e09f1fb21f5c4fe9fda7265a329d6d1485efe75afa3f6c07d2bdf6",
-   "ast": "1e00b0f88446170554ec17fb7cf93f601601bc5d96cf8f4e097ed83bba922c86",
+   "code": "74a959aca4c0f556be523ff80b1ae15484ee3cd1747db2532a07f7f414f195da",
+   "ast": "dc66cd4a1acd29b0ea68307a76d3dc4c5030792529274997882fcf6401a21e8c",
    "defaults": "3cbaf243ebed722c9a0a3edcedd12877561820fc9b18f95eb81bcb95b6affd6d",
    "globals": {
     "BrokenPipeError": "class:builtins.BrokenPipeError",
@@ -581,7 +577,6 @@
     "bool": "class:builtins.bool",
     "build_adam": "func:build_adam:bdd0444decd25bad",
     "build_net": "func:build_net:c0091c4ba6cebe67",
-    "build_opt_surv": "func:build_opt_surv:48eaab0917d398a4",
     "build_search_kl": "func:build_search_kl:eb048f1b97e68bd7",
     "build_side_models": "func:build_side_models:0eb9fd0c9a21aa53",
     "check_entry": "func:check_entry:7056ca0bfcce6280",
@@ -634,7 +629,7 @@
     "skip_step": "func:skip_step:5ee3ca2a5765d652",
     "snapshot_steps": "func:snapshot_steps:cc8d63b53c4c27ff",
     "sorted": "builtin:builtins.sorted",
-    "start_runtime": "func:start_runtime:79b5535f8952da38",
+    "start_runtime": "func:start_runtime:a3bf7c0a91a50bac",
     "str": "class:builtins.str",
     "sum": "builtin:builtins.sum",
     "surv_update": "func:surv_update:936c326d570ca4fe",

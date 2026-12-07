@@ -42,7 +42,7 @@ M4  ckpt_io.load_resume(net, opt, groups, …)                       재개 수�
 M5  ddp.check_layout → broadcast(net) → broadcast(teacher)        (main, DDP)
     finish_optimizers(net, opt, cfg, plan, groups, ca_params, blob, cn_remap) → (opt, muon, ca_group, sf_restart_tag)
                                                                    SF-Adam 전환 → ca_lr_mult → Muon 적재·opt.muon 부착 → sf_restart
-M6  train.build_side_models(wp_opt, co_opt) → restore_fh_opt → (첫 발행) → train.start_runtime → build_opt_surv(rank 0)
+M6  train.build_side_models(wp_opt, co_opt) → restore_fh_opt → (첫 발행) → train.start_runtime(안에서 build_opt_surv, rank 0)
     → opt.no_step_params → verify_ownership → snapshot_steps        (main)
 ```
 """
