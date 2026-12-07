@@ -65,6 +65,7 @@ from .prep_worker import (  # noqa: F401
 )
 from .ppo_step import chosen_cand_rows, future_label_stats, hl_consts, hl_target, update_future_scale  # noqa: F401
 from .train_stats import _HEAD_PREFIX, _health_groups, grad_decomp_report, grad_decomp_step, macro_diag  # noqa: F401
+from .train_stats import build_record
 from .aux_phases import PHI_BINS, phi_holdout, phi_update, ppg_aux_phase, surv_update  # noqa: F401
 from .optim_setup import SWITCH_GROUPS, align_opt_groups, switch_groups_of  # noqa: F401
 from .optim_setup import (
@@ -1072,116 +1073,16 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
 
             # ---- 记录
             now = time.time(); sps = steps_since / (now - t_last); t_last, steps_since = now, 0
-            def mean(xs, k):     # 缺这个字段的轨迹（如协同采集机还在跑旧代码）按 0 计，不让学习进程因此退出
-                return round(float(np.mean([x.get(k, 0.0) for x in xs])), 4) if xs else None
-            run_floors = [t["floor"] for t in runs]
-            boss_deck = [[[0, 0] for _ in range(len(DECK_BINS) + 1)] for _ in range(3)]
-            for t in boss:
-                if t["real"] and not t.get("probe") and t.get("deck_n") is not None:
-                    c = boss_deck[t["act"]][deck_bin(t["deck_n"])]; c[0] += int(t["win"]); c[1] += 1
-            # 选牌与古神遗物的计数（每行各约 3 KB，日志里最大的两项）：累计 card_log_every 次更新才写一次（决策记录 197），看板按时间窗口合计
-            card_acc["cards"] += [t.get("cards") for t in runs]; card_acc["ancient"] += [t.get("ancient") for t in runs]
-            flush_cards = version % max(1, cfg.card_log_every) == 0
-            run_choices = {}
-            for t in runs:
-                for k, c in t["choices"].items():
-                    run_choices[k] = run_choices.get(k, 0) + c
-            # 战斗定向探索（决策记录 238）：这一批结束的对局里各牌的改选次数，整局与战斗练习分开；入训的战斗改选步数
-            cx_counts = {}
-            for t in ended:
-                src = "run" if t["mode"] == MODE_RUN else "practice"
-                for k, c in (t.get("choices") or {}).items():
-                    if k.startswith("EXPLORE:combat:") and c:
-                        cx_counts[f"{src}:{k[15:]}"] = cx_counts.get(f"{src}:{k[15:]}", 0) + c
-            run_deaths: dict[str, int] = {}
-            run_bosses: dict[str, list[int]] = {}
-            for t in runs:
-                if t["death"]:
-                    run_deaths[t["death"]] = run_deaths.get(t["death"], 0) + 1
-                for k, w in t["bosses"]:
-                    b = run_bosses.setdefault(k, [0, 0]); b[0] += int(w); b[1] += 1
-            rec = {"time": round(now, 1), "version": version, "total_steps": total_steps, "sps": round(sps), "episodes": len(ended), "dropped": dropped, "stale_steps": stale, "long_kept": long_kept,
-                   **({"macro_deferred": n_deferred, "macro_pending": B.n_macro_pending} if cfg.macro_cross_segment else {}),
-                   # 同种子成组采集（决策记录 267）：放行的组数与到齐的组数、局外步数、有同伴的步数与平均同伴数、有同伴的步上调整前后优势的均方根、
-                   # 各局第一次没有同伴的局外步序号与层数（中位）、还在等的组数
-                   **({"group": {"groups": grp_acc.get("groups", 0), "full": grp_acc.get("full", 0), "steps": grp_acc.get("steps", 0),
-                                 "peer_steps": grp_acc.get("peer_steps", 0), "peers": round(grp_acc.get("peers", 0) / max(grp_acc.get("peer_steps", 0), 1), 3),
-                                 "rms_raw": round(float(np.sqrt(grp_acc.get("sq_raw", 0.0) / max(grp_acc.get("peer_steps", 0), 1))), 4),
-                                 "rms_adj": round(float(np.sqrt(grp_acc.get("sq_adj", 0.0) / max(grp_acc.get("peer_steps", 0), 1))), 4),
-                                 "div_idx": float(np.median(grp_acc["div_idx"])) if grp_acc.get("div_idx") else None,
-                                 "div_floor": float(np.median(grp_acc["div_floor"])) if grp_acc.get("div_floor") else None,
-                                 "pending": B.n_group_pending, "c": round(B.group_c, 4),
-                                 "c_hat": round(grp_acc["am"] / grp_acc["mm"], 4) if grp_acc.get("mm", 0.0) > 0 else None}} if cfg.run_group > 1 else {}),
-                   "combat_episodes": len(combat), "win_rate": round(win_rate, 4) if combat else None, "return": mean(combat, "reward"),
-                   "hp_delta": mean(combat, "hp_delta"), "ep_len": round(float(np.mean([t.get("run_len", t["len"]) for t in ended])), 1),
-                   "boss_episodes": len(boss),
-                   # 各幕 Boss 的胜场与场数（一批里样本不多，看板上累计多批再算胜率）
-                   "boss_wins": [int(sum(t["win"] for t in boss if t["act"] == a)) for a in range(3)],
-                   "boss_n": [int(sum(1 for t in boss if t["act"] == a)) for a in range(3)],
-                   # 其中用整局真实快照的
-                   "boss_real_wins": [int(sum(t["win"] for t in boss if t["act"] == a and t["real"])) for a in range(3)],
-                   "boss_real_n": [int(sum(1 for t in boss if t["act"] == a and t["real"])) for a in range(3)],
-                   # 各幕真实快照练习（act1/act2/act3）与随机构筑（mix）：[胜场, 场数]，普通战与精英战分开，键如 act2_monster、mix_elite
-                   **{f"{k}_{r.lower()}": [int(sum(t["win"] for t in ts if t["room"] == r)), int(sum(1 for t in ts if t["room"] == r))]
-                      for k, ts in fights.items() for r in ("Monster", "Elite")},
-                   "run_episodes": len(runs), "run_steps": int(sum(t.get("run_len", t["len"]) for t in runs)),
-                   # 中途开局：按开局的幕 {"1": [局数, 步数, 层数合计, 通关数], "2": [...]}
-                   **({"mid_runs": {str(a): [len(g), int(sum(t.get("run_len", t["len"]) for t in g)), int(sum(t["floor"] for t in g)), int(sum(t["win"] for t in g))]
-                                    for a in (1, 2) if (g := [t for t in mids if t["start_act"] == a])}} if mids else {}),
-                   "run_floor_mean": round(float(np.mean(run_floors)), 2) if runs else None,
-                   "run_floor_max": int(max(run_floors)) if runs else None,
-                   "run_reach_act2": round(float(np.mean([t["final_act"] >= 1 or t["win"] for t in runs])), 4) if runs else None,
-                   "run_reach_act3": round(float(np.mean([t["final_act"] >= 2 or t["win"] for t in runs])), 4) if runs else None,
-                   "run_win_rate": mean(runs, "win"), "run_return": mean(runs, "reward"), "run_floors": run_floors,
-                   # 构筑训练：牌组打分奖励（每局合计）、非战斗决策占学习样本的比例、打分头
-                   "run_shaped": mean(runs, "shaped"), "run_hp_shaped": mean(runs, "hp_shaped"), "run_pot_wasted": mean(runs, "pot_wasted"),
-                   "run_deck_shaped": mean(runs, "deck_shaped"), "run_dmg_shaped": mean(runs, "dmg_shaped"), "run_pot_cost": mean(runs, "pot_cost"), "run_skip_cost": mean(runs, "skip_cost"),
-                   "run_relic_shaped": mean(runs, "relic_shaped"), "macro_frac": round(float((fresh & macro).sum() / max(N, 1)), 4),
-                   # 局外行为：这一批结束的整局里，各类局外选择的次数合计（choice_key；看板上累计多批、按局数折算）
-                   "run_choices": run_choices,
-                   **({"combat_explore": {**cx_counts, "steps": int((fresh & forced & ~macro).sum())}} if cfg.combat_explore else {}),
-                   # 古神三选一遗物（训练整局，带探索）：{遗物: [第1/2/3幕提供次数, 选中次数]}，"_SCREEN" 为各幕界面数与没选遗物的次数；看板按时间累计
-                   **({"run_ancient": merge_counts(card_acc["ancient"])} if flush_cards else {}),
-                   # 选牌奖励（训练整局，带探索；2026-10-29 起）：键同评测的 cards；看板“选牌对照”取最近一段合计
-                   **({"run_cards": merge_counts(card_acc["cards"])} if flush_cards else {}),
-                   # 这一批结束的整局：死因（局数）与各 Boss 的 [打赢场数, 场数]，键同评测的 deaths、bosses；看板上从开始记录起累计
-                   "run_deaths": run_deaths, "run_bosses": run_bosses,
-                   # 整局各幕、各类局外决策的入训比例，强制探索改选的一步差与所在局的结局（决策记录 168；看板上累计多批）
-                   **(B.intake if B.intake is not None else intake_stats(run_items, runs)), "lag_split": {k: {j: h.tolist() for j, h in v.items()} for k, v in lag_split.items()},
-                   "rank_lag": {str(r): [int(a), int(b), round(c / max(a, 1), 2)] for r, (a, b, c) in sorted(rank_lag.items())}, "run_segments": int(sum(1 for t in run_items if t.get("segment"))),
-                   # 这一批结束的整局：精英战 [场数, 用的药水瓶数]；各幕 Boss 战开打时 [场数, 手上药水瓶数合计]
-                   "run_elite": [int(sum(t["elite_fights"] for t in runs)), int(sum(t["elite_pots"] for t in runs))],
-                   "run_boss_pots": [[int(sum(1 for t in runs for a, _ in t["boss_pots"] if a == k)),
-                                      int(sum(h for t in runs for a, h in t["boss_pots"] if a == k))] for k in range(3)],
-                   "shaping": shaping(), "phi_steps": phi_steps, "phi_buf": len(phi_buf),
-                   # 胜率势能（决策记录 189）：系数、在线训练步数与损失（指数平均）、样本缓冲，这一批结束的整局里势能塑形的合计
-                   "wp_coef": round(wp_coef(), 4), "wp_steps": wp_steps, "wp_rounds": wp_rounds, "wp_loss": None if wp_loss is None else round(wp_loss, 4), "wp_buf": len(wp_buf),
-                   "run_wp_shaped": mean(runs, "wp_shaped"), "run_pg_shaped": mean(runs, "pg_shaped"), "run_bv_shaped": mean(runs, "bv_shaped"),
-                   "phi_new": [int(sum(1 for t in ended if t.get("phi_label") and t["phi_label"]["act"] == a)) for a in range(3)],
-                   "boss_probe_n": [int(sum(1 for t in boss if t["act"] == a and t.get("probe"))) for a in range(3)],
-                   # 真实快照（不含中途快照）的 Boss 练习按牌组张数分档的 [胜场, 场数]：[幕][档]，分档见 actor.DECK_BINS
-                   "boss_deck": boss_deck,
-                   # 求解器判定能赢的 Boss 练习：[胜场, 场数]，第一、二幕；标注进度：[幕][能赢, 已标注]（累计）、待标注的快照数
-                   **({"boss_cert": [[int(sum(t["win"] for t in boss if t["act"] == a and t.get("cert"))),
-                                      int(sum(1 for t in boss if t["act"] == a and t.get("cert")))] for a in range(3)]} if cfg.solver_share > 0 else {}),
-                   # 第三幕第二个 Boss 的真实快照练习（残血打第二个）：[胜场, 场数]
-                   "boss_second": [int(sum(t["win"] for t in boss if t.get("second"))), int(sum(1 for t in boss if t.get("second")))],
-                   **(label_stats.update() if cfg.solver_share > 0 else {}),
-                   **phi_stats, **distill_stats, **ppg_stats,
-                   # 双机协同：这一版用到的步数里来自远程采集机的，以及桥的流量（上一版以来）
-                   "cur": {k: [int(a), int(b), int(c), int(d), round(e, 2)] for k, (a, b, c, d, e) in sorted(cur.items())}, "macro_eff": macro_eff, "macro_diag": mdiag, "health": health,
-                   **({"fight_end": fight_end} if fight_end else {}),
-                   # 运气校正（铁甲战士决策记录第 20 条）：校正的步数、运气的平均与均方根、这些步上 δ 校正前后的均方根（applied 为是否用进优势）
-                   **({"luck": {"n": luck[0], "mean": round(luck[1] / luck[0], 5), "rms": round((luck[2] / luck[0]) ** 0.5, 5),
-                               "d_rms": round((luck[3] / luck[0]) ** 0.5, 5), "d_rms_cv": round((luck[4] / luck[0]) ** 0.5, 5),
-                               "applied": bool(cfg.luck_cv_apply)}} if luck[0] else {}),     # 战斗收尾落差（按幕：[场数, 去均值前的平均]），愚者决策记录第 8 条
-                   "remote_used": B.remote_used if B.remote_used is not None else int(sum(int(t["fresh"].sum()) for t in trajs if t.get("remote"))), **(bridge.stats() if bridge is not None else {}),
-                   "stuck": int(sum(t["stuck"] for t in ended)), "progress": round(progress, 3),
-                   "lag": round(float(np.mean([version - 1 - t["vers"][-1] for t in ended])), 2),
-                   "t_collect": round(t_collect, 2), "t_learn": round(t_learn, 2), "t_prep": round(t_prep, 2), "t_ppo": round(t_ppo, 2), "t_mb_wait": round(timing.get("wait", 0.0), 2),
-                   **({"prep_profile": {k: round(v, 4) for k, v in prep_pipe.profile.items()},
-                       "t_side_sync": round(sync_seconds, 4), "t_publish": round(publish_seconds, 4)} if isinstance(prep_pipe, PrepProcessPipeline) else {}),
-                   **({"t_prep_wait": round(t_prep_wait, 2)} if t_prep_wait is not None else {}), "epochs": epochs_done, **{k: round(v, 4) for k, v in stats.items()}}
+            rec, flush_cards = build_record(                                    # M14 기록 조립(train_stats.py)
+                cfg,
+                now=now, version=version, total_steps=total_steps, sps=sps, ended=ended, dropped=dropped, stale=stale, long_kept=long_kept,
+                n_deferred=n_deferred, B=B, grp_acc=grp_acc, combat=combat, win_rate=win_rate, boss=boss, fights=fights, runs=runs, mids=mids,
+                fresh=fresh, macro=macro, forced=forced, N=N, card_acc=card_acc, run_items=run_items, lag_split=lag_split, rank_lag=rank_lag,
+                shaping=shaping, phi_steps=phi_steps, phi_buf=phi_buf, wp_coef=wp_coef, wp_steps=wp_steps, wp_rounds=wp_rounds, wp_loss=wp_loss,
+                wp_buf=wp_buf, label_stats=label_stats, phi_stats=phi_stats, distill_stats=distill_stats, ppg_stats=ppg_stats, cur=cur,
+                macro_eff=macro_eff, mdiag=mdiag, health=health, fight_end=fight_end, luck=luck, trajs=trajs, bridge=bridge, progress=progress,
+                t_collect=t_collect, t_learn=t_learn, t_prep=t_prep, t_ppo=t_ppo, timing=timing, prep_pipe=prep_pipe, sync_seconds=sync_seconds,
+                publish_seconds=publish_seconds, t_prep_wait=t_prep_wait, epochs_done=epochs_done, stats=stats)
             # L2-c / P-1（只记录）：小批各段的主机时间合计（fwd 为编译前向的发起、loss_head 含 HL 标签、step 含 Muon 与免调度 Adam），
             # flags.tolist() 发动次数；父路径：结果取回后的准备、PPO 后的统计·EMA·发布，以及上一版的记录、存档、释放；gen-2 回收的次数与秒数
             rec["ppo_profile"] = {**{k: round(v, 4) for k, v in prof.items()}, "mb_wait": round(timing.get("wait", 0.0), 4),
