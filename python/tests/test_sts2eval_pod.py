@@ -11,7 +11,7 @@ import pytest
 
 from sts2eval import pod
 from sts2eval.pod import (CgroupFS, JobBoard, PlanRejected, PodError, PodGuard, Proc, ResourcePlan, UnsafeStop, read_procs,
-                          spare_cores, thread_env, verify_target)
+                          spare_cores, thread_env, verify_process, verify_target)
 
 GiB = 1 << 30
 
@@ -216,6 +216,41 @@ def test_verify_target_refusals(target, pattern, start):
         verify_target(table(*SHELLS, target), 500, pattern, self_pid=30, start=start)
 
 
+def test_verify_refuses_when_self_is_not_in_process_table():
+    """다른 PID 네임스페이스의 /proc 등으로 자기·조상을 볼 수 없으면 아무것도 죽이지 않는다(fail-closed)."""
+    with pytest.raises(UnsafeStop, match="자기 PID"):
+        verify_target(table(*JOB), 500, "sts2eval", self_pid=30)
+    with pytest.raises(UnsafeStop, match="자기 PID"):
+        verify_process(table(*JOB), 501, "sts2eval", self_pid=30)
+
+
+def test_verify_target_refuses_own_session_even_if_not_ancestor():
+    """현재 셸의 세션 리더(재부모화된 로그인 셸 등, 조상 사슬 밖)의 그룹은 거부한다."""
+    me = proc(30, ppid=1, pgid=30, sid=400, comm="python", cmdline="python x")
+    login = proc(400, ppid=1, comm="bash", cmdline="bash -l sts2eval")
+    with pytest.raises(UnsafeStop, match="세션"):
+        verify_target(table(me, login), 400, "sts2eval", self_pid=30)
+
+
+def test_verify_process_single_worker():
+    worker = proc(501, ppid=500, pgid=500, sid=500, comm="python3", cmdline="python -m sts2eval worker /o --shard w000")
+    procs = table(*SHELLS, proc(500), worker)
+    assert verify_process(procs, 501, "sts2eval", self_pid=30, start=100) == 501
+    for bad in (proc(501, ppid=500, pgid=500, sid=500, comm="bash", cmdline="bash sts2eval"),     # 셸
+                proc(501, ppid=500, pgid=500, sid=500, comm="sshd", cmdline="sshd: sts2eval"),    # sshd
+                proc(501, ppid=500, pgid=500, sid=500, state="Z")):                               # 좀비
+        with pytest.raises(UnsafeStop):
+            verify_process(table(*SHELLS, proc(500), bad), 501, "sts2eval", self_pid=30)
+    for pid in (30, 20, 10):                                          # 자기·부모·조상
+        shells = [proc(p.pid, ppid=p.ppid, comm="python", cmdline="x sts2eval") for p in SHELLS]
+        with pytest.raises(UnsafeStop):
+            verify_process(table(*shells), pid, "sts2eval", self_pid=30)
+    with pytest.raises(UnsafeStop):
+        verify_process(procs, 501, "run_eval", self_pid=30)            # 명령줄 불일치
+    with pytest.raises(UnsafeStop):
+        verify_process(procs, 501, "sts2eval", self_pid=30, start=99)  # PID 재사용
+
+
 class FakeWorld:
     """신호를 실제로 보내지 않는 프로세스 표. `dies[sig]`에 있는 PID가 그 신호에 사라진다."""
 
@@ -227,8 +262,15 @@ class FakeWorld:
         for pid in self.dies.get(sig, ()):
             self.procs.pop(pid, None)
 
+    def kill(self, pid, sig):
+        self.sent.append(("pid", pid, sig))
+        for p in self.dies.get(sig, ()):
+            self.procs.pop(p, None)
+
     def guard(self):
-        return PodGuard(procs=lambda: dict(self.procs), killpg=self.killpg, sleep=lambda s: None)
+        # 현재 셸(30)과 조상(20·10)은 언제나 표에 있다(실제 /proc과 같다). 자기 PID가 없으면 stop은 거부한다(fail-closed)
+        return PodGuard(procs=lambda: {**table(*SHELLS), **self.procs}, killpg=self.killpg, kill=self.kill,
+                        sleep=lambda s: None, self_pid=lambda: 30)
 
 
 def pid_file(tmp_path, text="500\n100\n"):
@@ -264,6 +306,47 @@ def test_stop_reverifies_before_kill(tmp_path):
     with pytest.raises(UnsafeStop):
         world.guard().stop(path, "sts2eval", term_wait_s=0)
     assert world.sent == [(500, signal.SIGTERM)] and path.exists()
+
+
+def test_stop_process_terms_only_that_pid(tmp_path):
+    worker = proc(501, ppid=500, pgid=500, sid=500)
+    world = FakeWorld(table(proc(500), worker), {signal.SIGTERM: [501]})
+    path = pid_file(tmp_path, "501\n100\n")
+    assert world.guard().stop_process(path, "sts2eval") == "terminated"
+    assert world.sent == [("pid", 501, signal.SIGTERM)] and not path.exists() and 500 in world.procs
+
+
+def test_stop_process_escalates_and_reverifies(tmp_path):
+    world = FakeWorld(table(proc(501, pgid=500, sid=500)), {signal.SIGKILL: [501]})
+    assert world.guard().stop_process(pid_file(tmp_path, "501\n"), "sts2eval", term_wait_s=0) == "killed"
+    assert world.sent == [("pid", 501, signal.SIGTERM), ("pid", 501, signal.SIGKILL)]
+    # TERM 뒤 PID가 다른 프로세스로 바뀌면(시작 시각 다름) KILL을 보내지 않는다
+    world = FakeWorld(table(proc(501, pgid=500, sid=500)), {})
+    original = world.kill
+
+    def kill(pid, sig):
+        original(pid, sig)
+        world.procs[501] = proc(501, pgid=500, sid=500, start=777)
+
+    world.kill = kill
+    assert world.guard().stop_process(pid_file(tmp_path, "501\n"), "sts2eval", term_wait_s=0) == "terminated"
+    assert world.sent == [("pid", 501, signal.SIGTERM)]
+
+
+def test_stop_process_refusals_send_nothing(tmp_path):
+    for target, text in ((proc(501, pgid=500, sid=500, cmdline="train.py"), "501\n"),
+                         (proc(20, ppid=10, comm="bash", cmdline="bash sts2eval"), "20\n")):
+        world, path = FakeWorld(table(target), {}), pid_file(tmp_path, text)
+        with pytest.raises(UnsafeStop):
+            world.guard().stop_process(path, "sts2eval")
+        assert world.sent == [] and path.exists()
+
+
+def test_write_pid_file_records_start_time(tmp_path):
+    path = tmp_path / "x.pid"
+    pod.write_pid_file(path, os.getpid())
+    pid, start = pod.read_pid_file(path)
+    assert pid == os.getpid() and start == read_procs()[os.getpid()].start
 
 
 def test_stop_keeps_pid_file_when_group_survives_kill(tmp_path):

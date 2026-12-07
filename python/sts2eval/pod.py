@@ -4,7 +4,7 @@
 - `PodGuard`: 독립 세션 발사(nice·ionice·스레드 고정), PID 파일로만 하는 안전 종료, `gdrive-sts2:` 백업.
 - `JobBoard`: `/root/AGENT_JOBS.md`의 자기 블록만 등록·갱신·종료한다.
 
-종료 대상은 PID 파일의 프로세스 그룹 하나뿐이다. 이름 패턴으로 프로세스를 찾아 신호를 보내는 코드는 두지 않는다.
+종료 대상은 PID 파일의 프로세스 그룹 하나(`stop`) 또는 검증된 단일 PID(`stop_process`)뿐이다. 이름 패턴으로 프로세스를 찾아 신호를 보내는 코드는 두지 않는다.
 """
 from __future__ import annotations
 
@@ -28,6 +28,8 @@ log = logging.getLogger(__name__)
 MEM_FRACTION = 0.70
 GDRIVE_PREFIX = "gdrive-sts2:"
 THREAD_VARS = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "TORCH_NUM_THREADS")
+GENERIC_PATTERNS = frozenset({"bash", "sshd", "tmux", "python", "python3"})
+SHELL_COMM = frozenset({"bash", "sh", "dash", "zsh", "fish", "systemd", "init"})
 
 
 class PodError(RuntimeError):
@@ -276,39 +278,76 @@ def _members(procs: Mapping[int, Proc], pgid: int) -> list[Proc]:
 
 
 def _protected(procs: Mapping[int, Proc], self_pid: int) -> tuple[set[int], set[int]]:
-    """자기·부모·모든 조상의 PID와 PGID."""
+    """자기·부모·모든 조상의 PID와, 그들의 PGID·SID.
+
+    자기 자신이 프로세스 표에 없으면(다른 PID 네임스페이스의 /proc, 읽기 실패) 조상을 알 수 없으므로 거부한다(fail-closed).
+    SID까지 보호하는 이유: 조상이 아니게 된 로그인 셸(nohup·재부모화)의 그룹도 현재 세션의 일부다.
+    """
+    if self_pid not in procs:
+        raise UnsafeStop(f"자기 PID {self_pid}가 프로세스 표에 없어 조상을 검증할 수 없다")
     pids: set[int] = set()
     p = self_pid
     while p > 1 and p not in pids:
         pids.add(p)
         p = procs[p].ppid if p in procs else 0
-    return pids | {0, 1}, {procs[q].pgid for q in pids if q in procs} | {0, 1}
+    groups = {g for q in pids if q in procs for g in (procs[q].pgid, procs[q].sid)}
+    return pids | {0, 1}, groups | {0, 1}
+
+
+def _protected_comm(comm: str, *, shells: bool = False) -> bool:
+    return comm == "ssh" or comm.startswith(("sshd", "tmux")) or (shells and comm in SHELL_COMM)
 
 
 def _check_group(procs: Mapping[int, Proc], pgid: int, self_pid: int) -> None:
     pids, pgids = _protected(procs, self_pid)
     if pgid in pgids or pgid in pids:
-        raise UnsafeStop(f"PGID {pgid}는 현재 셸·부모·조상의 그룹이다")
+        raise UnsafeStop(f"PGID {pgid}는 현재 셸·부모·조상의 그룹 또는 세션이다")
     for m in _members(procs, pgid):
-        if m.pid in pids or m.comm == "ssh" or m.comm.startswith(("sshd", "tmux")):
+        if m.pid in pids or _protected_comm(m.comm):
             raise UnsafeStop(f"PGID {pgid}에 보호 대상이 있다: pid {m.pid} ({m.comm})")
+
+
+def _verify_common(procs: Mapping[int, Proc], pid: int, pattern: str, start: int | None) -> Proc:
+    """패턴·존재·PID 재사용·명령줄. 그룹·단일 종료가 함께 쓴다."""
+    if len(pattern.strip()) < 4 or pattern.strip() in GENERIC_PATTERNS:
+        raise UnsafeStop(f"명령줄 패턴이 너무 일반적이다: {pattern!r}")
+    p = procs.get(pid)
+    if p is None or pid <= 1 or p.state in "ZX":
+        raise UnsafeStop(f"pid {pid}를 확인할 수 없다")
+    if start is not None and p.start != start:
+        raise UnsafeStop(f"pid {pid}는 재사용됐다(시작 시각 {p.start} ≠ 기록 {start})")
+    if pattern not in p.cmdline:
+        raise UnsafeStop(f"pid {pid}의 명령줄이 {pattern!r}와 다르다: {p.cmdline[:200]!r}")
+    return p
+
+
+def verify_process(procs: Mapping[int, Proc], pid: int, pattern: str, *, self_pid: int, start: int | None = None) -> int:
+    """단일 프로세스 종료 대상 검증(감독자와 같은 그룹의 워커 등). 자기·조상·현재 그룹·세션 리더, ssh·sshd·tmux·셸은 거부한다."""
+    p = _verify_common(procs, pid, pattern, start)
+    pids, pgids = _protected(procs, self_pid)
+    if pid in pids or pid in pgids:
+        raise UnsafeStop(f"pid {pid}는 현재 셸·부모·조상이거나 그 그룹·세션의 리더다")
+    if _protected_comm(p.comm, shells=True):
+        raise UnsafeStop(f"pid {pid}는 보호 대상이다({p.comm})")
+    return pid
 
 
 def verify_target(procs: Mapping[int, Proc], pid: int, pattern: str, *, self_pid: int, start: int | None = None) -> int:
     """PID 파일의 프로세스가 우리가 띄운 독립 세션 리더인지 확인하고 PGID를 돌려준다."""
-    if len(pattern.strip()) < 4 or pattern.strip() in {"bash", "sshd", "tmux", "python", "python3"}:
-        raise UnsafeStop(f"명령줄 패턴이 너무 일반적이다: {pattern!r}")
-    p = procs.get(pid)
-    if p is None or pid <= 1:
-        raise UnsafeStop(f"pid {pid}를 확인할 수 없다")
-    if start is not None and p.start != start:
-        raise UnsafeStop(f"pid {pid}는 재사용됐다(시작 시각 {p.start} ≠ 기록 {start})")
+    p = _verify_common(procs, pid, pattern, start)
     if not (p.pgid == pid and p.sid == pid):
         raise UnsafeStop(f"pid {pid}는 세션 리더가 아니다(pgid {p.pgid}, sid {p.sid})")
-    if pattern not in p.cmdline:
-        raise UnsafeStop(f"pid {pid}의 명령줄이 {pattern!r}와 다르다: {p.cmdline[:200]!r}")
     _check_group(procs, pid, self_pid)
     return pid
+
+
+def write_pid_file(path: Path, pid: int, *, procs: Callable[[], Mapping[int, Proc]] = read_procs) -> None:
+    """`PID\n시작 시각\n`을 원자적으로 쓴다(시작 시각으로 PID 재사용을 판별한다). 프로세스가 이미 없으면 PID만 쓴다."""
+    path = Path(path)
+    leader = procs().get(pid)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(f"{pid}\n{leader.start}\n" if leader else f"{pid}\n")
+    os.replace(tmp, path)
 
 
 def read_pid_file(path: Path) -> tuple[int, int | None]:
@@ -328,8 +367,9 @@ class PodGuard:
     """발사·중지·백업. 상태는 PID 파일에만 둔다."""
 
     def __init__(self, *, procs: Callable[[], Mapping[int, Proc]] = read_procs,
-                 killpg: Callable[[int, int], None] = os.killpg, sleep: Callable[[float], None] = time.sleep):
-        self._procs, self._killpg, self._sleep = procs, killpg, sleep
+                 killpg: Callable[[int, int], None] = os.killpg, kill: Callable[[int, int], None] = os.kill,
+                 sleep: Callable[[float], None] = time.sleep, self_pid: Callable[[], int] = os.getpid):
+        self._procs, self._killpg, self._kill, self._sleep, self._self = procs, killpg, kill, sleep, self_pid
 
     def launch(self, cmd: Sequence[str], pid_file: Path, log_file: Path, *, profile: str = "quiet-cpu",
                rayon_threads: int = 1, gpus: Sequence[int] = (), env: Mapping[str, str] | None = None) -> subprocess.Popen:
@@ -371,11 +411,11 @@ class PodGuard:
                 raise UnsafeStop(f"리더 {pid}는 끝났지만 그룹에 남은 프로세스가 있다: {orphans}")
             pid_file.unlink()
             return "not_running"
-        pgid = verify_target(procs, pid, pattern, self_pid=os.getpid(), start=start)
+        pgid = verify_target(procs, pid, pattern, self_pid=self._self(), start=start)
         start = procs[pid].start
         for sig, wait_s, verdict in ((signal.SIGTERM, term_wait_s, "terminated"), (signal.SIGKILL, kill_wait_s, "killed")):
             procs = self._procs()
-            _check_group(procs, pgid, os.getpid())
+            _check_group(procs, pgid, self._self())
             log.info("%s → PGID %d", sig.name, pgid)
             try:
                 self._killpg(pgid, sig)
@@ -385,6 +425,43 @@ class PodGuard:
                 pid_file.unlink()
                 return verdict
         raise PodError(f"KILL 후에도 PGID {pgid}가 남아 있다")
+
+    def stop_process(self, pid_file: Path, pattern: str, *, term_wait_s: float = 20.0, kill_wait_s: float = 10.0) -> str:
+        """그룹 리더가 아닌 단일 프로세스(감독자와 같은 그룹의 워커)의 종료. 검증 → 그 PID에만 TERM → 대기 → 재검증 → KILL.
+
+        PID 파일에 시작 시각이 없으면(구 형식) 검증 시점의 시작 시각으로 고정해 대기·KILL 사이의 PID 재사용을 막는다.
+        """
+        pid_file = Path(pid_file)
+        pid, start = read_pid_file(pid_file)
+        procs = self._procs()
+        if _leader_gone(procs, pid, start):
+            pid_file.unlink()
+            return "not_running"
+        verify_process(procs, pid, pattern, self_pid=self._self(), start=start)
+        start = procs[pid].start
+        for sig, wait_s, verdict in ((signal.SIGTERM, term_wait_s, "terminated"), (signal.SIGKILL, kill_wait_s, "killed")):
+            procs = self._procs()
+            if _leader_gone(procs, pid, start):
+                pid_file.unlink(missing_ok=True)
+                return "terminated"                 # TERM 대기 직후에 끝났다
+            verify_process(procs, pid, pattern, self_pid=self._self(), start=start)
+            log.info("%s → PID %d", sig.name, pid)
+            try:
+                self._kill(pid, sig)
+            except ProcessLookupError:
+                pass
+            if self._wait_pid_gone(pid, start, wait_s):
+                pid_file.unlink(missing_ok=True)
+                return verdict
+        raise PodError(f"KILL 후에도 PID {pid}가 남아 있다")
+
+    def _wait_pid_gone(self, pid: int, start: int, wait_s: float, step: float = 0.2) -> bool:
+        for i in range(int(wait_s / step) + 1):
+            if _leader_gone(self._procs(), pid, start):
+                return True
+            if i < int(wait_s / step):
+                self._sleep(step)
+        return False
 
     def _wait_gone(self, pgid: int, start: int, wait_s: float, step: float = 0.5) -> bool:
         for i in range(int(wait_s / step) + 1):
