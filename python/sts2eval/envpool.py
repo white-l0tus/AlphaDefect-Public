@@ -19,12 +19,13 @@ import numpy as np
 from sts2env import protocol as P
 from sts2env import env as _env
 from sts2env.env import EngineError, VecEnv
+from sts2env.gamever import GAME_VERSION
 from sts2env.runtime import csharp_fingerprint, find_headless_dll, find_rust_envd
 
 # 백엔드 능력표(설계서 4.4절)는 계약 쪽 정의 하나만 쓴다. `contract.reset_request`가 계약 요구와 대조한다
 from .contract import CAPS_CSHARP, CAPS_RUST_ENVD, EpisodeKind, ResetSpec
 
-if TYPE_CHECKING:       # 계약 객체는 필드 몇 개(obs_format·route_summary·game_version·reset_request)만 덕 타이핑으로 읽는다
+if TYPE_CHECKING:       # 계약 객체는 필드 몇 개(obs_format·route_summary·reset_request)만 덕 타이핑으로 읽는다
     from .contract import EvalContract
 
 COMBAT, RUN = EpisodeKind.COMBAT, EpisodeKind.RUN       # actor.MODE_COMBAT, MODE_RUN
@@ -103,7 +104,8 @@ def _request(contract: "EvalContract", spec: Any, caps: frozenset[str]) -> dict:
     want = "run" if int(spec.kind) == RUN else "combat"
     if not isinstance(req, dict) or req.get("mode") != want:
         raise FrameGuardError(f"계약의 reset 요청 mode {req.get('mode') if isinstance(req, dict) else req!r}가 과제 종류 {want}와 다르다")
-    return {k: v for k, v in req.items() if k != "op"}
+    # tag는 풀이 슬롯 표(`_tag`)로 기록에 싣는다. 엔진에는 보내지 않는다(C#은 무시, fool-envd는 미지원 옵션으로 거부)
+    return {k: v for k, v in req.items() if k not in ("op", "tag")}
 
 
 class _PoolBase:
@@ -298,7 +300,9 @@ class RustEnvPool(_PoolBase):
         self._dead: set[int] = set()            # 프로세스 재시작으로 게임을 잃은 슬롯: 다음 step이 바로 EnvFault가 된다
 
     def _spawn(self, k: int) -> _Envd:
-        return _Envd(self.binary, min(self.per, self.n - k * self.per), str(self.contract.game_version), self._log)
+        # 엔진 악수는 이 작업 공간의 게임 버전(engine/game_version.txt, rust_collector와 같다)을 기대한다.
+        # contract.game_version은 체크포인트가 학습된 카탈로그 버전(기록용)이라 이전 버전 체크포인트에서 어긋난다
+        return _Envd(self.binary, min(self.per, self.n - k * self.per), GAME_VERSION, self._log)
 
     def __len__(self) -> int:
         return self.n

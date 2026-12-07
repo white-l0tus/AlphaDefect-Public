@@ -1,6 +1,7 @@
 """sts2eval 절편 1C: EnvPool·FrameGuard·PyDriver·ShardSink·stats (설계서 4.4–4.7절, G1-e 부정 대조, G2-c 재개 원형).
 
 과제는 1A의 실제 `ResetSpec`을 쓴다. 계약·러너는 대본 구동을 위해 경량 스텁(설계서 4.2–4.3절 덕 타입)으로 대신한다.
+실제 계약·러너까지 잇는 1A+1B+1C 종단 스모크는 test_sts2eval_integration.py에 있다.
 실제 엔진 스모크(C#, fool-envd)는 `sts2env.runtime`이 실행 파일을 찾을 때만 돈다.
 """
 from __future__ import annotations
@@ -46,11 +47,12 @@ class Contract:                     # EvalContract(설계서 4.2절)의 덕 타�
 
     def reset_request(self, spec, caps):
         self.calls.append((spec, caps))
+        tag = {"tag": spec.tag} if spec.tag is not None else {}         # 실제 계약처럼 tag를 싣는다: 풀이 엔진 요청에서 뺀다
         if int(spec.kind) == RUN:
             return {"mode": "run", "character": self.character, "ascension": spec.ascension, "seed": spec.seed, "snapshots": True,
                     "loop_cut": True, "stall_turns": 20, "obs_format": self.obs_format,
-                    **({"route_summary": self.route_summary} if self.send_route_summary else {})}
-        return {"mode": "combat", "spec": spec.combat_spec, "loop_cut": True, "stall_turns": 20}
+                    **({"route_summary": self.route_summary} if self.send_route_summary else {}), **tag}
+        return {"mode": "combat", "spec": spec.combat_spec, "loop_cut": True, "stall_turns": 20, **tag}
 
     def fingerprint(self):
         return "c0ffee00c0ffee00"
