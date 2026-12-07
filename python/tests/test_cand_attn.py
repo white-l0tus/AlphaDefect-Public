@@ -384,14 +384,13 @@ def test_muon_excludes_ca():
 # ================================================================ 6. 优化器状态：续训打开 cand_attn 时原有参数的状态原样接上
 
 def _train_groups(net, mcfg, head_own_clip=False):
-    """照 train.py 里建参数组的那一段源码执行（从 phi_params 到建 Adam 之前），得到与学习端完全相同的参数组。"""
-    src = inspect.getsource(T.main)
-    a = src.index("    phi_params = list(net.phi_mlp.parameters())")
-    z = src.index("    opt = torch.optim.Adam([{\"params\": g} for g in groups]")
-    code = textwrap.dedent(src[a:z])
-    ns = {"net": net, "cfg": type("C", (), {"model": mcfg, "head_own_clip": head_own_clip})(), "torch": torch}
-    exec(code, T.__dict__, ns)
-    return ns
+    """照 train.main 建参数组的同一个所有权计划（optim_setup.plan_ownership，설계서 4.5절），得到与学习端完全相同的参数组。"""
+    import dataclasses
+    from sts2rl import optim_setup as O
+    from sts2rl.config import TrainConfig
+    plan = O.plan_ownership(net, dataclasses.replace(TrainConfig(), model=mcfg, head_own_clip=head_own_clip), 0)
+    return {"groups": plan.param_groups(net), "fh_params": plan.params(net, O.FH), "ca_params": plan.group(net, "ca"),
+            "uc_params": plan.group(net, "uc"), "own_clip": plan.clip_groups(net)}
 
 
 def _fake_steps(net, opt, muon=None, fh_opt=None, fh_params=(), n=2):

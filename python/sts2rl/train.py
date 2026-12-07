@@ -66,6 +66,9 @@ from .ppo_step import chosen_cand_rows, future_label_stats, hl_consts, hl_target
 from .train_stats import _HEAD_PREFIX, _health_groups, grad_decomp_report, grad_decomp_step, macro_diag  # noqa: F401
 from .aux_phases import PHI_BINS, phi_holdout, phi_update, ppg_aux_phase, surv_update  # noqa: F401
 from .optim_setup import SWITCH_GROUPS, align_opt_groups, switch_groups_of  # noqa: F401
+from .optim_setup import (
+    FH, audit_first_version, build_adam, build_fh_opt, build_muon, build_opt_surv, build_sf_adam, plan_ownership, snapshot_steps, verify_ownership,
+)
 from .ckpt_io import (  # noqa: F401
     VOCAB_N_LEGACY, build_teacher, load_resume_weights, params_finite, publish, save_checkpoint, teacher_model_config,
 )
@@ -204,83 +207,16 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
         print(f"搜索 KL：标签目录 {cfg.search_kl_dir}，系数 {cfg.search_kl_coef}，每小批 {cfg.search_kl_batch} 个，缓冲 {cfg.search_kl_buffer}，"
               f"最长 {cfg.search_kl_max_age} 版，至少 {cfg.search_kl_min} 个才加", flush=True)
     # 后来新增的头各自一个参数组，按新增顺序排在后面：旧检查点的优化器状态只有前几组，缺的组从零开始
-    phi_params = list(net.phi_mlp.parameters())
-    macro_params = list(net.cand_mlp_m.parameters()) + list(net.value_mlp_m.parameters())
-    # 공유 ID 표(model.shared_id_emb)일 때 어휘 표들은 None: 해당 그룹은 빈 목록(빈 파라미터 그룹은 Adam이 허용)이고 sid_* 는 주 그룹에 든다
-    _mp = lambda *mods: [p for m in mods if m is not None for p in m.parameters()]
-    boss_params = _mp(net.boss_emb)
-    move_params = list(net.move_in.parameters()) + list(net.move_out.parameters())
-    v9_params = list(net.feat_x.parameters()) + list(net.cand_feat_x.parameters()) + list(net.content_proj.parameters())   # 观测格式版本 9 与内容先验
-    new_ids = {id(p) for p in phi_params + macro_params + boss_params + move_params + v9_params}
-    main_params = [p for p in net.parameters() if id(p) not in new_ids]
-    v10_params = list(net.feat_c.parameters())     # 观测格式版本 10：生物记录的回合结束预演
-    pool_n_params = [net.pool_n]                    # 汇总槽的张数
-    v11_params = list(net.priv_enc.parameters()) + list(net.priv_roll.parameters()) + list(net.feat_v11.parameters())     # 观测格式版本 11
-    # 观测格式版本 13 与汇总前的小网络（决策记录 181）
-    v13_params = [p for m in (net.feat_v13, net.bind_pw_in, net.bind_pw_out, net.bind_pool_in, net.bind_pool_out) for p in m.parameters()]
-    boss2_params = _mp(net.boss2_emb)     # 第二个 Boss 单独的嵌入表（决策记录 183）
-    # 观测格式版本 14（决策记录 185）：遗物与战斗计数的新特征、本幕遭遇历史
-    v14_params = _mp(net.feat_v14, net.hist_lin, net.hist_n_emb, net.hist_e_emb)
-    # 观测格式版本 15（决策记录 194）：球被动次数、Boss 场数、占卜
-    v15_params = _mp(net.feat_v15, net.stage_lin, net.cand_feat_v15, net.enc_next, net.enc_bag, net.enc_seen)
-    # 观测格式版本 16（决策记录 204、205）：有效抽牌、事件选项展示过的信息、休息前确定的回血、会员卡折后价
-    v16_params = [p for m in (net.draw_lin, net.feat_v16, net.cand_feat_v16) for p in m.parameters()] + [net.gain_gate] if cfg.model.obs_v16 else []
-    # 观测格式版本 17（决策记录 209）：商店删牌、能力先后、回手资格
-    v17_params = [p for m in (net.shop_lin, net.pw_order) for p in m.parameters()] + [net.ret_gate] if cfg.model.obs_v17 else []
-    # 观测格式版本 18（决策记录 210）：奖励、抽牌张数、问号房实际概率、滑脚木桥候选池
-    v18_params = [p for m in (net.v18_lin, net.map_v18) for p in m.parameters()] + [net.bridge_gate] if cfg.model.obs_v18 else []
-    v19_params = [p for m in (net.cand_v19, net.v19_lin, net.feat_v19) for p in m.parameters()] + [net.shop_gate] if cfg.model.obs_v19 else []     # 决策记录 227
-    # 整局预生成内容（决策记录 259）：只进价值头的小网络，排在最后一组
-    fut_params = [p for m in (net.fut_emb, net.fut_slot, net.fut_in, net.fut_out) for p in m.parameters()] if cfg.model.future_content else []
-    new_ids |= {id(p) for p in v10_params + pool_n_params + v11_params + v13_params + boss2_params + v14_params + v15_params + v16_params + v17_params + v18_params + v19_params + fut_params}
-    main_params = [p for p in net.parameters() if id(p) not in new_ids]
-    groups = [main_params, phi_params, macro_params, boss_params, move_params, v9_params, v10_params, pool_n_params, v11_params, v13_params, boss2_params, v14_params,
-              v15_params] + ([v16_params] if v16_params else []) + ([v17_params] if v17_params else []) + ([v18_params] if v18_params else []) + ([v19_params] if v19_params else [])
-    groups += [fut_params] if fut_params else []
-    # 分类价值头、战斗辅助头（决策记录 261）：各一组，排在最后
-    hl_params = [p for m in (net.value_hl, net.value_hl_m) for p in m.parameters()] if cfg.model.value_hl else []
-    aux_params = list(net.value_aux.parameters()) if cfg.model.combat_aux else []
-    att_params = list(net.kind_x.parameters()) if cfg.model.macro_attend else []     # 局外帧扩展注意力的类型嵌入（决策记录 262）
-    # 预知记录（决策记录 280）：只进价值头的小网络，排在所有可开关组的最后
-    orc_params = [p for m in (net.orc_emb, net.orc_slot, net.orc_sub, net.orc_in, net.orc_out) for p in m.parameters()] if cfg.model.oracle else []
-    # 观测格式版本 26 的候选特征 12、13（cand_v26）：可开关组，排在所有可开关组的最后（续训时新开的组从零开始）
-    v26_params = list(net.cand_v26.parameters()) if cfg.model.obs_v26 else []
-    # 观测格式版本 27 的记录特征 20、21（feat_v27，手牌的标黄、标红）：同上，排在 v26 之后
-    v27_params = list(net.feat_v27.parameters()) if cfg.model.obs_v27 else []
-    # 回灌（铁甲战士决策记录第 26 条，model.recycle）的 rcy_ 各层：可开关组，排在 v27 之后
-    rcy_params = [p for m in (net.rcy_a, net.rcy_b, net.rcy_c, net.rcy_p) for p in m.parameters()] if cfg.model.recycle else []
-    # 格式 29 的新列映射（铁甲战士决策记录第 27 条，model.obs_v29）：可开关组，排在 rcy 之后
-    v29_params = [p for m in (net.feat_v29, net.cand_v29) for p in m.parameters()] if cfg.model.obs_v29 else []
-    # 候选未来读数头（愚者决策记录第 25 条，model.future_head）：单独的 Adam（fh_opt，见下），不进主优化器、免调度与 Muon，单独裁剪
-    fh_params = [p for m in (net.fh_pred, net.fh_res) for p in m.parameters()] if cfg.model.future_head else []
-    # 候选之间的注意力头（model.cand_attn，2026-12-03）：可开关组，排在 v29 之后；不交给 Muon（muon.select 排除 ca_）
-    ca_params = [p for n, p in net.named_parameters() if n.startswith("ca_")] if cfg.model.cand_attn else []
-    # 架构 1（model.unified_cand）的 uc_ 各层：可开关组，排在 ca 之后（续训时新开的组从零开始，旧检查点的组照常对齐）；
-    # uc_in 的权重（二维、两维都不小于 64 时）另由 Muon 管（muon.select 不排除 uc_），uc_type_emb / uc_mult_emb 是一维，走 Adam
-    uc_params = [p for n, p in net.named_parameters() if n.startswith("uc_")] if cfg.model.unified_cand else []
-    # v4(run10_v4a): 메모리 읽기(xm_), 유형별 스템(ts_), 생존 헤드(surv_)는 각자 스위치 그룹(SWITCH_GROUPS 끝, pub_hl 앞). 공유 ID 표 sid_* 는 주 그룹
-    xm_params = [p for n, p in net.named_parameters() if n.startswith("xm_")] if cfg.model.xmem_attn else []
-    ts_params = [p for n, p in net.named_parameters() if n.startswith("ts_")] if cfg.model.typed_stem else []
-    surv_params = [p for n, p in net.named_parameters() if n.startswith("surv_")] if cfg.model.survival_head else []
-    new_ids |= {id(p) for p in hl_params + aux_params + att_params + orc_params + v26_params + v27_params + rcy_params + v29_params + fh_params + ca_params + uc_params
-                + xm_params + ts_params + surv_params}
-    pub_hl_params = list(net.value_pub_hl.parameters()) if hasattr(net, "value_pub_hl") else []
-    new_ids.update(map(id, pub_hl_params))
-    own_clip = [g for g in (hl_params, aux_params) if g] if cfg.head_own_clip else None
-    if cfg.model.public_value_head:
-        own_clip = (own_clip or []) + [list(net.value_pub.parameters())]
-    if pub_hl_params:
-        own_clip.append(pub_hl_params)
-    if fh_params:
-        own_clip = (own_clip or []) + [fh_params]
-    main_params = [p for p in net.parameters() if id(p) not in new_ids]
-    groups[0] = main_params
-    groups += [g for g in (hl_params, aux_params, att_params, orc_params, v26_params, v27_params, rcy_params, v29_params, ca_params, uc_params,
-                           xm_params, ts_params, surv_params, pub_hl_params) if g]
+    # 파라미터 소유권의 단일 원천(설계서 4.5절, optim_setup.py): 주 그룹 배열(LAYOUT + SWITCH_GROUPS + pub_hl), 따로 클립하는 그룹,
+    # 소유 규칙(fh_ → fh_opt, surv_head. → opt_surv)과 Muon 대상을 표 하나에서 계획으로 만들고, 아래 옵티마이저들은 전부 이 계획에서 만든다
+    plan = plan_ownership(net, cfg, rank)
+    groups = plan.param_groups(net)
+    own_clip = plan.clip_groups(net)
+    fh_params = plan.params(net, FH)        # 候选未来读数头（愚者决策记录第 25 条）：单独的 Adam（fh_opt），不进主优化器、免调度与 Muon，单独裁剪
+    ca_params = plan.group(net, "ca")       # 候选之间的注意力头（model.cand_attn）：ca_lr_mult 要找它的参数组
     # 显卡上用融合实现（一次内核更新全部参数，结果与逐个张量的实现等价；2026-10-26 起，原来优化器步骤约占学习进程 6%）
-    opt = torch.optim.Adam([{"params": g} for g in groups], lr=cfg.lr, eps=1e-5, fused=device.type == "cuda")
     # 打分头独立（cfg.phi_detach，决策记录 179）：只训练打分头自己的参数，用它自己的优化器（状态不存进检查点，重启后从零开始）
-    opt_phi = torch.optim.Adam(phi_params, lr=cfg.lr, eps=1e-5, fused=device.type == "cuda") if cfg.phi_detach and rank == 0 else None
+    opt, opt_phi = build_adam(net, cfg, plan, device)
     version, progress, total_steps, phi_steps = 0, cfg.progress_init, 0, 0
     # 专项日程（决策记录 287）：价值一侧的参数（只训价值时只更新它们）与做权重衰减的参数（二维及以上）
     VALUE_SIDE = ("value_pub", "value_pub_hl", "value_mlp", "value_mlp_m", "value_hl", "value_hl_m", "value_aux", "priv_proj", "priv_enc", "priv_roll", "phi_mlp",
@@ -386,9 +322,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
         if sf_state:        # 可开关参数组与检查点不同时（如新开 cand_attn）免调度状态同样按名字对齐，新开的组从零开始（自己的 k、平均权重）
             sf_state = align_opt_groups(sf_state, switch_groups_of((blob.get("config") or {}).get("model") or {}), switch_groups_of(cfg.model.__dict__),
                                         [len(g) for g in groups], fresh={"k": 0, "weight_sum": 0.0, "lr_max": -1.0}, tag="免调度 Adam")
-        opt, sf_msg = AdamScheduleFree.from_adam(opt, lr=cfg.sf_lr or cfg.lr, betas=(cfg.sf_beta1, cfg.sf_beta2), warmup_steps=cfg.sf_warmup,
-                                                 r=cfg.sf_r, weight_lr_power=cfg.sf_power, sf_state=sf_state,
-                                                 exclude={id(p) for _, p, _ in muon_select(net)} if cfg.optimizer == "muon" else None)
+        opt, sf_msg = build_sf_adam(net, opt, cfg, plan, sf_state)      # exclude（Muon 管的参数）取自计划
         print(f"免调度 Adam（Adam 部分，Muon 不变）：学习率 {cfg.sf_lr or cfg.lr}，β {cfg.sf_beta1} / {cfg.sf_beta2}，预热 {cfg.sf_warmup} 步，"
               f"平均权重 lr_max^{cfg.sf_power}·k^{cfg.sf_r}；{sf_msg}", flush=True)
     ca_group = next((pg for pg in opt.param_groups if any(q is ca_params[0] for q in pg["params"])), None) if ca_params else None     # uc 组排在它后面
@@ -398,8 +332,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
         print(f"候选注意力头学习率倍数：ca_lr_mult={cfg.ca_lr_mult}（lr={ca_group['lr']}，主组 lr={base_lr}）", flush=True)
     muon = None
     if cfg.optimizer == "muon":
-        muon = Muon(muon_select(net), cfg.muon_lr or cfg.lr, cfg.muon_momentum, cfg.muon_nesterov, cfg.muon_ns_steps,
-                    sf=cfg.sf_muon, sf_beta=cfg.sf_beta1, sf_warmup=cfg.sf_warmup, sf_power=cfg.sf_power, sf_r=cfg.sf_r)     # sf_muon：免调度平均（愚者决策记录第 16 条）
+        muon = build_muon(net, cfg, plan)       # 对象取自计划的 Muon 대상；sf_muon：免调度平均（愚者决策记录第 16 条）
         msd = blob.get("muon") if ckpt.exists() else None
         if msd and cn_remap is not None and "content_proj.weight" in (msd.get("buf") or {}):
             msd = {**msd, "buf": {**msd["buf"], "content_proj.weight": cn_remap(msd["buf"]["content_proj.weight"])}}
@@ -481,7 +414,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
     co_extra = lambda: {"co_state": {k: v.detach().cpu() for k, v in co.state_dict().items()}} if co is not None else {}
     # 候选未来读数头（愚者决策记录第 25 条）：单独的 Adam；读数各维的滑动标准差（归一化损失用）随检查点保存
     # 显卡上用融合实现：非有限值的小批靠 found_inf 跳过，不让主机每步等显卡（skip_step）
-    fh_opt = torch.optim.Adam(fh_params, lr=cfg.fh_lr, fused=device.type == "cuda") if fh_params else None
+    fh_opt = build_fh_opt(net, cfg, plan, device)
     fh_sd = torch.ones(cfg.model.fh_dims, device=device) if fh_params else None
     if fh_opt is not None and ckpt.exists() and blob.get("fh_opt"):
         fh_opt.load_state_dict(blob["fh_opt"])
@@ -554,8 +487,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
         distill = DistillBuffer(cfg) if cfg.distill_on else None
         phi_buf: deque = deque(maxlen=cfg.phi_buffer)      # 牌组打分的标签：(局面视图, 幕, 成绩)
         surv_buf: deque = deque(maxlen=512)                # V4-E 생존 곡선 균등 런 샘플 버퍼: 최근 512개 완료 정규 런
-        opt_surv = (torch.optim.AdamW(net.surv_head.parameters(), lr=3e-4, weight_decay=0.0)
-                    if (cfg.model.survival_head and cfg.survival_coef > 0) else None)
+        opt_surv = build_opt_surv(net, plan)               # 생존 헤드 전용 AdamW(소유자 opt_surv: survival_coef > 0, rank 0)
         ppg_buf: list = []              # 阶段式策略梯度（决策记录 266）存下的最近几版局面
         # 收集 + 组批独占的跨批状态（macro_pending、group_pending、group_c、got_any，见 PrepState）：async_prep 时只有组批线程碰它
         prep_state = PrepState()
@@ -586,7 +518,12 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
     # 2026-12-07 Fable 5.2 训练提速报告 Wave 1：L1-a 的 HL 常数（只在这里等一次显卡）、附录 D.1 的生存头（主优化器走之前清梯度）、
     # L1-d 的 gain_gate（有没有它的梯度由输入数据在主机上判定）、L2-b 的后台释放线程、L2-a 的 gc.freeze（初始化留下的对象不再参与回收）
     hl_c = hl_consts(net.hl_edges) if cfg.model.value_hl else None
-    opt.no_step_params = list(surv_params)
+    opt.no_step_params = plan.no_step(net)      # 주 그룹에 있으나 주 옵티마이저가 밟지 않는 것(생존 헤드, 부록 D.1)
+    # 소유권 시작 단언(설계서 4.5절 ④): 만들어진 옵티마이저를 다시 읽어 겹침 0·누락 0·계획과 일치. 위반이면 학습을 시작하지 않는다
+    verify_ownership(plan, net, opt, muon=muon, fh_opt=fh_opt, opt_surv=opt_surv if rank == 0 else None, opt_phi=opt_phi, own_clip=own_clip)
+    if rank == 0:
+        print(plan.summary(), flush=True)
+    own_steps0 = snapshot_steps(opt) if rank == 0 else None     # 첫 버전 증분 감사(⑤)의 시작점(재개한 과거 스텝 수는 증분으로 뺀다)
     gain_gate = getattr(net, "gain_gate", None)
     if distributed and (gain_gate is None or not any(q is gain_gate for q in sync.params)):
         gain_gate = None
@@ -1134,6 +1071,8 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
             elif win_rate > cfg.progress_up_winrate: progress = min(1.0, progress + cfg.progress_step)
             elif win_rate < cfg.progress_down_winrate: progress = max(0.0, progress - cfg.progress_step)
             version += 1; total_steps += N; steps_since += N
+            if own_steps0 is not None:      # 첫 버전 증분 감사(설계서 4.5절 ⑤): 주 옵티마이저가 MAIN 밖의 파라미터를 밟았으면 멈춘다
+                audit_first_version(plan, net, opt, own_steps0); own_steps0 = None
             if cfg.model.value_hl and stats.get("loss_v_scalar"):
                 r = stats["loss_v_hl"] / max(stats["loss_v_scalar"], 1e-8)
                 hl_ratio = r if hl_ratio is None else 0.9 * hl_ratio + 0.1 * r

@@ -613,9 +613,9 @@ def test_muon_select_deny_matches_table():
 
 
 # 옵티마이저 생성 정적 검사(설계서 4.5절 구조적 차단): optim_setup.py 밖에서 torch.optim.* / AdamScheduleFree(.from_adam) / Muon 을 부르면 안 된다.
-# 허용: 망 밖 모듈의 옵티마이저(train.py 의 wp_opt, co_opt). PENDING_1Z: 1Z 가 optim_setup 호출로 바꿀 train.main() 의 현행 생성 지점(1Z 에서 비운다).
+# 허용: 망 밖 모듈의 옵티마이저(train.py 의 wp_opt, co_opt). PENDING_1Z: 1Z 에서 train.main() 의 생성 지점을 전부 optim_setup 호출로 바꿔 비웠다.
 STATIC_ALLOWED = {("train.py", "wp_opt"), ("train.py", "co_opt")}
-PENDING_1Z = {("train.py", "opt"), ("train.py", "opt_phi"), ("train.py", "muon"), ("train.py", "fh_opt"), ("train.py", "opt_surv")}
+PENDING_1Z: set = set()
 
 
 def _optimizer_sites(path: Path) -> set:

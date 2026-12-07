@@ -25,11 +25,16 @@ from torch import nn
 MERGE_CHECKS = 3        # L3-a：显卡上每一对先自检几步才开始合并（见 Muon.step）
 
 
-def select(net: nn.Module, min_dim: int = 64) -> list[tuple[str, nn.Parameter, int]]:
+def select(net: nn.Module, min_dim: int = 64, deny: tuple | None = None) -> list[tuple[str, nn.Parameter, int]]:
     """交给 Muon 的参数：[(名字, 参数, 按第 0 维切成几块)]。nn.Linear（含注意力的 out_proj）的权重，两维都不小于 min_dim，
     且不是某个 nn.Sequential 头的最后一层（输出层）；注意力的 in_proj_weight 切成 3 块。
     候选未来读数头（fh_ 开头，model.future_head）有自己的 Adam，不交给 Muon；候选注意力头（ca_ 开头，model.cand_attn）清零初始化后
-    单独成一组 Adam（同格式 29 的 _v29），也不交给 Muon：打开它续训时 Muon 管的参数集合与检查点里的完全相同。"""
+    单独成一组 Adam（同格式 29 的 _v29），也不交给 Muon：打开它续训时 Muon 管的参数集合与检查点里的完全相同。
+    deny：排除的 (模块路径前缀, 后缀)；不给时取参数归属的唯一来源 optim_setup.muon_deny()（설계서 4.5절）。"""
+    if deny is None:
+        from .optim_setup import muon_deny      # 函数内导入：optim_setup 在模块顶层导入本模块
+        deny = muon_deny()
+    prefix, suffix = deny
     last = set()
     for mn, m in net.named_modules():
         if isinstance(m, nn.Sequential):
@@ -40,7 +45,7 @@ def select(net: nn.Module, min_dim: int = 64) -> list[tuple[str, nn.Parameter, i
     for mn, m in net.named_modules():
         if isinstance(m, nn.MultiheadAttention) and m.in_proj_weight is not None and m.in_proj_weight.requires_grad:
             out.append((f"{mn}.in_proj_weight", m.in_proj_weight, 3))
-        elif isinstance(m, nn.Linear) and mn not in last and min(m.weight.shape) >= min_dim and m.weight.requires_grad and not mn.startswith(("fh_", "ca_", "value_pub.", "value_pub_hl.", "surv_head.")) and not mn.endswith("_v29"):
+        elif isinstance(m, nn.Linear) and mn not in last and min(m.weight.shape) >= min_dim and m.weight.requires_grad and not mn.startswith(prefix) and not mn.endswith(suffix):
             out.append((f"{mn}.weight", m.weight, 1))
     return out
 

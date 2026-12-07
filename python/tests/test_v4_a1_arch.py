@@ -554,10 +554,30 @@ def test_survival_label():
 
 
 def test_optimizer_groups_cover_all_params():
-    """train.main 의 그룹 구성 규칙(SWITCH_GROUPS 끝에 xm/ts/surv, 공유 ID 표는 주 그룹)이 모든 파라미터를 정확히 한 번 덮는다."""
+    """train.main 의 그룹 구성 규칙(SWITCH_GROUPS 끝에 xm/ts/surv, 공유 ID 표는 주 그룹)이 모든 파라미터를 정확히 한 번 덮는다.
+    실제 A1 망에 train.main 과 같은 계획(optim_setup.plan_ownership)으로 주 Adam 을 만들어 덮임을 센다: 주 그룹 안 중복 0,
+    주 그룹 밖은 fh_opt 소유(fh_)뿐, 스위치 그룹 배열 = switch_groups_of(설정)."""
+    import dataclasses
+    from collections import Counter
+    from sts2rl import optim_setup as O
+    from sts2rl.config import TrainConfig
     assert [n for n, _ in T.SWITCH_GROUPS][-3:] == ["xm", "ts", "surv"]
     cfgd = dict(SMALL, **RUN9, **A1)
     assert T.switch_groups_of(cfgd)[-4:] == ["xm", "ts", "surv", "pub_hl"]
+    mc = ModelConfig(**cfgd)
+    torch.manual_seed(0)
+    net = PolicyValueNet(mc)
+    cfg = dataclasses.replace(TrainConfig(), model=mc, optimizer="muon", sf_adam=True, survival_coef=0.1)
+    plan = O.plan_ownership(net, cfg, 0)
+    opt, _ = O.build_adam(net, cfg, plan, torch.device("cpu"))
+    count = Counter(id(p) for g in opt.param_groups for p in g["params"])
+    named = dict(net.named_parameters())
+    assert max(count.values()) == 1
+    outside = sorted(n for n, p in named.items() if id(p) not in count)
+    assert outside and outside == sorted(plan.outside) and all(n.startswith("fh_") for n in outside)
+    assert list(plan.group_names()[-4:]) == ["xm", "ts", "surv", "pub_hl"] and plan.switch_layout == tuple(T.switch_groups_of(cfgd))
+    sid = [n for n in named if n.startswith("sid_")]
+    assert sid and set(sid) <= set(plan.layout[0][1])          # 공유 ID 표는 주 그룹
 
 
 def test_config_cli_v4_flags():
