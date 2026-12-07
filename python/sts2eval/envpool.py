@@ -6,32 +6,29 @@
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import selectors
 import struct
 import subprocess
-from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 import numpy as np
 
 from sts2env import protocol as P
-from sts2env.env import DEFAULT_DLL, REPO, EngineError, VecEnv
+from sts2env import env as _env
+from sts2env.env import EngineError, VecEnv
+from sts2env.runtime import csharp_fingerprint, find_headless_dll, find_rust_envd
 
-if TYPE_CHECKING:       # 1A(contract.py) 정의. 풀은 필드 몇 개만 덕 타이핑으로 읽는다
-    from .contract import EpisodeKind, EvalContract, ResetSpec
+# 백엔드 능력표(설계서 4.4절)는 계약 쪽 정의 하나만 쓴다. `contract.reset_request`가 계약 요구와 대조한다
+from .contract import CAPS_CSHARP, CAPS_RUST_ENVD, EpisodeKind, ResetSpec
 
-COMBAT, RUN = 0, 1      # EpisodeKind 값(actor.MODE_COMBAT, MODE_RUN). IntEnum이라 정수 비교가 그대로 맞는다
+if TYPE_CHECKING:       # 계약 객체는 필드 몇 개(obs_format·route_summary·game_version·reset_request)만 덕 타이핑으로 읽는다
+    from .contract import EvalContract
 
-# 백엔드 능력표(설계서 4.4절). `contract.reset_request`가 계약 요구와 대조한다
-CAPS_RUST = frozenset({"run", "combat", "route_summary", "loop_cut", "stall_turns", "snapshots", "privileged", "future_content"})
-CAPS_CSHARP = CAPS_RUST | {"any_character", "obs_format", "labels", "replay", "reseed", "first", "branch", "snapshot", "restore",
-                           "drop", "auto_gold_off", "oracle", "act_start"}
+COMBAT, RUN = EpisodeKind.COMBAT, EpisodeKind.RUN       # actor.MODE_COMBAT, MODE_RUN
 RUST_FORMAT = 27
-DEFAULT_ENVD = REPO.parent / "spire-mentor/sts2-rs/target/release/fool-envd"     # 1B(runtime.py) 병합 뒤 탐색으로 교체
 
 # 전투 과제에서 나오면 안 되는 런 전용 결정(설계서 4.4절 표, W1-7)
 RUN_ONLY = frozenset(int(P.DecisionKind[d]) for d in ("MAP", "SHOP", "REST_SITE", "EVENT", "TREASURE"))
@@ -100,10 +97,8 @@ class FrameGuard:
 
 def _request(contract: "EvalContract", spec: Any, caps: frozenset[str]) -> dict:
     """I-3: reset 요청은 계약만 만든다. 딕셔너리를 직접 넘기는 경로를 막고, 요청의 mode가 과제 종류와 맞는지 대조한다."""
-    if isinstance(spec, Mapping) or not hasattr(spec, "kind"):
+    if not isinstance(spec, ResetSpec):         # ResetSpec.__post_init__이 kind(EpisodeKind)·seed·combat_spec을 이미 검사했다
         raise TypeError(f"reset에는 ResetSpec만 넘긴다(딕셔너리 리터럴 금지, 설계서 I-3): {type(spec).__name__}")
-    if spec.kind is None or int(spec.kind) not in (COMBAT, RUN):
-        raise FrameGuardError(f"ResetSpec.kind가 없다: {spec.kind!r}")
     req = contract.reset_request(spec, caps)
     want = "run" if int(spec.kind) == RUN else "combat"
     if not isinstance(req, dict) or req.get("mode") != want:
@@ -142,10 +137,15 @@ class CsEnvPool(_PoolBase):
     backend = "csharp"
     caps = CAPS_CSHARP
 
-    def __init__(self, n: int, contract: "EvalContract", *, log: Any = subprocess.DEVNULL, dll: Path = DEFAULT_DLL, vec: Any = None):
+    def __init__(self, n: int, contract: "EvalContract", *, log: Any = subprocess.DEVNULL, dll: str | os.PathLike | None = None,
+                 vec: Any = None):
         super().__init__(contract)
-        self.dll = Path(dll)
-        self._vec = vec if vec is not None else VecEnv(n, dll=self.dll, labels=False, log=log, engine="csharp")
+        if vec is None:     # 탐색은 sts2env.runtime 하나(명시 지정이 틀리면 다른 후보로 넘어가지 않고 실패). 프로세스를 띄우기 전에 확인한다
+            self.dotnet, self.dll = _env.dotnet_path(), find_headless_dll(dll)
+            vec = VecEnv(n, dll=self.dll, labels=False, log=log, engine="csharp")
+        else:               # 단위 테스트의 가짜 VecEnv
+            self.dotnet, self.dll = None, Path(dll) if dll is not None else None
+        self._vec = vec
         self._killed: dict[int, str] = {}
 
     def __len__(self) -> int:
@@ -169,9 +169,9 @@ class CsEnvPool(_PoolBase):
         self._vec.envs[slot]._proc.p.kill()
 
     def fingerprint(self) -> dict:
-        # 엔진 지문의 정식 출처는 1B의 runtime.py다. 여기서는 DLL SHA256만 남긴다
-        sha = hashlib.sha256(self.dll.read_bytes()).hexdigest() if self.dll.is_file() else None
-        return {"backend": self.backend, "dll": str(self.dll), "dll_sha256": sha}
+        """엔진 지문(정식 출처 `runtime.csharp_fingerprint`: 어댑터 DLL과 그것이 읽는 sts2.dll의 SHA256)."""
+        fp = csharp_fingerprint(self.dll) if self.dll is not None else {}
+        return {"backend": self.backend, "dotnet": str(self.dotnet), "dll": str(self.dll), **fp}
 
     def close(self) -> None:
         self._vec.close()
@@ -283,7 +283,7 @@ class _Envd:
 class RustEnvPool(_PoolBase):
     """`fool-envd` 프로세스 여러 개. 모든 프로세스에 요청을 먼저 쓰고 `selectors`로 끝난 프로세스부터 읽는다."""
     backend = "rust-envd"
-    caps = CAPS_RUST
+    caps = CAPS_RUST_ENVD
 
     def __init__(self, n: int, contract: "EvalContract", *, procs: int = 1, binary: str | os.PathLike | None = None,
                  log: Any = subprocess.DEVNULL):
@@ -291,7 +291,7 @@ class RustEnvPool(_PoolBase):
             raise FrameGuardError(f"rust-envd는 관측 형식 {RUST_FORMAT}만 낸다: 계약 {contract.obs_format}")
         super().__init__(contract)
         self.n, self._log = int(n), log
-        self.binary = str(binary or os.environ.get("STS2_RUST_ENVD") or DEFAULT_ENVD)
+        self.binary = str(find_rust_envd(binary))     # 인자 > STS2_RUST_BIN > STS2_BIN_DIR·/root/bin·CARGO_TARGET_DIR·저장소
         self.per = -(-self.n // max(1, int(procs)))
         self._procs = [self._spawn(k) for k in range(-(-self.n // self.per))]
         self._faults: list[EnvFault] = []

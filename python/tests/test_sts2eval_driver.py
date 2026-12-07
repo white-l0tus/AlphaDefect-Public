@@ -1,12 +1,11 @@
 """sts2eval 절편 1C: EnvPool·FrameGuard·PyDriver·ShardSink·stats (설계서 4.4–4.7절, G1-e 부정 대조, G2-c 재개 원형).
 
-1A(contract.py, policy.py)와 병렬 개발이라 계약·러너는 설계서 4.2–4.3절 인터페이스를 따르는 경량 스텁으로 대신한다.
-실제 엔진 스모크(C#, fool-envd)는 실행 파일이 있을 때만 돈다.
+과제는 1A의 실제 `ResetSpec`을 쓴다. 계약·러너는 대본 구동을 위해 경량 스텁(설계서 4.2–4.3절 덕 타입)으로 대신한다.
+실제 엔진 스모크(C#, fool-envd)는 `sts2env.runtime`이 실행 파일을 찾을 때만 돈다.
 """
 from __future__ import annotations
 
 import json
-import os
 import struct
 import threading
 from dataclasses import dataclass, field
@@ -16,10 +15,11 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from sts2env import env as envmod
 from sts2env.env import EngineError
+from sts2env.runtime import RuntimeNotFound, find_dotnet, find_headless_dll, find_rust_envd
 from sts2env.protocol import CAND_INTS, HEADER_INTS, TOK_INTS, TOK_PRIV, DecisionKind as D, Obs, TokenKind as T
-from sts2eval.driver_py import Limits, PyDriver, run_identity
+from sts2eval.contract import EpisodeKind, Limits, ResetSpec
+from sts2eval.driver_py import PyDriver, run_identity
 from sts2eval.envpool import (COMBAT, RUN, CsEnvPool, EnvFault, Frame, FrameGuard, FrameGuardError, RustEnvPool, _decode_envd,
                               _request)
 from sts2eval.sink import CorruptShard, DuplicateRecord, ResumeMismatch, ShardSink, key_id, read_runs
@@ -28,13 +28,11 @@ from sts2eval.stats import diff, first_divergence, mcnemar_exact, paired_z, summ
 
 # ---------------------------------------------------------------- 스텁 ----
 
-@dataclass(frozen=True)
-class Spec:                         # ResetSpec(설계서 4.4절)의 필드 부분집합
-    kind: int
-    seed: str | None = None
-    ascension: int = 10
-    combat_spec: dict | None = None
-    tag: object = None
+def Spec(kind: EpisodeKind, seed: str | None = None, *, combat_spec: dict | None = None, tag: object = None) -> ResetSpec:
+    """실제 `ResetSpec`. 전투 과제는 seed를 버리고 빈 combat_spec을 채운다(대본은 tag로 찾는다)."""
+    if kind == COMBAT:
+        return ResetSpec(COMBAT, combat_spec=combat_spec if combat_spec is not None else {}, tag=tag)
+    return ResetSpec(kind, seed, tag=tag)
 
 
 @dataclass(frozen=True)
@@ -258,8 +256,10 @@ def test_cs_pool_reset_only_through_contract():
     i, req = pool._vec.sent[-1]
     assert i == 1 and req["op"] == "reset" and req["route_summary"] is True and "tag" not in req
     assert pool.last_request(1)["seed"] == "A"
-    with pytest.raises(FrameGuardError, match="ResetSpec.kind"):
-        pool.reset(0, Spec(None, "A"))
+    with pytest.raises(TypeError, match="ResetSpec"):             # 덕 타입 과제도 거부: kind 검사는 ResetSpec이 한다
+        pool.reset(0, SimpleNamespace(kind=RUN, seed="A", tag=None))
+    with pytest.raises(TypeError, match="EpisodeKind"):
+        ResetSpec(None, "A")
 
 
 def test_cs_pool_rejects_contract_mode_mismatch():
@@ -595,26 +595,23 @@ def test_first_divergence_and_top2_gap():
 
 # ------------------------------------------------------ 실제 엔진 스모크 ----
 
+def _found(find) -> Path | None:
+    try:
+        return find()
+    except RuntimeNotFound:
+        return None
+
+
 def _dotnet() -> Path | None:
-    for p in (os.environ.get("STS2_DOTNET"), Path.home() / ".dotnet/dotnet", Path.home() / ".dotnet9/dotnet"):
-        if p and Path(p).is_file():
-            return Path(p)
-    return None
+    return _found(find_dotnet)
 
 
 def _dll() -> Path | None:
-    for p in (os.environ.get("STS2_HEADLESS_DLL"), envmod.DEFAULT_DLL,
-              Path.home() / "sts2/AlphaDefect-Public/engine/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll"):
-        if p and Path(p).is_file():
-            return Path(p)
-    return None
+    return _found(find_headless_dll)
 
 
 def _envd() -> Path | None:
-    for p in (os.environ.get("STS2_RUST_ENVD"), Path.home() / "sts2/spire-mentor/sts2-rs/target/release/fool-envd"):
-        if p and Path(p).is_file():
-            return Path(p)
-    return None
+    return _found(find_rust_envd)
 
 
 class Decisions:
@@ -639,23 +636,22 @@ def _real(pool, contract, seeds):
 
 
 @pytest.mark.skipif(_dotnet() is None or _dll() is None, reason="dotnet 또는 Sts2Headless.dll 없음")
-def test_real_csharp_pool_smoke_and_route_summary_negative(monkeypatch):
-    monkeypatch.setattr(envmod, "DOTNET", _dotnet())
+def test_real_csharp_pool_smoke_and_route_summary_negative():
     c = Contract()
-    recs = _real(CsEnvPool(2, c, dll=_dll()), c, ["SMOKE0", "SMOKE1"])
+    recs = _real(CsEnvPool(2, c), c, ["SMOKE0", "SMOKE1"])
     assert len(recs) == 2 and all(r["result"]["steps"] > 0 for r in recs)
-    recs = PyDriver(CsEnvPool(1, c, dll=_dll()), Runner(c), Limits(120, None, None, 120.0), arm="x", hooks=[Decisions()]).run(
+    recs = PyDriver(CsEnvPool(1, c), Runner(c), Limits(120, None, None, 120.0), arm="x", hooks=[Decisions()]).run(
         [Spec(RUN, "SMOKE0")])
     assert "MAP" in recs[0]["hooks"]["decisions"]                     # 실제 지도 프레임이 FrameGuard를 통과
     bad = Contract(send_route_summary=False)                           # 계약은 요구하는데 reset에서 빠진 경우(S4)
     with pytest.raises(FrameGuardError, match="경로 요약"):
-        _real(CsEnvPool(1, bad, dll=_dll()), bad, ["SMOKE0"])
+        _real(CsEnvPool(1, bad), bad, ["SMOKE0"])
 
 
 @pytest.mark.skipif(_envd() is None, reason="fool-envd 없음")
 def test_real_rust_pool_smoke_and_route_summary_negative():
     c = Contract()
-    pool = RustEnvPool(3, c, procs=2, binary=_envd())
+    pool = RustEnvPool(3, c, procs=2)
     assert pool.fingerprint()["hello"]["format"] == 27
     try:
         recs = PyDriver(pool, Runner(c), Limits(120, None, None, 120.0), arm="first", hooks=[Decisions()]).run(
@@ -665,12 +661,12 @@ def test_real_rust_pool_smoke_and_route_summary_negative():
     assert len(recs) == 4 and all("MAP" in r["hooks"]["decisions"] for r in recs)
     bad = Contract(send_route_summary=False)
     with pytest.raises(FrameGuardError, match="경로 요약"):
-        _real(RustEnvPool(1, bad, binary=_envd()), bad, ["SMOKE0"])
+        _real(RustEnvPool(1, bad), bad, ["SMOKE0"])
 
 
 @pytest.mark.skipif(_envd() is None, reason="fool-envd 없음")
 def test_real_rust_pool_kill_restarts_process_and_faults_every_lost_game():
-    pool = RustEnvPool(3, Contract(), procs=1, binary=_envd())
+    pool = RustEnvPool(3, Contract(), procs=1)
     try:
         for s in range(3):
             pool.reset(s, Spec(RUN, f"K{s}", tag=s))

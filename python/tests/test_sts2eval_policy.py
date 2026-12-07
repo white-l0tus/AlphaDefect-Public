@@ -310,7 +310,7 @@ def test_contract_derivation_and_reset_matches_evaluator(tmp_path):
     blob = write_ckpt(p, small_net(), version=1000, manual_gold_start=500, manual_gold_span=2000)
     c = EvalContract.from_checkpoint(blob)
     assert (c.character, c.obs_format, c.route_summary, c.loop_cut, c.stall_turns, c.auto_gold) == ("IRONCLAD", FMT, True, True, 20, True)
-    assert c.limits == Limits(20000, None, 1800.0) and c.value_head == "v" and c.dedup == "off"
+    assert c.limits == Limits(run_steps=20000, combat_steps=TrainConfig().max_steps_combat, fight_steps=None, time_s=1800.0) and c.value_head == "v" and c.dedup == "off"
     # evaluator.py의 평가 reset 요청과 같은 딕셔너리
     tc = TrainConfig(); tc.route_summary, tc.loop_cut, tc.stall_turns, tc.eval_stall_turns = True, True, 8, 20
     lc = tc.cut_flags(evaluating=True)
@@ -336,7 +336,7 @@ def test_contract_override_requires_reason_and_is_recorded(tmp_path):
     assert c2.route_summary is False and c2.overrides[0][0] == "route_summary" and c2.fingerprint() != c.fingerprint()
     assert c.fingerprint() == EvalContract.from_checkpoint(torch.load(tmp_path / "c.pt", weights_only=False)).fingerprint()
     c3 = c.with_override(reason="과거 결과와 비교", limits=Limits.ability_test_compat())
-    assert c3.limits.steps_run == 6000
+    assert c3.limits.run_steps == 6000 and c3.limits.time_s == 600.0
     with pytest.raises(ContractError):
         c.with_override(reason="x", bogus=1)
     with pytest.raises(ContractError):

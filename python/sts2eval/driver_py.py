@@ -16,12 +16,13 @@ import os
 import time
 from collections import Counter, deque
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 
+from .contract import Limits
 from .envpool import RUN, EnvFault, Frame
 from .sink import make_record
 
@@ -34,24 +35,6 @@ if TYPE_CHECKING:
 CHECK_EVERY_S = 5.0     # 무응답 엔진 점검 주기(evaluator.play와 같다)
 GATHER_S = 0.002        # 프레임 모아 받기(evaluator.play와 같다)
 POLL_S = 1.0
-
-
-@dataclass(frozen=True)
-class Limits:
-    """런 한도(I-5). 기본값이 없다: 계약 기본값이나 명세의 명시값으로만 만들고 매니페스트에 남긴다. None은 한도 없음."""
-    run_steps: int | None
-    combat_steps: int | None
-    fight_steps: int | None
-    time_s: float | None
-    kill_grace_s: float = 60.0      # evaluator.play의 고정값
-
-    @classmethod
-    def ability_test_compat(cls) -> "Limits":
-        """과거 `tools/ability_test.py` 결과와 맞출 때(caps {"run": 6000}, time_cap 600초)."""
-        return cls(run_steps=6000, combat_steps=None, fight_steps=None, time_s=600.0)
-
-    def as_dict(self) -> dict:
-        return asdict(self)
 
 
 class StepOut(NamedTuple):

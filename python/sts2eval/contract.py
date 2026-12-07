@@ -62,14 +62,21 @@ CAPS_RUST_ENVD = frozenset({Cap.RUN, Cap.COMBAT, Cap.character("FOOL"), Cap.ROUT
 
 @dataclass(frozen=True)
 class Limits:
-    steps_run: int                  # config.max_steps_run
-    steps_fight: int | None         # config.max_steps_fight(None이면 전투당 한도 없음)
-    time_cap: float                 # config.eval_time_cap(초)
+    """런 한도(I-5). 계약이 체크포인트 config에서 유도하거나(`EvalContract.limits`) 명세가 명시한다. 기본값이 없고 None은 한도 없음.
+    `evaluator.play`의 `caps`·`time_cap`과 같은 의미이며 `PyDriver`가 그대로 집행한다."""
+    run_steps: int | None           # config.max_steps_run        (caps["run"])
+    combat_steps: int | None        # config.max_steps_combat     (caps["combat"])
+    fight_steps: int | None         # config.max_steps_fight      (caps["fight"]: 런 안 단일 전투, None이면 한도 없음)
+    time_s: float | None            # config.eval_time_cap(초)    (play의 time_cap)
+    kill_grace_s: float = 60.0      # evaluator.play의 고정값: time_s + 이 값이 지나도 무응답이면 엔진 종료
 
     @classmethod
     def ability_test_compat(cls) -> "Limits":
-        """과거 `tools/ability_test.py` 결과와 맞출 때의 한도(6,000스텝·600초). `with_override(reason=..., limits=...)`로만 쓴다."""
-        return cls(6000, None, 600.0)
+        """과거 `tools/ability_test.py` 결과와 맞출 때의 한도(caps {"run": 6000}, 600초). 계약에는 `with_override(reason=..., limits=...)`로만 쓴다."""
+        return cls(run_steps=6000, combat_steps=None, fight_steps=None, time_s=600.0)
+
+    def as_dict(self) -> dict:
+        return dataclasses.asdict(self)
 
 
 @dataclass(frozen=True)
@@ -179,8 +186,9 @@ class EvalContract:
                     stall_turns=int(st) if st and st > 0 else 0, auto_gold=not manual_gold, dedup=dedup_from_config(cfg),
                     attend=bool(mc.macro_attend), xmem=bool(mc.xmem_attn), value_head="v_pub" if mc.public_value_head else "v",
                     heads=frozenset(heads), vocab_n=int(blob.get("vocab_n") or VOCAB_N_LEGACY),
-                    limits=Limits(int(_cfg_get(cfg, "max_steps_run")), None if steps_fight is None else int(steps_fight),
-                                  float(_cfg_get(cfg, "eval_time_cap"))))
+                    limits=Limits(run_steps=int(_cfg_get(cfg, "max_steps_run")), combat_steps=int(_cfg_get(cfg, "max_steps_combat")),
+                                  fight_steps=None if steps_fight is None else int(steps_fight),
+                                  time_s=float(_cfg_get(cfg, "eval_time_cap"))))
         return cls(**vals, _base=tuple(vals.items()))
 
     def with_override(self, *, reason: str, **fields) -> "EvalContract":
