@@ -67,7 +67,7 @@ def _same_muon(net_a, mu_a, net_b, mu_b):
     assert all(sa["buf"][k].shape == p.shape for k, p in ((n, p) for n, p, _ in mu_a.items))
 
 
-@pytest.mark.parametrize("real", [False, True])
+@pytest.mark.parametrize("real", [False, pytest.param(True, marks=pytest.mark.slow)])     # real=True: 실물 크기(약 19초)
 @pytest.mark.parametrize("sf", [False, True])
 @pytest.mark.parametrize("nesterov", [True, False])
 def test_muon_merge_bitwise(real, sf, nesterov):

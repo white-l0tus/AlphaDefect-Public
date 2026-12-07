@@ -1,6 +1,8 @@
 from contextlib import closing
 import subprocess
 
+import pytest
+
 from sts2env.rust_collector import RustCollector
 from test_rust_collector import cfg as rust_config
 import torch
@@ -17,6 +19,7 @@ def make_batch(size, n, seed):
     return batch_of(obs, [int(i % 3 == 1) for i in range(size)], dedup="all")
 
 
+@pytest.mark.slow
 @torch.no_grad()
 def test_dynamic_actor(tmp_path):
     cfg = TrainConfig.from_args(["--actor-compile", "true"])

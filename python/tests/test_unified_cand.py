@@ -524,6 +524,7 @@ def _compile_batches():
     return out
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(SKIP_COMPILE, reason="STS2_CA_SKIP_COMPILE=1")
 @pytest.mark.parametrize("kw", [{**UC, **ARCH2, **FULL}, ARCH2], ids=["uc_arch2_full", "arch2"])
 def test_compile_dynamic_smoke(kw):
@@ -1231,6 +1232,7 @@ def test_split_autocast_dtype(device, k):
         assert result.dtype == heads[0](x).dtype == heads[1](x).dtype == torch.bfloat16
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(SKIP_COMPILE, reason="STS2_CA_SKIP_COMPILE=1")
 def test_forward_all_compiles_split(monkeypatch):
     # 다른 경로의 그래프 분리는 허용하되, _split 내부에서 발생하면 실패한다.
@@ -1268,6 +1270,7 @@ def test_precomputed_dense_indices_and_edge_bias():
     torch.testing.assert_close(original, shuffled, rtol=0, atol=0)
 
 
+@pytest.mark.slow
 def test_packed_forward_dynamic_bucket_layout():
     from torch._dynamo.testing import CompileCounter
 
@@ -1369,6 +1372,7 @@ def _cpu_stress_net(net):
     return net
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA SDPA 필요"))])
 def test_run8_packed_compile_stability(device):

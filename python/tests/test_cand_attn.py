@@ -582,6 +582,7 @@ def _shape_batches():
     return out
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(os.environ.get("STS2_CA_SKIP_COMPILE") == "1", reason="STS2_CA_SKIP_COMPILE=1")
 @pytest.mark.parametrize("dedup", ["off", "all"])
 def test_compile_dynamic(dedup):
@@ -1000,6 +1001,7 @@ def test_meta_cost():
     assert dt < 5e-3
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(os.environ.get("STS2_CA_SKIP_COMPILE") == "1", reason="STS2_CA_SKIP_COMPILE=1")
 def test_compile_dynamic_bucketed_direct():
     """torch.compile(dynamic=True) 下分桶的 _cand_attn：前向与反向（zc、ctx、ca_ 各参数的梯度）与即时执行一致、有限。"""
@@ -1045,6 +1047,7 @@ def _fixed_sizes_distinct(b, n_ctx=200, d=32):
     return len(set(sizes)) == len(sizes) and not (set(sizes) & consts)
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(os.environ.get("STS2_CA_SKIP_COMPILE") == "1", reason="STS2_CA_SKIP_COMPILE=1")
 def test_compile_tail_shapes_no_recompile():
     """尾桶（eager=True，CaTail）走 _ca_stack_eager（torch.compiler.disable）：热身一批后，6 批各不相同的尾桶 (W, K)
@@ -1081,6 +1084,7 @@ def test_compile_tail_shapes_no_recompile():
     assert seen == TAIL_SHAPES + [(24, 1), (17, 16), (40, 9), (64, 24)]
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(os.environ.get("STS2_CA_SKIP_COMPILE") == "1", reason="STS2_CA_SKIP_COMPILE=1")
 def test_compile_forward_all_tail_shapes_no_recompile():
     """学习端的用法（torch.compile(net.forward_all, dynamic=True)、真实组批、去重）：尾桶的形状每批都变，热身两批后编译次数不变。
@@ -1113,6 +1117,7 @@ def test_compile_forward_all_tail_shapes_no_recompile():
     assert len(set(counts[1:])) == 1, counts
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(os.environ.get("STS2_CA_SKIP_COMPILE") == "1", reason="STS2_CA_SKIP_COMPILE=1")
 @pytest.mark.parametrize("dedup", ["off", "all"])
 def test_compile_dynamic_bucketed_forward_all(dedup):

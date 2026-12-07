@@ -361,6 +361,7 @@ def _real_net():
     return PolicyValueNet(ModelConfig(**{k: v for k, v in mc.items() if k in ModelConfig.__dataclass_fields__}))
 
 
+@pytest.mark.slow
 def test_muon_real_scale_parity():
     """FOOL 检查点（fool_ema_v24181）同配置的网络：44 个二维权重、9 个形状组，免调度 + Nesterov，两步（第二步跳过）逐位相同。"""
     with one_thread():

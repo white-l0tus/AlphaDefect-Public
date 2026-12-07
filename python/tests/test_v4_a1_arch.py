@@ -467,6 +467,7 @@ def test_cross_arch_teacher_kl(tmp_path):
 
 # ---------------------------------------------------------------- 4. torch.compile(dynamic=True)
 
+@pytest.mark.slow
 def test_compile_cpu_padded_a1():
     from torch._dynamo.utils import counters
     net = net_of(**A1).train()

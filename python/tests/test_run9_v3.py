@@ -105,6 +105,7 @@ def test_rust_ddp(tmp_path, rust_config, device):
                            initial)
 
 
+@pytest.mark.slow
 def test_compile_run9_width():
     from torch._dynamo.utils import counters
 
