@@ -43,6 +43,14 @@ python3 -I golden_cs_hash.py --dll ../Sts2Headless/bin/Release/net9.0/Sts2Headle
 전투 UID 유무·행동 키 유일성(C-IN-5), 길이 공식(C-IN-2), CRC, `I-PURE`, `ExpectRoute` 대 경로 요약 토큰을 대조한다. 어긋나면 종료 코드 1.
 `--kit-fmt 29` 는 음성 대조(반드시 실패해야 한다). `LiveContext` 는 모드처럼 리플렉션으로 채운다.
 
+## 시간 예산(킬스위치)
+
+`Build + Serialize` 시간(`FrameMeta.EncodeMs`)이 `HardBudgetMs`(기본 50 ms)를 `HardBudgetStreak`(기본 3)회 **연속**으로 넘길 때만 키트를 끈다.
+초기 JIT(`WarmupCaptures`, 기본 1)와 결정 종류별 첫 포착(`WarmupPerKind`)은 검사에서 빠지고 연속 횟수를 늘리지도 끊지도 않는다.
+단발 초과·소프트 예산(5 ms) 초과는 `FrameMeta.BudgetWarning`(로그 메타 경고)과 `SlowStreak` 로만 남는다.
+2026-12-07 G1 실게임에서 32프레임 p50 0.78 ms 뒤 .NET GC 1회 30.8 ms 가 옛 기준(16.6 ms 단발)으로 레인을 영구히 꺼서 완화했다.
+`dotnet Sts2LiveFrame.Check.dll --budget-selftest` 가 이 판정(`EncodeBudget`)을 합성 시간 열로 시험한다(G1 시퀀스 재현 포함).
+
 ## 결정 종류와 자동 단계
 
 - `Capture(ctx)` 는 `ctx.Screen` 의 결정을 `DecisionRules` 로 열거해 프레임과 후보별 핸들을 낸다. 필수 입력이 없거나 결정 지점이 아니면

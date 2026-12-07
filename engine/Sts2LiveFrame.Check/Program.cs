@@ -6,6 +6,7 @@
 //                                  [--grant SCROLL_BOXES,...] (첫 결정 전에 유물을 얻게 해 드문 화면을 강제: SCROLL_BOXES = 카드 묶음)
 //   STS2_FORCE_CRYSTAL_SPHERE=1 을 주면 미지 방 이벤트가 전부 수정구가 된다(헤드리스 FakeScreens 의 핵대조용 스위치).
 //   dotnet Sts2LiveFrame.Check.dll --golden 골든.jsonl [...]   골든 테이프 재생: 전 결정 종류 L1-b + 골든 cs_hash 사슬(Golden.cs)
+//   dotnet Sts2LiveFrame.Check.dll --budget-selftest            인코딩 시간 예산(킬스위치) 시퀀스 시험(SelfTests.cs)
 //
 // 무작위 런 모드는 헤드리스로 무작위 합법 수 런을 진행하며 매 결정에서(전 결정 종류):
 //   1. 키트: 헤드리스의 모델 객체로 LiveContext 를 리플렉션으로 채워 FrameKit.Capture — 실게임 경로(DecisionRules + 키트 접합부 + 링크된 인코더)
@@ -19,6 +20,8 @@ using System.Runtime.CompilerServices;
 using Sts2Headless;
 
 GameAssemblies.Register();
+if (args.Contains("--budget-selftest"))
+    return SelfTests.Budget(Check.Arg(args, "--kit", AppContext.GetData("Sts2LiveFrameDll") as string ?? "Sts2LiveFrame.dll"));
 return args.Contains("--golden") ? GoldenCheck.Run(args) : Check.Run(args);
 
 static class Check

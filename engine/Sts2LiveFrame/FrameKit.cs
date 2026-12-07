@@ -27,12 +27,20 @@ public sealed class KitOptions
     public int? ObsFormat { get; init; }
     /// <summary>I-PURE 순수성 검사(그림자·디버그 모드에서 켠다).</summary>
     public bool PurityCheck { get; init; } = true;
-    /// <summary>경고만 남기는 인코딩 시간(ms). 설계서 4.2.5 의 p99 목표.</summary>
+    /// <summary>경고만 남기는 인코딩 시간(ms). 설계서 4.2.5 의 p99 목표. 넘으면 FrameMeta.BudgetWarning 에 기록한다.</summary>
     public double SoftBudgetMs { get; init; } = 5.0;
-    /// <summary>이 시간(ms)을 넘기면 키트를 끈다(60fps 한 프레임). 0 이하면 끄지 않는다.</summary>
-    public double HardBudgetMs { get; init; } = 16.6;
-    /// <summary>예산 검사에서 빼는 첫 포착 수(JIT 예열).</summary>
-    public int WarmupCaptures { get; init; } = 3;
+    /// <summary>
+    /// 차단 기준 인코딩 시간(ms). 이 값을 <see cref="HardBudgetStreak"/> 회 연속으로 넘길 때만 키트를 끈다. 0 이하면 끄지 않는다.
+    /// G1 실게임(2026-12-07): 32프레임 p50 0.78 ms 뒤 .NET GC 1회 30.8 ms 로 16.6 ms 단발 기준이 레인을 영구히 껐다 → 50 ms × 연속 3회로 완화.
+    /// 단발 초과는 FrameMeta.BudgetWarning(로그 메타 경고)로만 남긴다.
+    /// </summary>
+    public double HardBudgetMs { get; init; } = 50.0;
+    /// <summary>차단에 필요한 연속 초과 횟수(1 이면 단발 차단).</summary>
+    public int HardBudgetStreak { get; init; } = 3;
+    /// <summary>예산 검사에서 빼는 첫 포착 수(초기 JIT 예열).</summary>
+    public int WarmupCaptures { get; init; } = 1;
+    /// <summary>결정 종류마다 첫 포착도 예산 검사에서 뺀다(종류마다 인코더 경로가 처음 JIT 된다). 빠진 포착은 연속 횟수를 늘리지도 끊지도 않는다.</summary>
+    public bool WarmupPerKind { get; init; } = true;
     /// <summary>반복 국면 절단(학습 호스트의 loop_cut, 설계서 4.2.3: 실게임에서도 그대로 적용).</summary>
     public bool LoopCut { get; init; } = true;
     /// <summary>보상 화면의 금화를 결정 대신 Auto(TakeReward)로 답한다(학습 호스트 기본).</summary>
@@ -137,6 +145,12 @@ public sealed class FrameMeta
     public string Screen { get; internal init; } = "";
     /// <summary>후보 열거(DecisionRules) 시간(ms). EncodeMs 에는 들어가지 않는다.</summary>
     public double RulesMs { get; internal init; }
+    /// <summary>예산 경고(소프트 초과, 또는 차단 기준 단발 초과 "n/3"). 없으면 null. 모드는 그대로 로그 메타에 남긴다.</summary>
+    public string? BudgetWarning { get; internal init; }
+    /// <summary>차단 기준(HardBudgetMs) 연속 초과 횟수(이 포착 포함).</summary>
+    public int SlowStreak { get; internal init; }
+    /// <summary>이 포착이 예산 검사에서 빠졌는가(초기 JIT, 결정 종류별 첫 포착).</summary>
+    public bool BudgetExempt { get; internal init; }
 }
 
 /// <summary>
@@ -183,6 +197,7 @@ public static class FrameKit
     static bool _ready;
     static int _mainThread = -1;
     static int _captures;
+    static EncodeBudget _budget = new(new KitOptions());
 
     /// <summary>Init 결과(아직 안 불렀으면 null).</summary>
     public static KitInfo? Info => _info;
@@ -270,6 +285,7 @@ public static class FrameKit
                 info.CompatMissing = missing;
                 if (missing.Count > 0) return Fail(info, $"GameCompat: {missing.Count} required game member(s) missing", sw, notes);
 
+                _budget = new EncodeBudget(_options);
                 _mainThread = Environment.CurrentManagedThreadId;
                 _ready = true;
                 info.Ok = true;
@@ -350,6 +366,9 @@ public static class FrameKit
                 labels.Add(Label(ch));
             }
 
+            // 시간 예산(설계서 4.2.5, G1 피드백): 단발 초과는 경고만, 차단 기준 연속 초과 HardBudgetStreak 회에서만 끈다.
+            var (exempt, warn, slowKill) = _budget.Observe(ms, (int)d.Kind);
+
             var cm = CombatManager.Instance;
             bool inCombat = cm.IsInProgress && me.PlayerCombatState != null;
             var frame = new LiveFrame
@@ -365,13 +384,14 @@ public static class FrameKit
                     Round = me.Creature.CombatState?.RoundNumber ?? 0, Turn = me.PlayerCombatState?.TurnNumber ?? 0,
                     VocabMissing = obs.Header[14], Step = session.Run.Steps,
                     Screen = plan.Screen.ToString(), RulesMs = swRules.Elapsed.TotalMilliseconds,
+                    BudgetWarning = warn, SlowStreak = _budget.Streak, BudgetExempt = exempt,
                 },
             };
 
             // 꺼짐 조건(설계서 4.2.5). 프레임은 그대로 돌려줘 모드가 사유와 함께 기록하게 한다.
             if (diffs.Count > 0) Disable("I-PURE violation: " + string.Join(", ", diffs));
-            else if (_options.HardBudgetMs > 0 && _captures > _options.WarmupCaptures && ms > _options.HardBudgetMs)
-                Disable($"encode {ms:0.0} ms > hard budget {_options.HardBudgetMs} ms");
+            else if (slowKill)
+                Disable($"encode > hard budget {_options.HardBudgetMs} ms for {_budget.Streak} consecutive captures (last {ms:0.0} ms)");
             return frame;
         }
         catch (Exception e)
@@ -471,6 +491,35 @@ public static class FrameKit
             return ch.B is Creature t ? $"{a} -> {(t.IsPlayer ? "self" : t.Name)}" : a;
         }
         catch { return ch.Label; }
+    }
+}
+
+/// <summary>
+/// 인코딩 시간 예산 판정(설계서 4.2.5, 2026-12-07 G1 피드백). 초기 JIT(WarmupCaptures)와 결정 종류별 첫 포착은 검사에서 빠지고
+/// (연속 횟수를 늘리지도 끊지도 않는다), 단발 초과는 경고만 남기며, HardBudgetMs 를 HardBudgetStreak 회 연속으로 넘길 때만 끄라고 답한다.
+/// </summary>
+internal sealed class EncodeBudget(KitOptions o)
+{
+    int _captures;
+    readonly HashSet<int> _seenKinds = new();
+
+    /// <summary>차단 기준 연속 초과 횟수(마지막 Observe 포함).</summary>
+    internal int Streak { get; private set; }
+
+    internal (bool exempt, string? warning, bool kill) Observe(double ms, int kind)
+    {
+        _captures++;
+        bool firstOfKind = _seenKinds.Add(kind);
+        bool exempt = _captures <= o.WarmupCaptures || (o.WarmupPerKind && firstOfKind);
+        if (exempt) return (true, ms > o.SoftBudgetMs ? $"encode {ms:0.0} ms (warm-up, exempt)" : null, false);
+        if (o.HardBudgetMs > 0 && ms > o.HardBudgetMs)
+        {
+            Streak++;
+            int need = Math.Max(1, o.HardBudgetStreak);
+            return (false, $"encode {ms:0.0} ms > hard budget {o.HardBudgetMs} ms ({Streak}/{need} consecutive)", Streak >= need);
+        }
+        Streak = 0;
+        return (false, ms > o.SoftBudgetMs ? $"encode {ms:0.0} ms > soft budget {o.SoftBudgetMs} ms" : null, false);
     }
 }
 
