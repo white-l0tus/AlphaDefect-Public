@@ -389,8 +389,10 @@ def _train_groups(net, mcfg, head_own_clip=False):
     from sts2rl import optim_setup as O
     from sts2rl.config import TrainConfig
     plan = O.plan_ownership(net, dataclasses.replace(TrainConfig(), model=mcfg, head_own_clip=head_own_clip), 0)
-    return {"groups": plan.param_groups(net), "fh_params": plan.params(net, O.FH), "ca_params": plan.group(net, "ca"),
-            "uc_params": plan.group(net, "uc"), "own_clip": plan.clip_groups(net)}
+    groups = plan.param_groups(net)
+    at = dict(zip(plan.group_names(), groups))      # ca_params / uc_params 与原来一样就是 groups 里的那个列表对象（调用方用 is 比较）
+    return {"groups": groups, "fh_params": plan.params(net, O.FH), "ca_params": at.get("ca", []), "uc_params": at.get("uc", []),
+            "own_clip": plan.clip_groups(net)}
 
 
 def _fake_steps(net, opt, muon=None, fh_opt=None, fh_params=(), n=2):
