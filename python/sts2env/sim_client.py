@@ -19,8 +19,9 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from .env import DOTNET, EngineError, _Process
+from .env import EngineError, _Process, dotnet_path
 from .protocol import Obs, parse
+from .runtime import dotnet_env
 
 REPO = Path(__file__).resolve().parents[2]
 DEFAULT_SIM_DLL = REPO / "engine" / "Sts2SimServe" / "bin" / "Release" / "net9.0" / "Sts2SimServe.dll"
@@ -43,9 +44,9 @@ class SimClient:
         if tables and not vocab:
             raise ValueError("用移植版观测编码器时词表与 sim_tables.json 都要给")
         self._proc = _Process.__new__(_Process)     # 只借它的读写；命令行多一个词表参数，自己拉起
-        env = dict(os.environ, DOTNET_ROOT=str(DOTNET.parent), DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_TieredPGO="1")
-        self._proc.p = subprocess.Popen([str(DOTNET), str(self.dll), "serve"] + ([str(vocab)] if vocab else []) + ([str(tables)] if tables else []),
-                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=env, bufsize=0)
+        dotnet = dotnet_path()      # 호출 시점에 찾는다: env.DOTNET 대입이 임포트 순서와 무관하게 반영된다
+        self._proc.p = subprocess.Popen([str(dotnet), str(self.dll), "serve"] + ([str(vocab)] if vocab else []) + ([str(tables)] if tables else []),
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=dotnet_env(dotnet), bufsize=0)
         self.inflight = 0          # 已发出、还没读的请求数
         self.last_raw: bytes | None = None
 

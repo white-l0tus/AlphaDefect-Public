@@ -13,7 +13,6 @@ from .protocol import Obs, parse
 
 REPO = Path(__file__).resolve().parents[2]
 DEFAULT_DLL = REPO / "engine" / "Sts2Headless" / "bin" / "Release" / "net9.0" / "Sts2Headless.dll"
-DOTNET = Path.home() / ".dotnet" / "dotnet"
 # Rust 引擎（rust-engine/，`sts2-serve frames` 与 C# 的 serve 同协议）；租用机上放 musl 静态版，用 STS2_RUST_BIN 指定
 RUST_BIN = Path(os.environ.get("STS2_RUST_BIN", REPO / "rust-engine" / "target" / "release" / "sts2-serve"))
 ENGINES = ("csharp", "rust")
@@ -28,17 +27,31 @@ def default_engine() -> str:
     return os.environ.get("STS2_ENGINE", "csharp")
 
 
+def __getattr__(name: str) -> Path:
+    """``env.DOTNET``은 처음 읽을 때 찾는다. 대입하면 모듈 전역이 생겨 이 함수를 거치지 않고, 그 값이 탐색에 우선 쓰인다."""
+    if name == "DOTNET":
+        return dotnet_path()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def dotnet_path() -> Path:
+    """실행에 쓸 dotnet. 탐색 순서와 오류는 sts2env.runtime.find_dotnet."""
+    from . import runtime      # 여기서 가져와야 ``python -m sts2env.runtime``이 경고 없이 돈다
+    return runtime.find_dotnet(assigned=globals().get("DOTNET"))
+
+
 class _Process:
-    def __init__(self, dll: Path, log: Any, engine: str = "csharp"):
+    def __init__(self, dll: Path | None, log: Any, engine: str = "csharp"):
         if engine not in ENGINES:
             raise ValueError(f"未知引擎 {engine}（可选 {ENGINES}）")
         if engine == "rust":
             # Rust 引擎不支持候选文字（labels）、中途开局（act_start）与路线摘要（route_summary），见 frames.rs
             cmd, env = [str(RUST_BIN), "frames"], None
         else:
-            cmd = [str(DOTNET), str(dll), "serve"]
-            env = dict(os.environ, DOTNET_ROOT=str(DOTNET.parent), DOTNET_CLI_TELEMETRY_OPTOUT="1",
-                       DOTNET_TieredPGO="1")
+            from . import runtime
+            dotnet = dotnet_path()
+            cmd = [str(dotnet), str(dll or runtime.find_headless_dll()), "serve"]
+            env = runtime.dotnet_env(dotnet)
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=env, bufsize=0)
 
     def send(self, req: dict) -> None:
@@ -79,7 +92,7 @@ class Sts2Env:
     step(action)：action 为候选下标（0 .. obs.num_actions-1）。
     """
 
-    def __init__(self, dll: Path = DEFAULT_DLL, labels: bool = False, log: Any = subprocess.DEVNULL, engine: str | None = None):
+    def __init__(self, dll: Path | None = None, labels: bool = False, log: Any = subprocess.DEVNULL, engine: str | None = None):
         self.engine = engine or default_engine()
         self._proc = _Process(dll, log, self.engine)
         self.labels = labels
@@ -149,7 +162,7 @@ class Sts2Env:
 class VecEnv:
     """N 个引擎进程。请求先全部发出、再依次读取，各进程并行计算。"""
 
-    def __init__(self, n: int, dll: Path = DEFAULT_DLL, labels: bool = False, log: Any = subprocess.DEVNULL,
+    def __init__(self, n: int, dll: Path | None = None, labels: bool = False, log: Any = subprocess.DEVNULL,
                  engine: str | None = None):
         self._args = (dll, labels, log, engine or default_engine())
         self.envs = [Sts2Env(*self._args) for _ in range(n)]

@@ -1,15 +1,15 @@
 """Pillar 1 프로토콜 2 다중 환경 수집기."""
 import json
-import os
 import struct
 import subprocess
 
 import numpy as np
 
 from . import protocol as p
-from .env import EngineError, REPO
+from .env import EngineError
+from .runtime import RUST_TARGET, find_rust_envd
 
-DEFAULT_BIN = REPO.parent / "spire-mentor/sts2-rs/target/release/fool-envd"
+DEFAULT_BIN = RUST_TARGET / "release" / "fool-envd"      # 테스트가 참조. 실행 파일은 find_rust_envd가 찾는다
 
 
 def decode_batch(body, expected):
@@ -69,7 +69,7 @@ def decode_batch(body, expected):
 
 class RustCollector:
     def __init__(self, cfg, log):
-        binary = cfg.rust_bin or os.environ.get("STS2_RUST_BIN") or DEFAULT_BIN
+        binary = find_rust_envd(cfg.rust_bin or None)
         self.process = subprocess.Popen([binary, "multi"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log)
         self.pending = {}
         self.seq = [0] * cfg.envs_per_actor
