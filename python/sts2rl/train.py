@@ -2693,8 +2693,8 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                     if co is not None:      # 结果头：单独的损失与 Adam 步，只读主干的 detach 副本（不进 loss，不影响策略与价值的梯度）
                         cm = co_batch["co_m"]
                         if bool(cm.sum() > 0):
-                            hl_c, pl_c = co(co_g, net.id_emb, co_batch["co_vid"])
-                            l_ch = ((-(hl_target(co_batch["co_hp"], co.edges, 0.75) * F.log_softmax(hl_c, -1)).sum(-1)) * cm).sum() / cm.sum()
+                            co_hl, pl_c = co(co_g, net.id_emb, co_batch["co_vid"])      # hl_c(HL 상수)를 덮어쓰지 않게 다른 이름
+                            l_ch = ((-(hl_target(co_batch["co_hp"], co.edges, 0.75) * F.log_softmax(co_hl, -1)).sum(-1)) * cm).sum() / cm.sum()
                             pm_ = ((co_batch["co_y"] >= 0) & (co_batch["co_vid"] > 0)).float() * cm[:, None]
                             l_cp = (F.binary_cross_entropy_with_logits(pl_c, co_batch["co_y"].clamp(min=0), reduction="none") * pm_).sum() / pm_.sum().clamp(min=1)
                             co_opt.zero_grad(set_to_none=True)
