@@ -25,8 +25,20 @@ from .content import content_table, legacy_content_names, remap_columns
 from sts2env.protocol import TokenKind, Zone
 
 from .features import N_POOLS
+# 가중치 사전 적재 규칙(새 헤드 표, 어휘 행, load_state)은 model_state.py 에 있고 여기서 다시 내보낸다(설계서 4.3절 등급 A).
+# UNK_ID 는 동결 구역의 _vemb 가 이 모듈의 전역으로 읽는다(값은 F0-a 상수 지문으로 고정).
+from .model_state import (  # noqa: F401
+    _NEW_HEADS, _REMAP_SEEN, _VOCAB_TABLES, UNK_ID, WAS_UNK_PREFIXES, checkpoint_content_names, load_state, was_unk_ids, zero_new_vocab,
+)
+
+# ================================================================================================ 동결 구역 안내
+# 설계서 4.3절 등급 C(동결): 컴파일 역전파 사고(원인 미상, forward_all 분할판의 비유한 기울기) 때문에 파일·이름·본문을 바꾸지 않는다.
+# 주석만 추가할 수 있다. 구역: ModelConfig 와 아키텍처 상수, _mha, CandAttnBlock, XRead, PolicyValueNet 전체(__init__ 의 등록 순서 포함),
+# 토큰 종류 상수, _split_v*, _split, _zero_sum, _install_ca_eager. 지문 대조: tests/test_frozen_zone.py, refactor_gate F0-a
+# (함수 55개 · 읽는 상수 36개 · __module__ == "sts2rl.model"). 아키텍처 변경은 8.3절의 규약대로 그 자리에 넣고 기준선을 다시 찍는다.
 
 
+# ---------------------------------------------------------------- 동결 구역 부속 시작: ModelConfig(필드 이름·순서·기본값은 F0-c)
 @dataclass
 class ModelConfig:
     vocab_size: int = 4096          # 预留余量，新内容追加 ID 时不必改网络形状
@@ -142,8 +154,10 @@ class ModelConfig:
     # V4-E 생존 곡선 보조 헤드: 전역 표현 g에서 마일스톤 4개(1막 보스, 2막 보스, 3막 보스1, 최종 클리어) 도달 확률(BCE)과
     # 사망 층 분포(SURV_BINS 범주, 마지막 범주는 클리어; CE)를 예측한다. 보상에는 들어가지 않는 표현 학습용 보조 손실(TrainConfig.survival_coef)
     survival_head: bool = False
+# ---------------------------------------------------------------- 동결 구역 부속 끝: ModelConfig
 
 
+# ---------------------------------------------------------------- 동결 구역 부속 시작: 아키텍처 상수(F0-a 상수 지문)
 # 预知记录的编码数：类别（0–11）× 本类里的先后（0–3）；子类（稀有度、是否升级、房间类型等，0–31）另一张表。见 features.collate_ragged
 ORC_SLOTS, ORC_SUBS = 12 * 4, 32
 
@@ -166,6 +180,7 @@ PLE_TOK_COLS = ((0, 1, 2, 16, 17, 18, 19, 3), (0, 1, 2, 6, 7, 8, 16, 17), (0, 5,
 PLE_CAND_COLS = ((4, 5, 6, 8, 9, 10, 11, 12), (0, 1, 2, 3, 4, 5, 6, 7))
 SURV_MILESTONES = 4                          # 1막 보스, 2막 보스, 3막 보스1, 최종 클리어
 SURV_BINS = 56                               # 사망 층 0–54 + 클리어(55)
+# ---------------------------------------------------------------- 동결 구역 부속 끝: 아키텍처 상수
 
 
 def packed_meta(core_idx: np.ndarray, core_mask: np.ndarray) -> dict:
@@ -464,6 +479,8 @@ def batch_tensors(v):
             yield from batch_tensors(x)
 
 
+# ================================================================================================ 동결 구역 시작(설계서 4.3절 등급 C)
+# _mha · CandAttnBlock · XRead · PolicyValueNet · 토큰 종류 상수 · _split_v* · _split · _zero_sum. 주석 외 변경 금지(tests/test_frozen_zone.py)
 def _mha(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, bias: torch.Tensor, heads: int) -> torch.Tensor:
     """多头注意力：q [B, Lq, d]，k、v [B, Lk, d]，bias 为可广播到 [B, H, Lq, Lk] 的加性偏置（与 q 同类型）。"""
     B, Lq, d = q.shape
@@ -1758,62 +1775,7 @@ def _zero_sum(score: torch.Tensor, cs: torch.Tensor, B: int) -> torch.Tensor:
     cnt = s.new_zeros(B).index_add_(0, cs, torch.ones_like(s)).clamp(min=1.0)
     mean = s.new_zeros(B).index_add_(0, cs, s) / cnt
     return (s - torch.index_select(mean, 0, cs)).to(score.dtype)
-
-
-# 新增的头 → 旧检查点没有它时从哪个头复制（None 为保持随机初始化）
-_NEW_HEADS = {"rcy_": None, "feat_v29.": None, "cand_v29.": None, "phi_mlp.": None, "cand_mlp_m.": "cand_mlp.", "value_mlp_m.": "value_mlp.", "boss_emb.": None, "move_in.": None, "move_out.": None,
-              "feat_x.": None, "cand_feat_x.": None, "content_proj.": None, "feat_c.": None, "pool_n": None,
-              "priv_enc.": None, "priv_roll.": None, "feat_v11.": None,
-              "feat_v13.": None, "bind_pw_in.": None, "bind_pw_out.": None, "bind_pool_in.": None, "bind_pool_out.": None,
-              "boss2_emb.": None, "feat_v14.": None, "hist_lin.": None, "hist_n_emb.": None, "hist_e_emb.": None,
-              "feat_v15.": None, "stage_lin.": None, "cand_feat_v15.": None,
-              "enc_next.": None, "enc_bag.": None, "enc_seen.": None, "draw_lin.": None, "feat_v16.": None, "cand_feat_v16.": None, "gain_gate": None,
-              "shop_lin.": None, "pw_order.": None, "ret_gate": None,
-              "v18_lin.": None, "map_v18.": None, "bridge_gate": None,
-              "cand_v19.": None, "v19_lin.": None, "shop_gate": None, "feat_v19.": None, "cand_v26.": None, "feat_v27.": None,
-              "fut_emb.": None, "fut_slot.": None, "fut_in.": None, "fut_out.": None,
-              "orc_emb.": None, "orc_slot.": None, "orc_sub.": None, "orc_in.": None, "orc_out.": None,
-              "value_hl.": None, "value_hl_m.": None, "hl_beta": None, "value_aux.": None, "kind_x.": None,
-              "fh_pred.": None, "fh_res.": None, "ca_": None, "uc_": None, "ca_edge_": None,
-              # v4(xmem_attn, typed_stem, survival_head): run9_v3 검사점을 이 플래그만 켠 망에 실을 때 새 층은 초기값 그대로(공유 ID 표는 이식 불가)
-              "xm_": None, "ts_": None, "surv_": None}
-
-
-# 嵌入表里按词表 ID 取行的三张表；游戏更新后词表只追加，新 ID 的行要清零（见 zero_new_vocab）
-_VOCAB_TABLES = ("id_emb.weight", "aux_emb.weight", "cand_id_emb.weight", "fut_emb.weight", "orc_emb.weight", "sid_emb.weight")
-UNK_ID = 1          # 词表的 <unk>（vocab.txt 第 2 行；引擎 Vocab.Unknown）
-
-# 旧版游戏里就有、只是当时不在词表里（观测记为 <unk>）的键，按前缀列出。后来补进了词表，对老检查点来说它们是新 ID：
-# 载入时这些行不清零，而是取 <unk> 那一行，老模型看到的输入与旧版逐位相同，续训时再各自学开。
-# - 涅奥开局的 30 个遗物选项（EVENTOPT:NEOW.pages.INITIAL.options.<遗物>）：v0.111.0 及以前本地化里没有逐项的键，一直记 <unk>（遗物本身在附加 ID）；
-#   v0.113.0 适配时 Catalog.AllKeys 照 Neow.cs 的 RelicOption<T> 列出，追加在词表末尾（第 2,527–2,556 号）
-WAS_UNK_PREFIXES = ("EVENTOPT:NEOW.pages.INITIAL.options.",)
-
-
-def was_unk_ids(vocab: list[str] | None = None) -> list[int]:
-    """词表里 WAS_UNK_PREFIXES 开头的键的 ID；vocab 不给时读 engine/catalog/vocab.txt。"""
-    if vocab is None:
-        from .catalog import Catalog
-        vocab = Catalog().vocab
-    return [i for i, k in enumerate(vocab) if k.startswith(WAS_UNK_PREFIXES)]
-
-
-@torch.no_grad()
-def zero_new_vocab(net: nn.Module | dict, lo: int, hi: int, was_unk: list[int] | None = None) -> int:
-    """词表从 lo 项追加到 hi 项（游戏更新）：把新 ID 的嵌入行清零（技术路线第八节“新输入对应权重补 0”）。
-    这些行从没被用到，梯度一直为 0，Adam 也不会更新它们，一直是建网时的随机值；不清零，新内容在网络看来就是一段噪声。
-    清零后新卡牌、遗物只靠类型、区域和数值特征表示，旧内容的输出不变。
-    新 ID 里旧版就有、当时记 <unk> 的（was_unk，不给时按 WAS_UNK_PREFIXES 从词表找）改取 <unk> 那一行：老模型在旧版看到的就是 <unk>，
-    清零反而让输入变了（2026-11-13，涅奥开局的遗物选项）。net 也可以是 state_dict 形式的字典（滑动平均权重）。返回取 <unk> 的行数。"""
-    sd = net.state_dict() if isinstance(net, nn.Module) else net
-    ids = [i for i in (was_unk_ids() if was_unk is None else was_unk) if lo <= i < hi]
-    for k in _VOCAB_TABLES:
-        if k in sd:         # fut_emb 只在 future_content 打开时才有
-            sd[k][lo:hi] = 0
-            ids_k = [i for i in ids if i < sd[k].shape[0]]      # 공유 ID 표(sid_emb)는 vocab_size보다 행이 적을 수 있다
-            if ids_k:
-                sd[k][ids_k] = sd[k][UNK_ID].clone()
-    return len(ids)
+# ================================================================================================ 동결 구역 끝
 
 
 CO_BINS = 41        # 战后血量（占开战时最大生命的比例，0–1）的分桶数
@@ -1854,84 +1816,6 @@ def held_potion_ids(o) -> np.ndarray:
     return out
 
 
-_REMAP_SEEN: set = set()
-
-
-def checkpoint_content_names(net: nn.Module, w, content_names=None) -> tuple[str, ...] | None:
-    """检查点里 content_proj 各列的特征名：检查点记着就用它；没记、列数又和现在不同时，在旧版内容目录里按列数算回来
-    （content.legacy_content_names）；列数相同且没记时当作同一套特征（同一个内容目录练出来的），返回 None 表示不用对齐。"""
-    new = getattr(net, "content_names", None)
-    if new is None or w is None:
-        return None
-    if content_names is not None:
-        return tuple(content_names)
-    if w.shape[1] == len(new):
-        return None
-    cfg = getattr(net, "cfg", None)
-    return legacy_content_names(w.shape[1], cfg.vocab_size, cfg.content_enchant, cfg.content_upgrade) if cfg is not None else None
-
-
-def load_state(net: nn.Module, state: dict, content_names=None) -> None:
-    """加载权重；只允许缺后来新增的头（_NEW_HEADS），局外决策的头从战斗的头复制，其余必须一一对应。
-    content_names：检查点里内容先验的特征名（checkpoint 的 content_names）；换了游戏版本时按名字对齐 content_proj 的列，没给时按列数推断。"""
-    state = dict(state)
-    w, cur = state.get("content_proj.weight"), net.state_dict().get("content_proj.weight")
-    old_names = checkpoint_content_names(net, w, content_names)
-    if old_names is not None and w is not None and cur is not None and w.shape[0] == cur.shape[0] and old_names != net.content_names:
-        # 换了内容目录（游戏版本）：按特征名把列搬到新位置，新特征为 0（v0.113.0 升级时加；旧办法只在末尾补 0，列会整体错位）
-        state["content_proj.weight"], hit = remap_columns(w, old_names, net.content_names)
-        key = (len(old_names), len(net.content_names))
-        if key not in _REMAP_SEEN:
-            _REMAP_SEEN.add(key)
-            print(f"内容先验按特征名对齐：{len(old_names)} 列 → {len(net.content_names)} 列，对上 {hit} 列，新特征 {len(net.content_names) - hit} 列补 0，"
-                  f"旧版独有 {len(old_names) - hit} 列丢掉", flush=True)
-    # 内容先验在末尾追加了特征列（附魔效果表，决策记录 180）：旧检查点的映射权重列数少，新列补 0，上线时输出不变
-    # （推断不出旧特征名时的退路；能推断时上面已经按名字对齐，这里列数已相同）
-    elif w is not None and cur is not None and w.shape[1] < cur.shape[1] and w.shape[0] == cur.shape[0]:
-        if w.shape[1] != cur.shape[1]:
-            print(f"注意：内容先验 {w.shape[1]} 列 → {cur.shape[1]} 列，推断不出检查点的特征名，按旧办法在末尾补 0（列可能错位）", flush=True)
-        state["content_proj.weight"] = torch.cat([w, w.new_zeros(w.shape[0], cur.shape[1] - w.shape[1])], 1)
-    # 反过来（关掉后来追加的列，如 content_upgrade）：新列都排在最后，截掉即可
-    elif w is not None and cur is not None and w.shape[1] > cur.shape[1] and w.shape[0] == cur.shape[0]:
-        state["content_proj.weight"] = w[:, :cur.shape[1]]
-    # 关掉整局预生成内容（决策记录 259）后载入打开时练出的检查点：这几层只进价值头，网络没有它们时直接丢掉，其余参数照常载入
-    if not any(k.startswith("fut_") for k in net.state_dict()):
-        state = {k: v for k, v in state.items() if not k.startswith("fut_")}
-    if not any(k.startswith("orc_") for k in net.state_dict()):      # 预知记录（决策记录 280）同理
-        state = {k: v for k, v in state.items() if not k.startswith("orc_")}
-    if not any(k.startswith("fh_") for k in net.state_dict()) and any(k.startswith("fh_") for k in state):
-        # 候选未来读数头（愚者决策记录第 25 条）关掉时：丢掉检查点里的读数头（它加在战斗候选打分上的残差随之没有，策略输出会略变）
-        state = {k: v for k, v in state.items() if not k.startswith("fh_")}
-        print("载入权重：网络没有候选未来读数头，丢掉检查点里的 fh_pred / fh_res（残差随之去掉）", flush=True)
-    if not any(k.startswith("ca_") for k in net.state_dict()) and any(k.startswith("ca_") for k in state):
-        # 候选之间的注意力头（ModelConfig.cand_attn）关掉时：丢掉检查点里的 ca_ 各层（它加在候选打分上的残差随之没有，策略输出会略变）
-        state = {k: v for k, v in state.items() if not k.startswith("ca_")}
-        print("载入权重：网络没有候选注意力头，丢掉检查点里的 ca_ 各层（残差随之去掉）", flush=True)
-    if not any(k.startswith("ca_edge_") for k in net.state_dict()) and any(k.startswith("ca_edge_") for k in state):
-        # 架构 2 的成对关系偏置（ModelConfig.cand_edge_bias）关掉时：丢掉检查点里的 ca_edge_mlp（偏置随之没有）
-        state = {k: v for k, v in state.items() if not k.startswith("ca_edge_")}
-        print("载入权重：网络没有候选成对关系偏置，丢掉检查点里的 ca_edge_mlp", flush=True)
-    if not any(k.startswith("uc_") for k in net.state_dict()) and any(k.startswith("uc_") for k in state):
-        # 架构 1（ModelConfig.unified_cand）关掉时：丢掉检查点里的 uc_ 各层（候选不再进主干编码器，输出会变）
-        state = {k: v for k, v in state.items() if not k.startswith("uc_")}
-        print("载入权重：网络没有统一候选编码（unified_cand），丢掉检查点里的 uc_ 各层", flush=True)
-    # 分类价值头、战斗辅助头（决策记录 261）：关掉后载入打开时练出的检查点，直接丢掉（hl_beta 已升过时价值会变回数值头的）；
-    # 刚打开时旧检查点没有分类头，隐层从数值价值头复制，输出层保持清零
-    own = net.state_dict()
-    for pre in ("value_hl.", "value_hl_m.", "hl_beta", "value_aux.", "kind_x."):
-        if not any(k.startswith(pre) for k in own):
-            state = {k: v for k, v in state.items() if not k.startswith(pre)}
-    for dst, src in (("value_hl.", "value_mlp."), ("value_hl_m.", "value_mlp_m.")):
-        if any(k.startswith(dst) for k in own) and not any(k.startswith(dst) for k in state):
-            state.update({dst + "0." + k[len(src) + 2:]: v.clone() for k, v in list(state.items()) if k.startswith(src + "0.")})
-    for new, src in _NEW_HEADS.items():
-        if src and not any(k.startswith(new) for k in state):
-            state.update({new + k[len(src):]: v for k, v in list(state.items()) if k.startswith(src)})
-    missing, unexpected = net.load_state_dict(state, strict=False)
-    if unexpected or any(not k.startswith(tuple(_NEW_HEADS)) for k in missing):
-        raise RuntimeError(f"权重与网络不符：缺 {missing}，多 {unexpected}")
-
-
 def use_tf32() -> None:
     """Ampere 及以上显卡的矩阵乘用 TF32：实测训练快约 11%，相对误差约 1e-3，对 PPO 的概率比影响可以忽略。
     学习进程另外用 bf16 混合精度（config.learner_bf16），采集进程的推理保持 FP32。"""
@@ -1947,6 +1831,7 @@ _CA_EAGER = [False]
 _CA_EAGER_LOCK = threading.Lock()
 
 
+# 동결 구역 부속: _install_ca_eager(PolicyValueNet._ca_stack_eager 를 바꿔 끼운다). 주석 외 변경 금지
 def _install_ca_eager() -> None:
     """把 PolicyValueNet._ca_stack_eager 换成 torch.compiler.disable 包过的版本（只做一次；CaTail.__init__ 调用，见其说明）。"""
     with _CA_EAGER_LOCK:
