@@ -1,0 +1,55 @@
+{
+ "_doc": "F0-e pinned intended edits (fingerprints.py expect). See README 'Wave 1 사용법'.",
+ "sts2rl.ddp:read_fields": {
+  "reason": "설계서 4.1·5.2·7절: ddp.py 의 공유 메모리 도우미 임포트 위치만 바뀐다. 함수 안의 'from .train import _shm_restore / pack_fields' 를 모듈 맨 위 'from .shm_batch import _shm_restore, pack_fields' 로 옮겼다(같은 함수 객체, 본문의 나머지 불변).",
+  "fields": [
+   "code",
+   "ast",
+   "globals"
+  ],
+  "globals_diff": {
+   "_shm_restore": [
+    null,
+    "func:_shm_restore:e82f86fef5eff8bb"
+   ]
+  },
+  "record": {
+   "code": "3c1da85a04bffb0f07d9f4f3755b649f7f69bb6d1e1c65baae81b2212cc9f818",
+   "ast": "5eed6b2b131d0f13bf56f7ecf03ad235af405c299ef82b176f4e2dcdd0fa0c67",
+   "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
+   "globals": {
+    "Path": "class:pathlib.Path",
+    "ValueError": "class:builtins.ValueError",
+    "_shm_restore": "func:_shm_restore:e82f86fef5eff8bb",
+    "mmap": "module:mmap",
+    "open": "builtin:_io.open",
+    "os": "module:os"
+   }
+  }
+ },
+ "sts2rl.ddp:share_batch": {
+  "reason": "설계서 4.1·5.2·7절: ddp.py 의 공유 메모리 도우미 임포트 위치만 바뀐다. 함수 안의 'from .train import _shm_restore / pack_fields' 를 모듈 맨 위 'from .shm_batch import _shm_restore, pack_fields' 로 옮겼다(같은 함수 객체, 본문의 나머지 불변).",
+  "fields": [
+   "code",
+   "ast",
+   "globals"
+  ],
+  "globals_diff": {
+   "pack_fields": [
+    null,
+    "func:pack_fields:1b3484162f7b436b"
+   ]
+  },
+  "record": {
+   "code": "c733a664447e3cdd13a8929da8ffb9e2adc653b9c4772b75700769feb1e0a6d6",
+   "ast": "bde1d43d01dfcebe9d9030f9d5c97616db675936b0f422abd5c8fe287708d4b5",
+   "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
+   "globals": {
+    "getattr": "builtin:builtins.getattr",
+    "hasattr": "builtin:builtins.hasattr",
+    "os": "module:os",
+    "pack_fields": "func:pack_fields:1b3484162f7b436b"
+   }
+  }
+ }
+}

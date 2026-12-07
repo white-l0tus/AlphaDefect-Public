@@ -939,7 +939,7 @@ def tag_items(items, dm="all", skip=lambda it: False):
 def _count_rep_actions(monkeypatch) -> list:
     calls = []
     orig = T.rep_actions
-    monkeypatch.setattr(T, "rep_actions", lambda *a, **k: calls.append(len(a[1])) or orig(*a, **k))
+    monkeypatch.setattr("sts2rl.prep.rep_actions", lambda *a, **k: calls.append(len(a[1])) or orig(*a, **k))
     return calls
 
 

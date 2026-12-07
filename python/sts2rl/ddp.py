@@ -18,6 +18,8 @@ import torch.distributed as dist
 
 from sts2env.protocol import DecisionKind
 
+from .shm_batch import _shm_restore, pack_fields
+
 
 class FlatGradSync:
     def __init__(self, params, grad_dtype=None):
@@ -237,8 +239,6 @@ def broadcast_module(module):
 
 
 def read_fields(meta):
-    from .train import _shm_restore
-
     buf = None
     if meta["shm"] is not None:
         with open(Path("/dev/shm") / meta["shm"], "rb") as f:
@@ -250,8 +250,6 @@ def read_fields(meta):
 
 
 def share_batch(batch):
-    from .train import pack_fields
-
     keys = ("data", "per_step", "use")
     if hasattr(batch, "_manifest"):
         return batch._manifest

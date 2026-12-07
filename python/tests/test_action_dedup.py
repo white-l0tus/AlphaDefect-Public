@@ -723,7 +723,7 @@ def test_dedup_fix_trusted_skips_rep_actions_bitwise(dd, monkeypatch):
     ref, n_ref = rep_actions(data, actions, dedup_rows(data, dd))
     assert n_ref == 0
     calls = []
-    monkeypatch.setattr(T, "rep_actions", lambda *a, **k: calls.append(1) or rep_actions(*a, **k))
+    monkeypatch.setattr("sts2rl.prep.rep_actions", lambda *a, **k: calls.append(1) or rep_actions(*a, **k))
     got, n = T.dedup_fix_actions(trajs, data, actions, dd)
     assert calls == [] and n == 0
     assert got.dtype == ref.dtype == np.int64 and np.array_equal(got, ref)
@@ -734,7 +734,7 @@ def test_dedup_fix_untrusted_still_fixes(bad, monkeypatch):
     """没有标注（旧采集端）、标了 None（跨段不一致）或模式不同的轨迹：照旧跑 rep_actions，把重复候选换成代表。"""
     from sts2rl import train as T
     calls = []
-    monkeypatch.setattr(T, "rep_actions", lambda *a, **k: calls.append(1) or rep_actions(*a, **k))
+    monkeypatch.setattr("sts2rl.prep.rep_actions", lambda *a, **k: calls.append(1) or rep_actions(*a, **k))
     trajs, data, actions = _dedup_trajs([([strikes_frame(4), select_frame()], [3, 5], bad)])
     got, n = T.dedup_fix_actions(trajs, data, actions, "all")
     assert calls == [1] and n == 2 and got.tolist() == [0, 4]
