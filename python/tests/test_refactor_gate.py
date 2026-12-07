@@ -1,7 +1,8 @@
-"""Smoke tests for the sts2rl core-refactor gate tooling (tools/refactor_gate, Wave 0A).
+"""Smoke tests for the sts2rl core-refactor gate tooling (tools/refactor_gate, Wave 0 closeout).
 
 Fast checks of the gate's own machinery (digests, bytecode identity, moved-function closure check, scripted env,
-fixture round trip, variant configs, RNG seed hook) plus the cheap baseline comparisons (F0-a/c, the prod F0-b point).
+fixture round trip, variant configs, V-D/V-E fixture transforms, F5 blob comparison, RNG seed hook) plus the cheap baseline
+comparisons (F0-a/c, the run10_v4a F0-b point).
 The engine-free F6 replay runs only when the cached fixture exists; the learner matrix is run by tools/refactor_gate/check_all.py.
 """
 from __future__ import annotations
@@ -24,6 +25,7 @@ sys.path.insert(0, str(ROOT / "python"))
 sys.path.insert(0, str(ROOT / "tools"))
 
 from refactor_gate import actor_replay as AR  # noqa: E402
+from refactor_gate import dry_resume as DR  # noqa: E402
 from refactor_gate import fingerprints as FP  # noqa: E402
 from refactor_gate import replay as RP  # noqa: E402
 from refactor_gate.common import BASELINE_DIR, digest, read_json  # noqa: E402
@@ -117,8 +119,21 @@ def test_f0a_frozen_zone_matches_baseline():
     assert cur["n_funcs"] == FP.N_FROZEN_FUNCS == 55 and cur["n_consts"] == FP.N_FROZEN_CONSTS == 36
     assert set(cur["funcs"]) == set(base["funcs"])
     assert [k for k in cur["funcs"] if cur["funcs"][k] != base["funcs"][k]] == []
-    assert cur["consts"] == base["consts"]
+    assert cur["consts"] == base["consts"] and cur["extras"] == base["extras"]
+    assert set(cur["class_modules"]) == {"CandAttnBlock", "XRead", "PolicyValueNet", "ModelConfig"}
     assert set(cur["class_modules"].values()) == {"sts2rl.model"}
+
+
+def test_frozen_constants_are_exactly_what_frozen_code_reads():
+    """§6.1: the 36 constants are the plain-value globals the 55 frozen functions read (N_POOLS, UNK_ID in; CA_BUCKETS* out)."""
+    read = FP.read_constants(FP.frozen_funcs())
+    assert read == sorted(FP.FROZEN_CONSTS) and len(read) == 36
+    assert {"N_POOLS", "UNK_ID"} <= set(read) and not {"CA_BUCKETS", "CA_BUCKETS_NOCROSS"} & set(read)
+
+
+def test_prod_model_matches_design_b3_counts():
+    rec = FP.net_record(dict(FP.model_grid())["prod"])
+    assert (len(rec["params"]), len(rec["buffers"]), rec["n_state"]) == (296, 8, 297)
 
 
 @pytest.mark.skipif(not BASE_F0.exists(), reason="no baseline/f0.json")
@@ -192,28 +207,100 @@ def test_f6_replay_matches_baseline():
     assert s["requests_digest"] == base["replay"]["requests_digest"]
 
 
-# ---------------------------------------------------------------- F1/F2/F4 runner plumbing
+# ---------------------------------------------------------------- F1–F5 runner plumbing
 
 def test_variant_overrides_are_real_config_fields():
     from sts2rl.config import TrainConfig
     from sts2rl.model import ModelConfig
     tf = {f.name for f in dataclasses.fields(TrainConfig)}
     mf = {f.name for f in dataclasses.fields(ModelConfig)}
-    assert set(RP.COMMON_TRAIN) <= tf and set(RP.COMMON_MODEL) <= mf and set(RP.ALL_OFF_MODEL) <= mf
+    assert set(RP.SCALE_TRAIN) <= tf and set(RP.SCALE_MODEL) <= mf
     for name, v in RP.VARIANTS.items():
-        assert set(v["train"]) <= tf, (name, set(v["train"]) - tf)
-        assert set(v["model"]) <= mf, (name, set(v["model"]) - mf)
+        for ph in [v] + v.get("phases", []):
+            assert set(ph["train"]) <= tf, (name, set(ph["train"]) - tf)
+            assert set(ph["model"]) <= mf, (name, set(ph["model"]) - mf)
     assert sorted(RP.VARIANTS) == ["V-A", "V-B", "V-C", "V-D", "V-E", "V-F"]
-    assert RP.VARIANTS["V-C"]["train"]["co_heads"] is True and RP.VARIANTS["V-C"]["model"]["value_hl"] is False
+    assert RP.VARIANTS["V-A"]["train"] == {} and RP.VARIANTS["V-A"]["model"] == {}
+    b = RP.VARIANTS["V-B"]["train"]
+    assert b["optimizer"] == "adam" and not b["sf_adam"] and b["grad_accum"] == 2 and b["weight_decay"] > 0 and b["value_warmup_until"] > 0 and b["ppg_every"] > 0
+    c = RP.VARIANTS["V-C"]
+    assert c["train"]["combat_anchor_coef"] > 0 and c["train"]["co_heads"] is True and c.get("teacher") and "value_hl" not in c["model"]
+    assert RP.VARIANTS["V-D"]["poison"] and RP.VARIANTS["V-E"]["augment"] == "surv_phi" and RP.VARIANTS["V-E"]["train"]["phi_coef"] > 0
+    f = RP.VARIANTS["V-F"]["phases"]
+    assert f[0]["model"] == {"public_value_hl": False} and f[-1]["versions"] == RP.VERSIONS
+
+
+def test_variant_config_is_scaled_run10_v4a(tmp_path):
+    from refactor_gate.common import run10_config
+    live = run10_config()
+    a = RP.variant_config("V-A", "cpu", str(tmp_path / "run"))
+    keep = [k for k in live if k != "model" and k not in RP.SCALE_TRAIN and k not in ("learner_device", "run_dir")]
+    assert all(a["train"][k] == live[k] for k in keep)
+    assert all(a["model"][k] == live["model"][k] for k in live["model"] if k not in RP.SCALE_MODEL)
+    assert a["train"]["optimizer"] == "muon" and a["train"]["sf_adam"] and a["train"]["sf_muon"] and a["train"]["async_prep_proc"]
+    c = RP.variant_config("V-C", "cpu", str(tmp_path / "run"))
+    assert c["train"]["combat_anchor_ckpt"] == str(tmp_path / "run" / "teacher.pt")
+    assert RP.normalize_config(dict(c["train"]))["combat_anchor_ckpt"] == "<run_dir>/teacher.pt"
 
 
 def test_child_argv_round_trips_through_from_args(tmp_path):
     from sts2rl.config import TrainConfig
     cfgd = RP.variant_config("V-E", "cpu,cpu", str(tmp_path / "run"))
     cfg = TrainConfig.from_args(RP.child_argv(cfgd, tmp_path / "cfg.json"))
-    assert cfg.learner_device == "cpu,cpu" and cfg.model.xmem_layers == (1,) and cfg.model.typed_stem
+    assert cfg.learner_device == "cpu,cpu" and cfg.model.xmem_layers == (1,) and cfg.model.typed_stem and cfg.model.survival_head
+    assert cfg.phi_coef > 0 and cfg.survival_coef > 0
     assert cfg.batch_steps == RP.BATCH_STEPS and cfg.total_steps == RP.BATCH_STEPS * RP.VERSIONS and cfg.max_policy_lag >= 10 ** 6
     assert cfg.character == "FOOL" and cfg.model.n_zones == 19
+
+
+def _ragged(n_steps, toks=(2, 3, 1), cands=(1, 2, 2)):
+    from sts2rl.features import Ragged
+    toks, cands = list(toks)[:n_steps], list(cands)[:n_steps]
+    T, M = sum(toks), sum(cands)
+    r = Ragged(np.arange(n_steps * 24, dtype=np.int32).reshape(n_steps, 24), np.arange(T * 5, dtype=np.int32).reshape(T, 5),
+               np.arange(T * 16, dtype=np.float32).reshape(T, 16), np.zeros((T, 2), np.float32), np.cumsum([0] + toks),
+               np.arange(M * 5, dtype=np.int32).reshape(M, 5), np.arange(M * 4, dtype=np.float32).reshape(M, 4), np.cumsum([0] + cands))
+    r.mode = np.ones(n_steps, np.int64)
+    return r
+
+
+def test_ragged_rows_matches_concat_of_single_rows():
+    from sts2rl.features import Ragged
+    r = _ragged(3)
+    sub = RP.ragged_rows(r, [0, 2])
+    one = [RP.ragged_rows(r, [i]) for i in (0, 2)]
+    assert digest(Ragged.concat([sub])) == digest(Ragged.concat(one))      # concat pads header / cand_feats the same way
+    assert list(sub.tok_off) == [0, 2, 3] and list(sub.cand_off) == [0, 1, 3] and len(sub) == 2
+
+
+def test_v_e_augment_feeds_survival_label_and_phi():
+    from sts2rl.train import survival_label
+    run = {"ragged": _ragged(3), "len": 3, "mode": 1, "stuck": False, "win": False, "floor": 7, "final_act": 1, "act": 2, "bosses": []}
+    combat = {**run, "mode": 0}
+    out = RP.augment_surv_phi([run, combat])
+    assert len(out[0]["surv_ragged"]) == 3 and "surv_ragged" not in out[1] and "surv_ragged" not in run
+    assert survival_label(out[0]) is not None
+    assert all(len(t["phi_label"]["view"]) == 1 and 0.0 <= t["phi_label"]["y"] <= 1.0 for t in out)
+    assert digest(RP.augment_surv_phi([run, combat])) == digest(out)          # no RNG
+
+
+def test_v_d_poison_puts_inf_in_a_copy():
+    it = {"rewards": np.zeros(4, np.float32)}
+    bad = RP.poisoned(it)
+    assert np.isinf(bad["rewards"][0]) and it["rewards"][0] == 0
+
+
+def test_dry_resume_compare_blobs(tmp_path):
+    t = torch.arange(4.0)
+    orig = {"version": 5, "state": {"w": t}, "opt_sf": {"k": 1}, "muon": {"buf": {}}, "ema": {"w": t}, "sf_x": {"w": t}, "fh_sd": {},
+            "config": {"run_dir": "/a", "lr": 1.0}}
+    torch.save(orig, tmp_path / "a.pt")
+    torch.save({**orig, "config": {"run_dir": "/b", "lr": 1.0}}, tmp_path / "b.pt")
+    r = DR.compare_blobs(tmp_path / "a.pt", tmp_path / "b.pt")
+    assert r["must_match_ok"] and r["parts"]["config"]["same"]
+    torch.save({**orig, "ema": {"w": t + 1}}, tmp_path / "c.pt")
+    r = DR.compare_blobs(tmp_path / "a.pt", tmp_path / "c.pt")
+    assert not r["must_match_ok"] and r["must_match"]["ema"] is False
 
 
 def test_log_filter_drops_only_timing_fields():
