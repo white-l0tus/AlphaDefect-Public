@@ -15,10 +15,14 @@ d 为正交化后的方向（已乘 rms·√max(行, 列)），c = lr_max^power�
 """
 from __future__ import annotations
 
+import os
 from collections import defaultdict
 
 import torch
 from torch import nn
+
+
+MERGE_CHECKS = 3        # L3-a：显卡上每一对先自检几步才开始合并（见 Muon.step）
 
 
 def select(net: nn.Module, min_dim: int = 64) -> list[tuple[str, nn.Parameter, int]]:
@@ -64,6 +68,8 @@ class Muon:
         self.lr, self.momentum, self.nesterov, self.ns_steps, self.rms = lr, momentum, nesterov, ns_steps, rms
         self.sf, self.sf_beta, self.sf_warmup, self.sf_power, self.sf_r = sf, sf_beta, int(sf_warmup), sf_power, sf_r
         self.sf_k, self.sf_weight_sum, self.sf_lr_max = 0, 0.0, -1.0
+        self.merge_ns: bool | str = os.environ.get("STS2_MUON_MERGE", "1") != "0"     # L3-a：(m, n) 与 (n, m) 两组合并正交化（见 step）
+        self._merge_ok: dict[tuple, bool | int] = {}    # 每一对（min 键）的自检：已过的步数、True 合并、False 逐组；不存进 state_dict（重启后再自检）
         self.by_shape: dict[tuple[int, int], list[tuple[str, nn.Parameter, int]]] = defaultdict(list)
         for n, p, k in items:
             self.by_shape[(p.shape[0] // k, p.shape[1])].append((n, p, k))
@@ -113,10 +119,13 @@ class Muon:
             self.sf_weight_sum += w
             ckp1 = w / self.sf_weight_sum if self.sf_weight_sum > 0 else 0.0
             self.sf_k = k + 1
-        for (m, n, _), st in self._stk.items():
+        lr_, ckp1_ = (lr, ckp1) if self.sf else (None, None)
+        full: dict[tuple, dict] = {}        # 整组都有梯度、精度一致的组：先收起来，下面按“同一横向”配对后一起正交化
+        for key, st in self._stk.items():
+            m, n = key[0], key[1]
             its = st["its"]
             if all(x[1].grad is not None for x in its) and len({(x[1].grad.dtype, x[1].dtype) for x in its}) == 1:
-                self._step_group(st, m, n, okf, mu, lr if self.sf else None, ckp1 if self.sf else None)
+                full[key] = st
                 continue
             its = [x for x in its if x[1].grad is not None]     # 只有一部分有梯度（只训价值一侧等）：照原来逐参数做（视图上原地改，同样写进分组张量）
             if not its:
@@ -143,6 +152,43 @@ class Muon:
             for name, p, k in its:
                 p.add_(o[off:off + k].reshape(p.shape).to(p.dtype) * step)
                 off += k
+        # L3-a（2026-12-07，Fable 5.2 训练提速报告 4.3 节）：(m, n) 与 (n, m) 两组在 Newton–Schulz 里都按同一个横向 (min, max) 算
+        # （orthogonalize 把竖的先转置），合成一批一起正交化：竖的那组先转置成横的再拼，算完切开、转置回去，少一组调用（14 → 12 组）。
+        # 竖的那组在合批里是连续存放（原来是转置视图），逐位相同取决于矩阵乘、范数的内核对两种存放是否同序累加：报告在 4090 上实测相同；
+        # CPU 的 bf16 矩阵乘不同，而且与数据有关（第一步相同、之后几步 55% 的元素差 1e-4，tests/test_wave1_speed.py），CPU 上一律不合并。
+        # 显卡上每一对在每个进程里先自检 MERGE_CHECKS 步：合批与逐组都算、这几步用逐组的结果更新，全部逐位相同才开始只合批，
+        # 有一次不同就这一对一直逐组算。环境变量 STS2_MUON_MERGE=0 整个关掉。动量、z 的分组存放（_stk）与 state_dict 都不变。
+        # merge_ns：True 按上面（显卡、自检），False 不合并，"force" 任何设备都不自检直接合并（测试用）
+        done = set()
+        for key, st in full.items():
+            if key in done:
+                continue
+            m, n, dev = key
+            mate = (n, m, dev)
+            if (self.merge_ns and m != n and mate in full and mate not in done
+                    and (self.merge_ns == "force" or (dev.type == "cuda" and self._merge_ok.get(min(key, mate), 0) is not False))
+                    and full[mate]["its"][0][1].grad.dtype == st["its"][0][1].grad.dtype
+                    and full[mate]["its"][0][1].dtype == st["its"][0][1].dtype):
+                pair = min(key, mate)
+                wide, tall = ((st, (m, n)), (full[mate], (n, m))) if m < n else ((full[mate], (n, m)), (st, (m, n)))
+                u_w = self._group_u(wide[0], *wide[1], okf, mu)
+                u_t = self._group_u(tall[0], *tall[1], okf, mu)
+                kw = sum(k for _, _, k in wide[0]["its"])
+                o = orthogonalize(torch.cat([u_w, u_t.mT]), self.ns_steps)
+                o_w, o_t = o[:kw], o[kw:].mT
+                passed = self._merge_ok.get(pair, 0)
+                if self.merge_ns != "force" and passed is not True:
+                    s_w, s_t = orthogonalize(u_w, self.ns_steps), orthogonalize(u_t, self.ns_steps)
+                    same = bool(torch.equal(o_w, s_w) and torch.equal(o_t, s_t))
+                    self._merge_ok[pair] = (True if passed + 1 >= MERGE_CHECKS else passed + 1) if same else False
+                    o_w, o_t = s_w, s_t
+                del u_w, u_t
+                self._group_apply(wide[0], *wide[1], o_w, okf, lr_, ckp1_)
+                self._group_apply(tall[0], *tall[1], o_t, okf, lr_, ckp1_)
+                done.update((key, mate))
+                continue
+            self._step_group(st, m, n, okf, mu, lr_, ckp1_)
+            done.add(key)
 
     def _step_group(self, st: dict, m: int, n: int, okf: torch.Tensor, mu: float, lr: float | None, ckp1: float | None) -> None:
         """一个形状组（全部有梯度）的一步，与上面逐参数的写法逐式相同、逐元素同一个算子（只是整组一次发）：
@@ -150,15 +196,22 @@ class Muon:
         免调度：d = o·rms·√max(m, n)，y ← lerp(y, z, ok·c)，y ← y + d·(ok·lr·(β(1−c) − 1))，z ← z − d·(ok·lr)；否则 p ← p + o·(ok·(−lr·rms·√max))。
         参数各自是独立的 nn.Parameter：免调度时先拼成一张整组的张量算完再 _foreach_copy_ 写回（lerp 没有带显卡标量权重的多张量版本），
         不开免调度时直接 _foreach_add_。逐元素算子在显卡上与张量大小、切法无关，CPU 单线程同样逐位相同（测试见 tests/test_muon_opt.py）。"""
+        self._group_apply(st, m, n, orthogonalize(self._group_u(st, m, n, okf, mu), self.ns_steps), okf, lr, ckp1)
+
+    def _group_u(self, st: dict, m: int, n: int, okf: torch.Tensor, mu: float) -> torch.Tensor:
+        """_step_group 的前半：更新动量，返回要正交化的 u（[Σk, m, n]，fp32）。"""
         its = st["its"]
-        ps = [p for _, p, _ in its]
-        pv = [p.view(k, m, n) for _, p, k in its]
         g = torch.cat([p.grad.reshape(k, m, n) for _, p, k in its]).float()       # cat 总是新分配，下面原地改它不碰梯度本身
         torch.nan_to_num_(g, nan=0.0, posinf=0.0, neginf=0.0)
         buf = st["buf"]
         buf.lerp_(g, okf * (1.0 - mu))
-        o = orthogonalize(g.lerp(buf, mu) if self.nesterov else buf, self.ns_steps)
-        del g
+        return g.lerp(buf, mu) if self.nesterov else buf
+
+    def _group_apply(self, st: dict, m: int, n: int, o: torch.Tensor, okf: torch.Tensor, lr: float | None, ckp1: float | None) -> None:
+        """_step_group 的后半：按正交化结果 o（[Σk, m, n]）更新参数（与 z）。"""
+        its = st["its"]
+        ps = [p for _, p, _ in its]
+        pv = [p.view(k, m, n) for _, p, k in its]
         sizes = [k for _, _, k in its]
         if self.sf:
             d = o.float() * (self.rms * max(m, n) ** 0.5)
