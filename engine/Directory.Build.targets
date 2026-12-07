@@ -4,7 +4,11 @@
     Sts2Headless 自己按默认通配已经包含这些文件；桥接模组只在 csproj 里列了 Observation.cs 等少数文件，这里替它补上，免得每拆、每加一个文件都去改桥接的 csproj。
     ObservationOracle.cs 也是 Observation 的分部：先 Remove 再 Include，csproj 里列没列都只编译一次。
   -->
-  <ItemGroup Condition="'$(MSBuildProjectName)' == 'Sts2Bridge'">
+  <!--
+    实机帧套件（Sts2LiveFrame，SimAdvisor Direct Frame Bridge 设计书 4.2.1 / 4.5.1）同样链接这些源码：观测编码只有一份，
+    无头专用的接缝类型（RunSession、RewardsFlow、FakeScreens……）由套件以同名、同命名空间重新定义（LiveSeams.cs）。
+  -->
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'Sts2Bridge' or '$(MSBuildProjectName)' == 'Sts2LiveFrame'">
     <Compile Include="$(MSBuildThisFileDirectory)Sts2Headless/Engine/Obs/**/*.cs" LinkBase="Shared/Obs" />
     <!-- 游戏版本兼容层（GameCompat）：观测编码里的反射都经它登记 -->
     <Compile Include="$(MSBuildThisFileDirectory)Sts2Headless/Engine/Compat/**/*.cs" LinkBase="Shared/Compat" />
