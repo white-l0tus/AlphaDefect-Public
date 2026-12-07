@@ -32,6 +32,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from refactor_gate.common import (BASE_CONFIG, BASELINE_DIR, CACHE_DIR, child_env, config_source_info, digest,  # noqa: E402
                                   file_sha256, host_info, read_json, use_root, write_json)
+from refactor_gate.replay import normalize_config  # noqa: E402
 
 REMOTE = os.environ.get("REFACTOR_GATE_CKPT_REMOTE", "gdrive-sts2:fool114/run10_v4a/keep/")
 CKPT_DIR = CACHE_DIR / "ckpt"
@@ -113,7 +114,7 @@ def compare_blobs(orig_path: Path, new_path: Path) -> dict:
     new = torch.load(new_path, map_location="cpu", weights_only=False)
     for b in (orig, new):
         if isinstance(b.get("config"), dict):
-            b["config"].pop("run_dir", None)
+            normalize_config(b["config"])      # run_dir 와 꺼진 opt-in 필드를 뺀다(F1–F4 와 같은 규칙)
     parts = {}
     for k in sorted(set(orig) | set(new)):
         a, b = (digest(orig[k]) if k in orig else None), (digest(new[k]) if k in new else None)
