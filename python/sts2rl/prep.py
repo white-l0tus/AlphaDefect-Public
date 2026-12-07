@@ -15,17 +15,9 @@ from .greedy import rep_actions
 from .model import CO_POT_SLOTS
 from .shm_batch import _shm_release
 
-try:
-    from .advantage import (
-        explained_variance, fight_cuts, fight_end_center, gae, gae_macro, group_release, macro_defer, survival_label,
-    )
-except ModuleNotFoundError as exc:
-    # 절편 1A 병합 전에는 기준 브랜치의 정의를 사용한다.
-    if exc.name != f"{__package__}.advantage":
-        raise
-    from .train import (
-        explained_variance, fight_cuts, fight_end_center, gae, gae_macro, group_release, macro_defer, survival_label,
-    )
+from .advantage import (
+    explained_variance, fight_cuts, fight_end_center, gae, gae_macro, group_release, macro_defer, survival_label,
+)
 
 
 LAG_BINS = 11
