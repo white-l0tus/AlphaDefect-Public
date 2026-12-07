@@ -49,6 +49,8 @@ class TrainConfig:
     # 角色（2026-11-06 起可配，储君观测调研.md）：整局、战斗课程、评测、求解器导出都用它；卡池、遗物池、药水池按角色取（curriculum.CurriculumConfig.for_character）。
     # 储君的帧是观测格式 20（引擎按角色定），模型要 n_zones ≥ 19（已知牌堆顶的区域 16–18）
     character: str = "DEFECT"
+    # 게임 모드: "standard" / "dread"(공포 모드). 학습 수집·평가의 reset에 보내고 전투 커리큘럼 덱에도 반영한다. dread는 C# 엔진에서만 돈다
+    game_mode: str = "standard"
     # 规模（租用机上按 calibrate.py 的结果设置）
     actors: int = 2                 # 采集进程数
     envs_per_actor: int = 6         # 每个采集进程管理的引擎进程数
@@ -652,6 +654,10 @@ class TrainConfig:
         legacy = a.engine if a.engine is not None else raw.get("engine")
         if canonical is not None and legacy is not None and canonical != legacy:
             p.error("engine and env_backend disagree")
+        if cfg.game_mode not in ("standard", "dread"):
+            p.error("--game-mode must be standard or dread")
+        if cfg.game_mode == "dread" and cfg.env_backend != "csharp":
+            p.error("--game-mode dread requires --env-backend csharp (fool-envd rejects dread resets)")
         if cfg.ddp_grad_dtype not in ("auto", "fp32", "bf16"):
             p.error("--ddp-grad-dtype must be auto, fp32 or bf16")
         if cfg.lr_decay_from and (cfg.lr_decay_until is None or cfg.lr_decay_until <= cfg.lr_decay_from):
@@ -672,6 +678,10 @@ class TrainConfig:
 
     def to_dict(self) -> dict:
         return dataclasses.asdict(self)
+
+    def mode_flags(self) -> dict:
+        """reset 요청의 게임 모드. 표준 모드는 비어 있어 요청이 예전과 같다."""
+        return {} if self.game_mode == "standard" else {"game_mode": self.game_mode}
 
     def cut_flags(self, evaluating: bool = False) -> dict:
         """reset 请求里的两个截断开关（局面重复截断、跨回合无进展判输）；evaluating 时判输线用 eval_stall_turns（没给时同 stall_turns）。

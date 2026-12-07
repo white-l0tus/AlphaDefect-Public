@@ -38,14 +38,15 @@ class CurriculumConfig:
     pool: str = "DEFECT_CARD_POOL"
     relic_pools: tuple[str, ...] = ("SHARED_RELIC_POOL", "DEFECT_RELIC_POOL")
     potion_pools: tuple[str, ...] = ("SHARED_POTION_POOL", "DEFECT_POTION_POOL")
+    game_mode: str = "standard"
 
     @staticmethod
-    def for_character(character: str, ascension: int = 10) -> "CurriculumConfig":
+    def for_character(character: str, ascension: int = 10, game_mode: str = "standard") -> "CurriculumConfig":
         """按角色取卡池、遗物池、药水池（目录里的池名为 角色_CARD_POOL 等）；故障机器人与默认值相同。"""
         if character not in STARTING_DECK:
             raise ValueError(f"没有 {character} 的初始牌组（curriculum.STARTING_DECK）")
         return CurriculumConfig(character, ascension, f"{character}_CARD_POOL", ("SHARED_RELIC_POOL", f"{character}_RELIC_POOL"),
-                                ("SHARED_POTION_POOL", f"{character}_POTION_POOL"))
+                                ("SHARED_POTION_POOL", f"{character}_POTION_POOL"), game_mode)
 
 
 class CombatCurriculum:
@@ -57,6 +58,13 @@ class CombatCurriculum:
         self.relics = {r: catalog.relic_pool(c.relic_pools, (r,)) for r in ("Common", "Uncommon", "Rare", "Shop")}
         self.potions = catalog.potion_pool(c.potion_pools, ("Common", "Uncommon", "Rare"))
         self.counter = 0
+
+    def _banes(self, act: int) -> list[dict]:
+        """进阶 5（AscendersBane）起初始牌组带一张不可移除的诅咒。공포 모드는 2막부터 막에 들어갈 때마다 한 장 더 준다
+        (게임 DreadRunModel.AfterActEntered)."""
+        if self.cfg.ascension < 5:
+            return []
+        return [{"id": "ASCENDERS_BANE", "upgrades": 0} for _ in range(1 + act if self.cfg.game_mode == "dread" else 1)]
 
     # Boss 名额里各幕的比例。6 : 3 : 1 → 第 2,866 版起 8 : 1.5 : 0.5（第一幕是卡点，后两幕用估计牌组一场未胜）
     # → 第 8,360 版起 5 : 4.5 : 0.5：第一幕 Boss 胜率已到约八成，第二幕 Boss 成了新卡点，且有了整局里的真实牌组可练
@@ -125,8 +133,7 @@ class CombatCurriculum:
         # 牌组成长：约等于到该幕为止拿到的卡数
         n_added = int(r.integers(0, 1 + round(p * (4 + 6 * act))))
         deck = [{"id": cid, "upgrades": 0} for cid in STARTING_DECK[self.cfg.character]]
-        if self.cfg.ascension >= 5:   # 进阶 5（AscendersBane）起初始牌组带一张不可移除的诅咒
-            deck.append({"id": "ASCENDERS_BANE", "upgrades": 0})
+        deck += self._banes(act)
         for _ in range(int(r.integers(0, 1 + round(p * (1 + 2 * act))))):   # 删去基础牌
             basics = [i for i, d in enumerate(deck) if d["id"].startswith(("STRIKE_", "DEFEND_"))]   # 诅咒不可删
             if len(basics) > 4:
@@ -262,8 +269,7 @@ class CombatCurriculum:
         """打到这一幕结尾的正常规模：牌组、遗物、药水。"""
         r = self.rng
         deck = [{"id": cid, "upgrades": 0} for cid in STARTING_DECK[self.cfg.character]]
-        if self.cfg.ascension >= 5:
-            deck.append({"id": "ASCENDERS_BANE", "upgrades": 0})
+        deck += self._banes(act)
         for _ in range(int(r.integers(0, 2 + act))):     # 删牌：商店、事件
             basics = [i for i, d in enumerate(deck) if d["id"].startswith(("STRIKE_", "DEFEND_"))]
             if len(basics) > 4:

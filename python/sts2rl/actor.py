@@ -302,7 +302,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
         raise ValueError("combat_explore 要求 explore_offpolicy 为开（改选的步要按行为分布 μ 记概率，决策记录 238）")
     cgate = dict(cfg.combat_explore_gate or {})
     temper = dict(cfg.explore_temper or {})
-    cur = CombatCurriculum(cat, CurriculumConfig.for_character(cfg.character), seed=cfg.seed * 1000 + rank)
+    cur = CombatCurriculum(cat, CurriculumConfig.for_character(cfg.character, game_mode=cfg.game_mode), seed=cfg.seed * 1000 + rank)
     w = np.asarray(cfg.boss_act_probs, dtype=float); cur.boss_act_probs = tuple(w / w.sum())
     cur.loss_power = cfg.boss_loss_power
     cur.pq_weight, cur.pq_power, cur.pq_drop, cur.pq_mix = cfg.boss_pq_weight, cfg.boss_pq_power, cfg.boss_pq_drop, cfg.boss_pq_mix
@@ -378,6 +378,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
     grp = {"seed": None, "left": 0}     # 同种子成组采集（决策记录 267）：当前在发的种子与还要发几局
     # 训练加血（config.train_bonus_hp，铁甲战士决策记录第 24 条）：只加在训练采集的 reset 上（整局与战斗练习），评测等别处不带
     bonus_flags = {"bonus_hp": int(cfg.train_bonus_hp)} if cfg.train_bonus_hp else {}
+    mode_flags = cfg.mode_flags()      # 게임 모드(공포 모드일 때만 값이 있다): 전체 런과 전투 연습의 모든 reset에 싣는다
 
     def start(i: int):
         if i < n_run:
@@ -392,6 +393,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
                    **{k: v for k, v in spec.items() if k != "grp"}}
             req.update(cfg.cut_flags())         # 局面重复截断、跨回合无进展判输（引擎 RunSession.LoopCut、StallTurns）
             req.update(bonus_flags)             # 训练加血（铁甲战士决策记录第 24 条），关闭时为空
+            req.update(mode_flags)
             if cfg.model.future_content:
                 req["future_content"] = True    # 整局预生成内容（决策记录 259）：战斗外的帧多出类型 17 的记录，只进价值头
             if cfg.model.oracle:
@@ -417,7 +419,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
             trajs[i] = Trajectory(MODE_COMBAT, version, spec)
             trajs[i].label_view = None
             trajs[i].pq_v = None
-            trajs[i].req = {"op": "reset", "mode": "combat", "spec": spec, "privileged": True, **cfg.cut_flags(), **bonus_flags}
+            trajs[i].req = {"op": "reset", "mode": "combat", "spec": spec, "privileged": True, **cfg.cut_flags(), **bonus_flags, **mode_flags}
             if value_probe:
                 value_probe.begin(trajs[i])
             env.send(i, trajs[i].req)
@@ -431,7 +433,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
             trajs[i] = Trajectory(MODE_COMBAT, version, spec)
             trajs[i].label_view = view
             trajs[i].pq_v = pv
-            trajs[i].req = {"op": "reset", "mode": "combat", "spec": spec, "privileged": True, **cfg.cut_flags(), **bonus_flags}
+            trajs[i].req = {"op": "reset", "mode": "combat", "spec": spec, "privileged": True, **cfg.cut_flags(), **bonus_flags, **mode_flags}
             if value_probe:
                 value_probe.begin(trajs[i])
             env.send(i, trajs[i].req)

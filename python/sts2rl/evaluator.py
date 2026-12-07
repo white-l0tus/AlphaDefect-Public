@@ -187,7 +187,7 @@ def _loop(cfg, weights_path: str, run_dir: Path, stop_event) -> None:
 def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, counters) -> None:
     version = -1
     last = 0.0
-    cur = CombatCurriculum(Catalog(), CurriculumConfig.for_character(cfg.character), seed=4242)        # 只建一次：每次新建会让 128 场都是同一场
+    cur = CombatCurriculum(Catalog(), CurriculumConfig.for_character(cfg.character, game_mode=cfg.game_mode), seed=4242)        # 只建一次：每次新建会让 128 场都是同一场
     combat_specs = [cur.sample(0.5) for _ in range(cfg.eval_combats)]
     eval_seeds = list(cfg.eval_seeds) if cfg.eval_seeds else [f"EVAL{k:03d}" for k in range(cfg.eval_runs)]
     done_versions = {r.get("version") for r in _read_jsonl(run_dir / "eval.jsonl")}   # 续训后不重复评测同一版本
@@ -218,16 +218,17 @@ def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, co
         # 金币由策略自己领（决策记录 160）：过渡期内评测照旧自动领，曲线前后可比；过渡结束（版本 ≥ start + span）后改为由策略领
         manual_gold = cfg.manual_gold_start is not None and v >= cfg.manual_gold_start + cfg.manual_gold_span
         lc = cfg.cut_flags(evaluating=True)     # 局面重复截断、跨回合无进展判输（判输线用 eval_stall_turns）
+        gm = cfg.mode_flags()                   # 게임 모드(표준이면 비어 있다)
         for k, seed in enumerate(eval_seeds):
             tasks.put(({"mode": "run", "character": cfg.character, "ascension": 10, "seed": seed, "snapshots": True, "tag": k,
-                       "route_summary": cfg.route_summary, **({"auto_gold": False} if manual_gold else {}), **lc}, MODE_RUN, "run"))
+                       "route_summary": cfg.route_summary, **({"auto_gold": False} if manual_gold else {}), **lc, **gm}, MODE_RUN, "run"))
         for s in combat_specs:
-            tasks.put(({"mode": "combat", "spec": s, **lc}, MODE_COMBAT, "combat"))
+            tasks.put(({"mode": "combat", "spec": s, **lc, **gm}, MODE_COMBAT, "combat"))
         do_exam = bool(exam) and cfg.exam_every > 0 and v - last_exam >= cfg.exam_every
         if do_exam:
             last_exam = v
             for k, it in enumerate(exam):
-                tasks.put(({"mode": "combat", "spec": it["spec"], "tag": k}, MODE_COMBAT, "exam"))
+                tasks.put(({"mode": "combat", "spec": it["spec"], "tag": k, **gm}, MODE_COMBAT, "exam"))
         futs = [pool.submit(_worker_drain, snapshot, v, cfg.eval_envs) for _ in range(cfg.eval_workers)]
         while True:
             _, pending = wait(futs, timeout=1.0)
