@@ -1,0 +1,185 @@
+"""실험 명세(TOML 한 장, 설계서 4.11절) 적재·검증. 조건문도 상속도 없다. 모르는 키는 예외다(조용히 무시하지 않는다).
+
+```toml
+name      = "val200"
+backend   = "csharp"                    # "csharp" / "rust-envd" / "rust-eval"(2G RustEvalDriver)
+seeds     = { prefix = "VAL", count = 200 }   # 또는 ["VAL0000", ...]
+weights   = "ema"                       # 필수(I-6)
+precision = "fp32_strict"
+arms      = ["greedy"]
+envs      = 4                           # 워커당 엔진 수
+workers   = 4
+hooks     = ["diagnostics", "mypkg.mod:MyHook"]
+[limits]                                # 없으면 계약 기본값. 있으면 사유 필수(I-5). preset = "ability_test_compat"도 된다
+reason = "과거 ability_test 결과와 대조"
+preset = "ability_test_compat"
+[override]                              # 계약 재정의(절제 실험). 사유 필수
+reason = "부정 대조"
+route_summary = false
+[tripwire]                              # 승률 인계철선(4.8절). expect가 없으면 체크포인트 사이드카에서 찾는다
+expect = 0.83
+[canary]
+golden = "experiments/evalkit/golden/fool_v36500_canary.jsonl"
+```
+"""
+from __future__ import annotations
+
+import dataclasses
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .contract import EvalContract, Limits
+from .sink import fingerprint
+
+BACKENDS = ("csharp", "rust-envd", "rust-eval")
+PY_ARMS = ("greedy", "merged")          # PyDriver가 직접 고르는 arm(그 밖의 arm은 rust-eval 드라이버 몫)
+PRECISIONS = ("fp32_strict", "bf16_trunk")
+PROFILES = ("quiet-cpu", "gpu-shared", "search")
+PROFILE_NICE = {"quiet-cpu": 15, "gpu-shared": 10, "search": 15, None: 10}
+KEYS = {"name", "backend", "seeds", "ascension", "arms", "weights", "precision", "profile", "device", "envs", "workers", "chunk",
+        "hooks", "report", "limits", "override", "tripwire", "canary", "keep_actions", "ckpt"}
+TABLES = {"limits": {"reason", "preset", "run_steps", "combat_steps", "fight_steps", "time_s", "kill_grace_s"},
+          "override": None, "tripwire": {"expect", "margin", "min_runs", "arm"}, "canary": {"enabled", "golden"}}
+
+
+class SpecError(ValueError):
+    """명세가 틀렸다(모르는 키, 빠진 필수값, 사유 없는 재정의, 허용되지 않는 조합)."""
+
+
+@dataclass(frozen=True)
+class ExperimentSpec:
+    name: str
+    backend: str
+    seeds: tuple[str, ...]
+    weights: str
+    precision: str = "fp32_strict"
+    ascension: int = 10
+    arms: tuple[str, ...] = ("greedy",)
+    profile: str | None = None
+    device: str = "cpu"
+    envs: int = 4
+    workers: int = 1
+    chunk: int = 8
+    hooks: tuple[str, ...] = ()
+    report: tuple[str, ...] = ()
+    limits: dict | None = None          # {"reason", "preset" 또는 Limits 필드}
+    override: dict | None = None        # {"reason", 계약 필드...}
+    tripwire: dict = field(default_factory=dict)
+    canary: dict = field(default_factory=dict)
+    keep_actions: bool = False
+    ckpt: str | None = None
+    source: str | None = None
+
+    def as_dict(self) -> dict:
+        d = dataclasses.asdict(self)
+        d.pop("source")
+        return d
+
+    def fingerprint(self) -> str:
+        return fingerprint(self.as_dict())
+
+    @property
+    def nice(self) -> int:
+        return PROFILE_NICE[self.profile]
+
+    def tasks(self) -> list[dict]:
+        """시드 우선·arm 안쪽 순서(같은 청크에 짝이 함께 들어가 CRN 짝비교가 일찍 쌓이고 인계철선 arm도 처음부터 돈다)."""
+        return [{"arm": a, "seed": s, "asc": self.ascension} for s in self.seeds for a in self.arms]
+
+    def limits_obj(self, base: Limits) -> Limits:
+        if not self.limits:
+            return base
+        lim = dict(self.limits)
+        lim.pop("reason")
+        if lim.pop("preset", None) == "ability_test_compat":
+            return dataclasses.replace(Limits.ability_test_compat(), **lim)
+        return dataclasses.replace(base, **lim)
+
+    def apply(self, contract: EvalContract) -> EvalContract:
+        """명세의 계약 재정의와 한도를 사유와 함께 계약에 얹는다(매니페스트·지문에 남는다)."""
+        c = contract
+        if self.override:
+            ov = dict(self.override)
+            c = c.with_override(reason=ov.pop("reason"), **ov)
+        if self.limits:
+            lim = self.limits_obj(c.limits)
+            if lim != c.limits:
+                c = c.with_override(reason=self.limits["reason"], limits=lim)
+        return c
+
+
+def _seeds(v) -> tuple[str, ...]:
+    if isinstance(v, (list, tuple)) and v and all(isinstance(s, str) and s for s in v):
+        if len(set(v)) != len(v):
+            raise SpecError("seeds에 중복이 있다")
+        return tuple(v)
+    if isinstance(v, dict) and set(v) <= {"prefix", "count", "start", "width"} and {"prefix", "count"} <= set(v):
+        start, n = int(v.get("start", 0)), int(v["count"])
+        if n < 1 or start < 0:
+            raise SpecError("seeds.count ≥ 1, seeds.start ≥ 0")
+        w = int(v.get("width", max(4, len(str(start + n - 1)))))
+        return tuple(f"{v['prefix']}{i:0{w}d}" for i in range(start, start + n))
+    raise SpecError("seeds는 문자열 목록 또는 {prefix, count[, start, width]}")
+
+
+def parse_spec(raw: dict, source: str | None = None) -> ExperimentSpec:
+    bad = sorted(set(raw) - KEYS)
+    if bad:
+        raise SpecError(f"모르는 명세 키: {bad}")
+    for k in ("name", "backend", "seeds", "weights"):
+        if k not in raw:
+            raise SpecError(f"명세에 {k}가 없다" + (" (가중치 변형은 명시한다, I-6)" if k == "weights" else ""))
+    for t, allowed in TABLES.items():
+        if t in raw:
+            if not isinstance(raw[t], dict):
+                raise SpecError(f"[{t}]는 표여야 한다")
+            extra = sorted(set(raw[t]) - allowed) if allowed is not None else []
+            if extra:
+                raise SpecError(f"[{t}]의 모르는 키: {extra}")
+    for t in ("limits", "override"):
+        if t in raw and not str(raw[t].get("reason", "")).strip():
+            raise SpecError(f"[{t}]에는 사유(reason)가 필요하다(I-5, 계약 재정의 규칙)")
+    if "limits" in raw and raw["limits"].get("preset", "ability_test_compat") != "ability_test_compat":
+        raise SpecError("[limits].preset은 ability_test_compat만 있다")
+    s = ExperimentSpec(name=str(raw["name"]), backend=raw["backend"], seeds=_seeds(raw["seeds"]), weights=str(raw["weights"]),
+                       precision=raw.get("precision", "fp32_strict"), ascension=int(raw.get("ascension", 10)),
+                       arms=tuple(raw.get("arms", ("greedy",))), profile=raw.get("profile"), device=str(raw.get("device", "cpu")),
+                       envs=int(raw.get("envs", 4)), workers=int(raw.get("workers", 1)),
+                       chunk=int(raw.get("chunk", 50 if raw["backend"] == "rust-eval" else 8)), hooks=tuple(raw.get("hooks", ())),
+                       report=tuple(raw.get("report", ())), limits=raw.get("limits"), override=raw.get("override"),
+                       tripwire=dict(raw.get("tripwire", {})), canary=dict(raw.get("canary", {})),
+                       keep_actions=bool(raw.get("keep_actions", False)), ckpt=raw.get("ckpt"), source=source)
+    if s.backend not in BACKENDS:
+        raise SpecError(f"backend는 {BACKENDS} 중 하나")
+    if s.precision not in PRECISIONS:
+        raise SpecError(f"precision은 {PRECISIONS} 중 하나")
+    if s.profile not in PROFILES + (None,):
+        raise SpecError(f"profile은 {PROFILES} 중 하나")
+    if not s.arms or len(set(s.arms)) != len(s.arms):
+        raise SpecError("arms는 비어 있지 않고 중복이 없어야 한다")
+    if s.backend != "rust-eval" and set(s.arms) - set(PY_ARMS):
+        raise SpecError(f"{s.backend} 백엔드(PyDriver)의 arm은 {PY_ARMS}만 된다. 탐색 arm은 backend = \"rust-eval\"")
+    if min(s.envs, s.workers, s.chunk) < 1:
+        raise SpecError("envs·workers·chunk ≥ 1")
+    if s.precision == "bf16_trunk" and not s.device.startswith("cuda"):
+        raise SpecError("bf16_trunk는 GPU(device = \"cuda:N\")에서만 쓴다")
+    if s.limits:
+        fields = {f.name for f in dataclasses.fields(Limits)}
+        if not set(s.limits) - {"reason", "preset"} <= fields:
+            raise SpecError(f"[limits] 필드는 {sorted(fields)}")
+    tw = s.tripwire
+    if "expect" in tw and not 0 < float(tw["expect"]) <= 1:
+        raise SpecError("tripwire.expect는 (0, 1] 승률")
+    if tw.get("arm", s.arms[0]) not in s.arms:
+        raise SpecError("tripwire.arm은 arms 중 하나")
+    return s
+
+
+def load_spec(path: str | Path) -> ExperimentSpec:
+    p = Path(path)
+    try:
+        raw = tomllib.loads(p.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as e:
+        raise SpecError(f"{p}: TOML 오류: {e}") from None
+    return parse_spec(raw, source=str(p))
