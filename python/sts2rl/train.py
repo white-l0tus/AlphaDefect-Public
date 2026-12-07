@@ -639,6 +639,9 @@ def guarded_step(net, opt, max_norm: float, own: list | None = None, *, distribu
     own：各自单独裁剪的几组参数（分类价值头、战斗辅助头，决策记录 261 补记二），不算进全局范数：它们自身的梯度大，
     算进去会让全局裁剪几乎每个小批都把策略的梯度一起缩小。返回显卡上的 1.0（跳过）或 0.0。
     opt.muon（储君决策记录第 25 条）：有时先由 Muon 更新它管的二维权重（同样按 bad 跳过），再清掉这些参数的梯度，融合 Adam 跳过它们。
+    opt.no_step_params（2026-12-07，Fable 5.2 训练提速报告附录 D.1）：裁剪之后、主优化器走之前把这些参数的梯度清成 None。
+    生存头（surv_head）由 rank 0 自己的 opt_surv 训练，在 PPO 损失里不出现；编译的反向会给它全 0 的梯度，免调度 Adam 拿到 0 梯度
+    仍会 y ← lerp(y, z, c)，把 opt_surv 学到的位移拉回 z。清成 None 后免调度 Adam 跳过它（参数组的个数、顺序与状态格式都不变）。
     sync（分布式、免调度 Adam，L1-c，2026-12-07）：不再 bad.item() 等显卡决定跳不跳，改为 sync.neutralize 把梯度在 bad 时置 0、
     这一步照走（正常步与原来逐位相同；非有限步变成“梯度为 0 的一步”：y 向 z 插值一次、二阶矩衰减、计数前进；Muon 与读数头照旧跳过）。"""
     sep = {id(p) for g in (own or []) for p in g}
@@ -652,6 +655,8 @@ def guarded_step(net, opt, max_norm: float, own: list | None = None, *, distribu
         muon.step(1.0 - bad)
         for p in muon.params:
             p.grad = None
+    for p in getattr(opt, "no_step_params", ()):
+        p.grad = None
     if distributed and sync is not None and isinstance(opt, AdamScheduleFree):
         sync.neutralize([p.grad for g in opt.param_groups for p in g["params"] if p.grad is not None], bad)
         opt.step()
@@ -2413,9 +2418,10 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
             prep_pipe = None
     if rank:
         prep_pipe = value_probe = None
-    # 2026-12-07 Fable 5.2 训练提速报告 Wave 1：L1-a 的 HL 常数（只在这里等一次显卡）、
+    # 2026-12-07 Fable 5.2 训练提速报告 Wave 1：L1-a 的 HL 常数（只在这里等一次显卡）、附录 D.1 的生存头（主优化器走之前清梯度）、
     # L1-d 的 gain_gate（有没有它的梯度由输入数据在主机上判定）、L2-b 的后台释放线程、L2-a 的 gc.freeze（初始化留下的对象不再参与回收）
     hl_c = hl_consts(net.hl_edges) if cfg.model.value_hl else None
+    opt.no_step_params = list(surv_params)
     gain_gate = getattr(net, "gain_gate", None)
     if distributed and (gain_gate is None or not any(q is gain_gate for q in sync.params)):
         gain_gate = None

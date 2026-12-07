@@ -1,4 +1,4 @@
-"""Fable 5.2 训练提速报告（2026-12-07）Wave 1（L1、L2）的测试（CPU，不需要引擎、不需要显卡）。
+"""Fable 5.2 训练提速报告（2026-12-07）Wave 1 + L3-a + 附录 D.1 的测试（CPU，不需要引擎、不需要显卡）。
 
   python -m pytest -q python/tests/test_wave1_speed.py
 
@@ -8,6 +8,7 @@
   - L1-e：minibatches 在组批线程里算的 _counts 与 ddp.batch_counts（显卡求和 + all_reduce）逐位相同
   - L1 + L3-a 前后：DDP（gloo）与单进程，新路径（host_counts、neutralize、Muon 合并）与旧路径（读 flags、bad.item()、逐组）正常步状态逐位相同
   （L3-a 本身见 test_muon_merge.py）
+  - 附录 D.1：opt.no_step_params 里的参数在主优化器（免调度 Adam）这一步不动、状态不前进
   - L2-b：_Releaser 在后台线程里放掉最后的引用
 """
 from __future__ import annotations
@@ -116,6 +117,40 @@ def test_guarded_step_distributed_schedulefree_no_item(monkeypatch, tmp_path):
             assert digest(opt_a.state_dict()) == digest(opt_b.state_dict())
     finally:
         dist.destroy_process_group()
+
+
+# ---------------------------------------------------------------- 附录 D.1
+
+def test_no_step_params_hold_schedulefree():
+    torch.manual_seed(3)
+    net = nn.ModuleDict({"body": nn.Linear(5, 5), "surv_head": nn.Linear(5, 4)})
+    opt = AdamScheduleFree(net.parameters(), lr=0.05)
+    surv = list(net["surv_head"].parameters())
+    opt.no_step_params = surv
+    for step in range(3):       # 前两步是 0 梯度（编译路径的形状），第三步给真梯度：都不动
+        for n, p in net.named_parameters():
+            p.grad = torch.randn(p.shape) if n.startswith("body") or step == 2 else torch.zeros_like(p)
+        before = [p.detach().clone() for p in surv]
+        body = [p.detach().clone() for p in net["body"].parameters()]
+        guarded_step(net, opt, 10.0)
+        assert all(bits(p.detach(), b) for p, b in zip(surv, before))
+        assert all(p.grad is None for p in surv)
+        assert not any(bits(p.detach(), b) for p, b in zip(net["body"].parameters(), body))
+        assert all(p not in opt.state or not opt.state[p] for p in surv)
+    sd = opt.state_dict()
+    assert len(sd["param_groups"]) == 1 and len(sd["param_groups"][0]["params"]) == 4
+    # 对照：不设 no_step_params 时 0 梯度也会把 y 往 z 拉（附录 D.1 的现象本身）
+    del opt.no_step_params
+    for p in net.parameters():
+        p.grad = torch.randn(p.shape)
+    guarded_step(net, opt, 10.0)                 # 生存头建起免调度状态（z）
+    with torch.no_grad():
+        net["surv_head"].weight.add_(1.0)        # 模拟 opt_surv 把 y 挪开
+    w = net["surv_head"].weight.detach().clone()
+    for p in net.parameters():
+        p.grad = torch.zeros_like(p)
+    guarded_step(net, opt, 10.0)
+    assert not bits(net["surv_head"].weight.detach(), w)
 
 
 # ---------------------------------------------------------------- L1-d / L1-e 数据侧
@@ -286,7 +321,7 @@ def test_wave1_ddp_normal_step_parity(tmp_path, ws):
 
 
 def test_wave1_single_normal_step_parity():
-    """单进程：单卡路径（仍走 bad.item()）与 Muon 合并开关前后逐位相同。"""
+    """单进程：Muon 合并 + 附录 D.1 之外的单卡路径与原来逐位相同（单卡仍走 bad.item()）。"""
     torch.set_num_threads(1)
     torch.use_deterministic_algorithms(True)
     try:
