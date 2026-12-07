@@ -92,7 +92,7 @@
   }
  },
  "sts2rl.train:main": {
-  "reason": "설계서 5.2절: main() 의 M3(그룹 구성) 덩이를 optim_setup 계획 호출로, 한 줄짜리 SF-Adam·Muon·fh_opt·opt_surv·no_step_params 를 계획에서 만들게 바꾸고, 시작 단언(verify_ownership, 계획 요약 출력)과 첫 버전 증분 감사(snapshot_steps → audit_first_version)를 붙였다. 나머지 본문 불변.",
+  "reason": "설계서 4.2절·5.3절 Wave 2A: main() 의 준비 구간 M1–M7 을 함수로 뺐다(parse_entry·check_entry·build_net·load_teacher·build_search_kl·build_side_models·start_runtime 은 train.py, load_resume 은 ckpt_io.py, finish_optimizers·restore_fh_opt·value_side_params 는 optim_setup.py). 본문·문장 순서 불변(난수 소비·DDP 집합 연산·옵티마이저 생성 순서, 부록 D). ckpt.exists() 재검사는 load_resume 의 blob is not None 으로. 학습 루프(M8–M15)와 클로저(shaping·wp_coef·wp_state·pub_extra·ck_extra·terminate)는 그대로. Wave 1Z 의 M3 교체·시작 단언·첫 버전 감사를 포함한다.",
   "inventoried": true,
   "fields": [
    "code",
@@ -104,12 +104,56 @@
     "class:AdamScheduleFree",
     null
    ],
-   "FH": [
-    null,
-    "val:str:a05395a26a35d8fa"
+   "CombatOutcomeHeads": [
+    "class:CombatOutcomeHeads",
+    null
+   ],
+   "DistillBuffer": [
+    "class:DistillBuffer",
+    null
+   ],
+   "Feeder": [
+    "class:Feeder",
+    null
+   ],
+   "LabelStats": [
+    "class:LabelStats",
+    null
    ],
    "Muon": [
     "class:Muon",
+    null
+   ],
+   "PolicyValueNet": [
+    "class:PolicyValueNet",
+    null
+   ],
+   "PrepPipeline": [
+    "class:PrepPipeline",
+    null
+   ],
+   "PrepState": [
+    "class:PrepState",
+    null
+   ],
+   "TokenKind": [
+    "class:TokenKind",
+    null
+   ],
+   "TrainConfig": [
+    "class:TrainConfig",
+    null
+   ],
+   "VOCAB_N_LEGACY": [
+    "val:int:55577ed6328ba8cb",
+    null
+   ],
+   "Zone": [
+    "class:Zone",
+    null
+   ],
+   "align_opt_groups": [
+    "func:align_opt_groups:18d00f2a41508f14",
     null
    ],
    "audit_first_version": [
@@ -120,107 +164,194 @@
     null,
     "func:build_adam:bdd0444decd25bad"
    ],
-   "build_fh_opt": [
+   "build_net": [
     null,
-    "func:build_fh_opt:66ae7e124519ae8c"
-   ],
-   "build_muon": [
-    null,
-    "func:build_muon:d591a1fd693aa1d9"
+    "func:build_net:c0091c4ba6cebe67"
    ],
    "build_opt_surv": [
     null,
     "func:build_opt_surv:48eaab0917d398a4"
    ],
-   "build_sf_adam": [
+   "build_search_kl": [
     null,
-    "func:build_sf_adam:c416fea425101223"
+    "func:build_search_kl:eb048f1b97e68bd7"
+   ],
+   "build_side_models": [
+    null,
+    "func:build_side_models:0eb9fd0c9a21aa53"
+   ],
+   "build_teacher": [
+    "func:build_teacher:4654cd2e5dc4361f",
+    null
+   ],
+   "check_entry": [
+    null,
+    "func:check_entry:7056ca0bfcce6280"
+   ],
+   "checkpoint_content_names": [
+    "func:checkpoint_content_names:7b05ec6266fda7cb",
+    null
+   ],
+   "collect_and_prep": [
+    "func:collect_and_prep:1da033e50c1dcf49",
+    null
+   ],
+   "dedup_mode": [
+    "func:dedup_mode:6b29249e88e5b562",
+    null
+   ],
+   "deque": [
+    "class:collections.deque",
+    null
+   ],
+   "finish_optimizers": [
+    null,
+    "func:finish_optimizers:2fcac425a5607919"
+   ],
+   "format_for": [
+    "func:format_for:21bf13e174f6a0af",
+    null
    ],
    "id": [
     "builtin:builtins.id",
     null
    ],
+   "load_resume": [
+    null,
+    "func:load_resume:4cab9179be7768a1"
+   ],
+   "load_resume_weights": [
+    "func:load_resume_weights:afd49ca86e239429",
+    null
+   ],
+   "load_teacher": [
+    null,
+    "func:load_teacher:82a5782bbd7b01c8"
+   ],
    "map": [
     "class:builtins.map",
+    null
+   ],
+   "mp": [
+    "module:multiprocessing",
     null
    ],
    "muon_select": [
     "func:select:0b8d66b9bb4b79cf",
     null
    ],
+   "parse_entry": [
+    null,
+    "func:parse_entry:58d9a0232ad8378a"
+   ],
    "plan_ownership": [
     null,
     "func:plan_ownership:466c309bcede9139"
+   ],
+   "remap_columns": [
+    "func:remap_columns:3f9b4ae8b63af272",
+    null
+   ],
+   "restore_fh_opt": [
+    null,
+    "func:restore_fh_opt:caf6b2e45d4d4724"
+   ],
+   "run_actor": [
+    "func:run_actor:5e8972b703eb2e82",
+    null
+   ],
+   "run_evaluator": [
+    "func:run_evaluator:36e6fe9b0d69c396",
+    null
+   ],
+   "set_dedup": [
+    "func:set_dedup:54c4701d3ac2da0c",
+    null
+   ],
+   "shutil": [
+    "module:shutil",
+    null
    ],
    "snapshot_steps": [
     null,
     "func:snapshot_steps:cc8d63b53c4c27ff"
    ],
+   "start_runtime": [
+    null,
+    "func:start_runtime:79b5535f8952da38"
+   ],
+   "start_sampler": [
+    "func:start_sampler:c8d5b68c81d0ece4",
+    null
+   ],
+   "switch_groups_of": [
+    "func:switch_groups_of:7b682c93b48ad983",
+    null
+   ],
+   "threading": [
+    "module:threading",
+    null
+   ],
+   "tuple": [
+    "class:builtins.tuple",
+    null
+   ],
+   "value_side_params": [
+    null,
+    "func:value_side_params:7fba810516f74bdf"
+   ],
    "verify_ownership": [
     null,
     "func:verify_ownership:e53fa6b435a18403"
+   ],
+   "zero_new_vocab": [
+    "func:zero_new_vocab:e0c0f8bafda8e781",
+    null
    ]
   },
   "record": {
-   "code": "02341bf16bc9208d57bfcaa02da0249a274190f87effad46f2ead5d8e3c3231f",
-   "ast": "a3c03563e64941a50d4a864f7f1926afa2b6f4aa483fd8443ae6953ee863b7b6",
+   "code": "976922de43e09f1fb21f5c4fe9fda7265a329d6d1485efe75afa3f6c07d2bdf6",
+   "ast": "1e00b0f88446170554ec17fb7cf93f601601bc5d96cf8f4e097ed83bba922c86",
    "defaults": "3cbaf243ebed722c9a0a3edcedd12877561820fc9b18f95eb81bcb95b6affd6d",
    "globals": {
     "BrokenPipeError": "class:builtins.BrokenPipeError",
     "Catalog": "class:Catalog",
-    "CombatOutcomeHeads": "class:CombatOutcomeHeads",
     "DECK_BINS": "val:tuple:d78ae35c9ce8bdb6",
     "DIAG_COLS": "val:tuple:82e1c2aeb1af3a88",
     "DIAG_N": "val:int:eea6dcf1843cd679",
     "DecisionKind": "class:DecisionKind",
-    "DistillBuffer": "class:DistillBuffer",
     "Exception": "class:builtins.Exception",
     "F": "module:torch.nn.functional",
-    "FH": "val:str:a05395a26a35d8fa",
-    "Feeder": "class:Feeder",
-    "LabelStats": "class:LabelStats",
     "MODE_COMBAT": "val:int:e4f60d0aa6d7f3d3",
     "MODE_RUN": "val:int:e79e418e48623569",
     "OSError": "class:builtins.OSError",
     "Path": "class:pathlib.Path",
-    "PolicyValueNet": "class:PolicyValueNet",
-    "PrepPipeline": "class:PrepPipeline",
     "PrepProcessPipeline": "class:PrepProcessPipeline",
-    "PrepState": "class:PrepState",
     "RuntimeError": "class:builtins.RuntimeError",
     "SystemExit": "class:builtins.SystemExit",
-    "TokenKind": "class:TokenKind",
-    "TrainConfig": "class:TrainConfig",
-    "VOCAB_N_LEGACY": "val:int:55577ed6328ba8cb",
-    "Zone": "class:Zone",
     "_GC2": "state:list",
     "_Releaser": "class:_Releaser",
     "_gc_mod": "module:gc",
     "_health_groups": "func:_health_groups:fe74763f2df3327c",
     "_shm_release": "func:_shm_release:420814f5da06f312",
-    "align_opt_groups": "func:align_opt_groups:18d00f2a41508f14",
     "any": "builtin:builtins.any",
     "audit_first_version": "func:audit_first_version:30e946dc741d21c9",
     "batch_needs": "func:batch_needs:d0b0085860834586",
     "bin": "builtin:builtins.bin",
     "bool": "class:builtins.bool",
     "build_adam": "func:build_adam:bdd0444decd25bad",
-    "build_fh_opt": "func:build_fh_opt:66ae7e124519ae8c",
-    "build_muon": "func:build_muon:d591a1fd693aa1d9",
+    "build_net": "func:build_net:c0091c4ba6cebe67",
     "build_opt_surv": "func:build_opt_surv:48eaab0917d398a4",
-    "build_sf_adam": "func:build_sf_adam:c416fea425101223",
-    "build_teacher": "func:build_teacher:4654cd2e5dc4361f",
-    "checkpoint_content_names": "func:checkpoint_content_names:7b05ec6266fda7cb",
+    "build_search_kl": "func:build_search_kl:eb048f1b97e68bd7",
+    "build_side_models": "func:build_side_models:0eb9fd0c9a21aa53",
+    "check_entry": "func:check_entry:7056ca0bfcce6280",
     "chosen_cand_rows": "func:chosen_cand_rows:fc02d94ab043fb48",
-    "collect_and_prep": "func:collect_and_prep:1da033e50c1dcf49",
     "contextlib": "module:contextlib",
     "deck_bin": "func:deck_bin:bbcdbec31dd877de",
-    "dedup_mode": "func:dedup_mode:6b29249e88e5b562",
-    "deque": "class:collections.deque",
     "dict": "class:builtins.dict",
     "enumerate": "class:builtins.enumerate",
+    "finish_optimizers": "func:finish_optimizers:2fcac425a5607919",
     "float": "class:builtins.float",
-    "format_for": "func:format_for:21bf13e174f6a0af",
     "getattr": "builtin:builtins.getattr",
     "grad_decomp_report": "func:grad_decomp_report:9a79db0256e581e8",
     "grad_decomp_step": "func:grad_decomp_step:2e471b8379e83f2d",
@@ -234,18 +365,19 @@
     "json": "module:json",
     "len": "builtin:builtins.len",
     "list": "class:builtins.list",
-    "load_resume_weights": "func:load_resume_weights:afd49ca86e239429",
+    "load_resume": "func:load_resume:4cab9179be7768a1",
+    "load_teacher": "func:load_teacher:82a5782bbd7b01c8",
     "macro_diag": "func:macro_diag:d8463ff86a5e50fd",
     "max": "builtin:builtins.max",
     "merge_counts": "func:merge_counts:bcc390f140f7195e",
     "min": "builtin:builtins.min",
     "minibatches": "func:minibatches:b3cacfa62f42c438",
-    "mp": "module:multiprocessing",
     "next": "builtin:builtins.next",
     "np": "module:numpy",
     "open": "builtin:_io.open",
     "os": "module:os",
     "params_finite": "func:params_finite:62a7c93ced691015",
+    "parse_entry": "func:parse_entry:58d9a0232ad8378a",
     "phi_holdout": "func:phi_holdout:e0c0f8bafda8e781",
     "phi_update": "func:phi_update:03e5b31fa0d114ce",
     "plan_ownership": "func:plan_ownership:466c309bcede9139",
@@ -254,33 +386,26 @@
     "public_hl_loss": "func:public_hl_loss:91987d7bfad5db15",
     "publish": "func:publish:5c958aa25ae7b205",
     "range": "class:builtins.range",
-    "remap_columns": "func:remap_columns:3f9b4ae8b63af272",
+    "restore_fh_opt": "func:restore_fh_opt:caf6b2e45d4d4724",
     "round": "builtin:builtins.round",
-    "run_actor": "func:run_actor:5e8972b703eb2e82",
-    "run_evaluator": "func:run_evaluator:36e6fe9b0d69c396",
     "save_checkpoint": "func:save_checkpoint:b6b944173e20c3b0",
     "search_kl_loss": "func:kl_loss:a51ff5166ec001ae",
-    "set_dedup": "func:set_dedup:54c4701d3ac2da0c",
-    "shutil": "module:shutil",
     "signal": "module:signal",
     "skip_step": "func:skip_step:5ee3ca2a5765d652",
     "snapshot_steps": "func:snapshot_steps:cc8d63b53c4c27ff",
     "sorted": "builtin:builtins.sorted",
-    "start_sampler": "func:start_sampler:c8d5b68c81d0ece4",
+    "start_runtime": "func:start_runtime:79b5535f8952da38",
     "str": "class:builtins.str",
     "sum": "builtin:builtins.sum",
     "surv_update": "func:surv_update:936c326d570ca4fe",
-    "switch_groups_of": "func:switch_groups_of:7b682c93b48ad983",
     "sys": "module:sys",
-    "threading": "module:threading",
     "time": "module:time",
     "torch": "module:torch",
-    "tuple": "class:builtins.tuple",
     "update_future_scale": "func:update_future_scale:e0c0f8bafda8e781",
     "use_tf32": "func:use_tf32:fe282f281d14e6a4",
+    "value_side_params": "func:value_side_params:7fba810516f74bdf",
     "verify_ownership": "func:verify_ownership:e53fa6b435a18403",
     "wpo": "module:sts2rl.winprob_online",
-    "zero_new_vocab": "func:zero_new_vocab:e0c0f8bafda8e781",
     "zip": "class:builtins.zip"
    }
   }

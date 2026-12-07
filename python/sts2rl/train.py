@@ -18,6 +18,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -67,10 +68,11 @@ from .train_stats import _HEAD_PREFIX, _health_groups, grad_decomp_report, grad_
 from .aux_phases import PHI_BINS, phi_holdout, phi_update, ppg_aux_phase, surv_update  # noqa: F401
 from .optim_setup import SWITCH_GROUPS, align_opt_groups, switch_groups_of  # noqa: F401
 from .optim_setup import (
-    FH, audit_first_version, build_adam, build_fh_opt, build_muon, build_opt_surv, build_sf_adam, plan_ownership, snapshot_steps, verify_ownership,
+    FH, audit_first_version, build_adam, build_fh_opt, build_muon, build_opt_surv, build_sf_adam, finish_optimizers, plan_ownership, restore_fh_opt,
+    snapshot_steps, value_side_params, verify_ownership,
 )
 from .ckpt_io import (  # noqa: F401
-    VOCAB_N_LEGACY, build_teacher, load_resume_weights, params_finite, publish, save_checkpoint, teacher_model_config,
+    VOCAB_N_LEGACY, build_teacher, load_resume, load_resume_weights, params_finite, publish, save_checkpoint, teacher_model_config,
 )
 
 
@@ -121,21 +123,32 @@ gc.callbacks.append(_gc_watch)
 _pipe_seq = 0
 
 
-def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
-    if cfg is None:
-        cfg = TrainConfig.from_args(argv)
-        if "," in cfg.learner_device:
-            from .ddp import launch, learner_devices
-            if not (cfg.grad_decomp or cfg.search_kl_coef):
-                return launch(cfg)
-            cfg.learner_device = str(learner_devices(cfg.learner_device)[0])
-            print(f"grad_decomp/search_kl uses one learner on {cfg.learner_device}", flush=True)
-        device = torch.device(cfg.learner_device)
-    distributed = pipe is not None
-    if distributed:
-        from . import ddp
-    world_size = ddp.dist.get_world_size() if distributed else 1
-    inv = 1 / world_size
+# ---------------------------------------------------------------- main() 준비 구간(설계서 4.2절 Wave 2A)
+# main() 의 M1–M7 을 "입력을 인자로 받고 결과를 돌려주는 함수"로 뺐다. 본문과 문장 순서는 옛 main() 그대로다. 지켜야 하는 순서(부록 D):
+#   torch 난수  manual_seed → 학생 망(build_net) → 교사 망(load_teacher) → 승률 망 → 결과 헤드(build_side_models, rank 0)
+#   DDP 집합   (교사가 있으면 barrier, load_teacher) → check_layout → broadcast_module(net) → broadcast_module(teacher)  (main)
+#   옵티마이저 Adam·opt_phi(build_adam) → SF-Adam·Muon(finish_optimizers) → wp_opt·co_opt(build_side_models) → fh_opt(restore_fh_opt)
+#             → opt_surv(rank 0, start_runtime 뒤) → 시작 단언(verify_ownership)
+# 학습 루프가 다시 대입하는 스칼라·버퍼와 클로저(shaping, wp_coef, wp_state, pub_extra, ck_extra, terminate)는 main() 의 지역에 남는다.
+# start_runtime 과 build_side_models 는 이 모듈에 둔다: 테스트·게이트가 sts2rl.train 의 run_actor / collect_and_prep / start_sampler 를
+# 바꿔 끼우고(이 모듈 전역으로 해석돼야 한다), wp_opt·co_opt 생성 위치는 test_optim_ownership 의 정적 허용 목록(train.py)이다.
+
+
+def parse_entry(argv):
+    """M1 진입(cfg 를 받지 않은 CLI 경로): (cfg, device, launch). launch 가 None 이 아니면 main 이 곧바로 return launch(cfg) 한다
+    (여러 학습 장치: ddp.launch 가 랭크 프로세스를 띄우고 각 랭크가 main(cfg=…, rank=…, pipe=…) 로 다시 들어온다)."""
+    cfg = TrainConfig.from_args(argv)
+    if "," in cfg.learner_device:
+        from .ddp import launch, learner_devices
+        if not (cfg.grad_decomp or cfg.search_kl_coef):
+            return cfg, None, launch
+        cfg.learner_device = str(learner_devices(cfg.learner_device)[0])
+        print(f"grad_decomp/search_kl uses one learner on {cfg.learner_device}", flush=True)
+    return cfg, torch.device(cfg.learner_device), None
+
+
+def check_entry(cfg) -> str:
+    """M1 검증과 동작 중복 제거 모드 설정. 돌려주는 dd 는 set_dedup 의 결과(수집·조립 쪽에 넘긴다)."""
     if cfg.value_probe and (cfg.value_probe_every < 1 or cfg.value_probe_grad_every < 1 or cfg.value_probe_samples < 1
                             or not 0 <= cfg.value_probe_episode_frac <= 1 or cfg.value_probe_max_gb <= 0):
         raise SystemExit("价值诊断的频率、样本数、空间上限须为正，整局抽样比例须在 [0,1]")
@@ -147,6 +160,232 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
     dd = set_dedup(dedup_mode(cfg.action_dedup, cfg.action_dedup_scope))
     if dd != "off":
         print(f"动作去重：打开（范围 {dd}），重复候选不进候选打分、概率为 0", flush=True)
+    return dd
+
+
+def build_net(cfg, device):
+    """M2 학생 망(torch 난수 ①: 호출 전에 main 이 manual_seed 를 건다)과 미니배치 전방(fwd). (net, fwd)."""
+    net = PolicyValueNet(cfg.model).to(device)
+    net.fast = cfg.learner_fast and device.type == "cuda"
+    # PPO 小批循环里的前向（learner_compile 时编译；参数与 net 共用，存检查点、牌组打分仍走 net）
+    # forward_all 多给分类价值头、辅助头的输出（决策记录 261）
+    if cfg.learner_compile and device.type == "cuda":
+        if hasattr(torch._dynamo.config, "recompile_limit"):
+            torch._dynamo.config.recompile_limit = 32
+        torch.fx.experimental._config.use_duck_shape = False
+        torch._inductor.config.triton.mix_order_reduction = False
+    fwd = torch.compile(net.forward_all, dynamic=True) if cfg.learner_compile and device.type == "cuda" else net.forward_all
+    return net, fwd
+
+
+def load_teacher(cfg, net, run_dir: Path, device, rank: int, distributed: bool):
+    """M2 전투 고정(决策记录 267)의 동결 교사 망(torch 난수 ②). combat_anchor_coef ≤ 0 이면 None.
+    순서: (rank 0) latest.pt → 교사 파일 복사 → (DDP) barrier → 존재 확인 → 생성. 교사 방송은 main 이 check_layout·학생 방송 뒤에 한다."""
+    teacher = None      # 战斗锚定（决策记录 267）：冻结的老师网络，只做前向
+    if cfg.combat_anchor_coef > 0:
+        if not cfg.combat_anchor_ckpt:
+            raise SystemExit("combat_anchor_coef > 0 要给 combat_anchor_ckpt")
+        if rank == 0 and not Path(cfg.combat_anchor_ckpt).exists() and (run_dir / "latest.pt").exists():
+            # 第一次打开时把续训的检查点存成老师（就是上线那一刻的网络）；之后重启沿用这份，不再覆盖
+            shutil.copyfile(run_dir / "latest.pt", cfg.combat_anchor_ckpt)
+            print(f"战斗锚定：老师文件不存在，已把 {run_dir / 'latest.pt'} 存成 {cfg.combat_anchor_ckpt}", flush=True)
+        if distributed:
+            from . import ddp
+            ddp.dist.barrier()
+        if not Path(cfg.combat_anchor_ckpt).exists():
+            raise SystemExit(f"combat_anchor_ckpt 不存在：{cfg.combat_anchor_ckpt}")
+        tb = torch.load(cfg.combat_anchor_ckpt, map_location="cpu", weights_only=False)
+        teacher = build_teacher(tb, cfg.model, device)
+        teacher.fast = net.fast
+        for q in teacher.parameters():
+            q.requires_grad_(False)
+        print(f"战斗锚定：老师为 {cfg.combat_anchor_ckpt}（第 {tb.get('version')} 版），系数 {cfg.combat_anchor_coef}"
+              f"（老师架构 unified_cand={teacher.cfg.unified_cand}、cand_attn={teacher.cfg.cand_attn}；学生 unified_cand={cfg.model.unified_cand}、cand_attn={cfg.model.cand_attn}）", flush=True)
+        del tb
+    return teacher
+
+
+def build_search_kl(cfg, net, device):
+    """M2 搜索标签的 KL 辅助损失（2026-11-17 训练中用搜索的试点，sts2rl/search_kl.py）；默认关. (skl, skl_compiled)."""
+    skl = None
+    skl_compiled = [cfg.search_kl_compiled]     # 标签批的前向走编译的 fwd（出错时改成 False，退回 net.forward_all）
+    if cfg.search_kl_coef > 0:
+        if not cfg.search_kl_dir:
+            raise SystemExit("search_kl_coef > 0 要给 search_kl_dir")
+        from .search_kl import SearchKL
+        skl = SearchKL(cfg.search_kl_dir, cfg.search_kl_batch, cfg.search_kl_buffer, cfg.search_kl_max_age, cfg.search_kl_min,
+                       packed=net.fast, device=device, seed=cfg.seed, cand_attn=cfg.model.cand_attn,
+                       unified_cand=cfg.model.unified_cand, **batch_needs(cfg.model))     # 标签批只有学生读
+        print(f"搜索 KL：标签目录 {cfg.search_kl_dir}，系数 {cfg.search_kl_coef}，每小批 {cfg.search_kl_batch} 个，缓冲 {cfg.search_kl_buffer}，"
+              f"最长 {cfg.search_kl_max_age} 版，至少 {cfg.search_kl_min} 个才加", flush=True)
+    return skl, skl_compiled
+
+
+@dataclass
+class SideModels:
+    """build_side_models 의 결과. 학습 루프가 다시 대입하는 wp_steps·wp_rounds 는 main 이 지역으로 받는다."""
+    wp_net: object = None
+    wp_opt: object = None
+    wp_steps: int = 0
+    wp_rounds: int = 0
+    ema: dict | None = None
+    co: object = None
+    co_opt: object = None
+
+
+def build_side_models(cfg, net, blob, ema_loaded, device, rank: int) -> SideModels:
+    """M6 부가 모델(finish_optimizers 뒤): 승률 망(rank 0, torch 난수 ③) → EMA(sf_restart 뒤의 net 에서) → 결과 헤드(rank 0, torch 난수 ④).
+    blob 은 재개 체크포인트(없으면 None), ema_loaded 는 load_resume 이 정렬한 체크포인트의 ema. 본문은 옛 main() 그대로다."""
+    sm = SideModels()
+    # 胜率势能（决策记录 189）：胜率小模型在学习进程里与主模型一起在线训练（只训通关头，标签为训练整局最后是否通关），
+    # 随权重发给采集进程；采集进程按 Φ = wp_coef × 预测通关概率 给整局做势能塑形。检查点里有就接着练，否则从离线模型（wp_init）开始
+    if rank == 0 and cfg.wp_shaping > 0:
+        wb = blob.get("winprob") if blob is not None else None
+        init = wb or (torch.load(os.path.expanduser(cfg.wp_init), map_location="cpu") if cfg.wp_init and os.path.exists(os.path.expanduser(cfg.wp_init)) else None)
+        wp_net = wpo.build((init or {}).get("args")).to(device)
+        if init:
+            wp_net.load_state_dict(init["model"])
+        wp_steps = (wb or {}).get("steps", 0)
+        wp_rounds = (wb or {}).get("rounds", wp_steps)      # 训练过的更新次数（升系数按它算）；旧检查点每次更新只训一步，同步数
+        wp_opt = torch.optim.AdamW(wp_net.parameters(), lr=cfg.wp_lr, weight_decay=0.01)
+        print(f"胜率势能：模型{'接着检查点' if wb else ('从离线模型 ' + cfg.wp_init) if init else '从头'}，已在线训练 {wp_steps} 步", flush=True)
+        sm.wp_net, sm.wp_opt, sm.wp_steps, sm.wp_rounds = wp_net, wp_opt, wp_steps, wp_rounds
+    # 参数的指数滑动平均（决策记录 223）：续训时接着检查点里的 ema，形状对不上的（模型改过）从当前参数起
+    if cfg.ema_decay > 0:
+        sm.ema = {k: (ema_loaded[k].to(device=v.device, dtype=torch.float32) if ema_loaded is not None and k in ema_loaded and ema_loaded[k].shape == v.shape
+                      else v.detach().float().clone()) for k, v in net.state_dict().items() if torch.is_floating_point(v) and k != "hl_beta"}
+        print(f"滑动平均权重：衰减 {cfg.ema_decay}，{'接着检查点里的' if ema_loaded is not None else '从当前参数起'}", flush=True)
+    # 跳过稳赢战斗的结果头（config.co_heads，model.CombatOutcomeHeads）：单独的模块与 Adam，读主干的 detach 副本，不影响策略与价值的学习；
+    # 随检查点保存（co、co_opt）、随权重文件发给采集进程（co_state）。检查点里没有时用 co_init 的头作初值（tools/combat_model.py 训好的冻结主干模型）
+    if cfg.co_heads and cfg.model.shared_id_emb:
+        raise SystemExit("co_heads는 net.id_emb를 직접 읽는다: 공유 ID 표(shared_id_emb)와 함께 쓸 수 없다")
+    if cfg.survival_coef > 0 and not cfg.model.survival_head:
+        raise SystemExit("survival_coef > 0에는 model.survival_head=True가 필요하다")
+    if rank == 0 and cfg.co_heads:
+        co = CombatOutcomeHeads(cfg.model.d).to(device)
+        co_opt = torch.optim.Adam(co.parameters(), lr=cfg.co_lr)
+        if blob is not None and blob.get("co"):
+            co.load_state_dict(blob["co"])
+            if blob.get("co_opt"):
+                co_opt.load_state_dict(blob["co_opt"])
+            print("结果头：接着检查点里的", flush=True)
+        elif cfg.co_init:
+            init = torch.load(cfg.co_init, map_location="cpu", weights_only=False)["state"]
+            co.load_state_dict({k: v for k, v in init.items() if k.startswith(("hp.", "pot."))})
+            print(f"结果头：初值取自 {cfg.co_init}", flush=True)
+        else:
+            print("结果头：从随机初值起", flush=True)
+        sm.co, sm.co_opt = co, co_opt
+    return sm
+
+
+class Runtime(NamedTuple):
+    """start_runtime 의 결과(rank 0). 필드 이름은 main() 이 받아 쓰는 지역 이름 그대로이고, main 은 이 순서대로 풀어 받는다."""
+    stop: object
+    actors: list
+    feeder: object
+    bridge: object
+    sampler_stop: object
+    value_probe: object
+    started_at: float
+    log: object
+    recent: deque
+    label_stats: object
+    distill: object
+    phi_buf: deque
+    surv_buf: deque
+    ppg_buf: list
+    t_last: float
+    steps_since: int
+    card_acc: dict
+    collect_and_prep: object
+    prep_pipe: object
+
+
+def start_runtime(cfg, run_dir: Path, weights_path: Path, version: int, dd: str, *, want_wp: bool, want_fh: bool, want_co: bool) -> Runtime:
+    """M7 rank 0 런타임(첫 발행 뒤): 수집 큐와 액터·평가 프로세스, 취수 스레드, 두 기계 협동 브리지, 자원 표본기, 가치 진단,
+    기록 파일, 학습 쪽 버퍼, 수집·조립 파이프라인. 본문은 옛 main() 그대로다(run_actor·collect_and_prep 등은 이 모듈 전역으로 해석)."""
+    if cfg.async_prep_proc and cfg.bridge_port:
+        raise SystemExit("async_prep_proc 不能与 bridge_port（双机协同）同时用：远程轨迹进的是主进程里的取数缓冲，组批进程拿不到；"
+                         "请改用 async_prep（线程版）或关掉 async_prep_proc")
+    ctx = mp.get_context("spawn")
+    # 反压：队列按“约 1.5 批”的轨迹数设上限（战斗平均约 16 步）；学习跟不上时采集进程阻塞，而不是产生过旧的数据
+    # 双机协同时本机轨迹要过两级队列（这里与取数线程的缓冲），远程的只过缓冲一级，本机的因此排得更久、更容易过旧（决策记录 196、197）：
+    # local_queue_items 给出时这一级只留这么多条，本机轨迹基本只在缓冲里排队
+    q_items = max(64, int(cfg.queue_steps * cfg.batch_steps / cfg.queue_item_steps))
+    out_q = ctx.Queue(maxsize=cfg.local_queue_items if cfg.bridge_port and cfg.local_queue_items else q_items); stop = ctx.Event()
+    actors = [ctx.Process(target=run_actor, args=(r, cfg, str(weights_path), out_q, stop), daemon=True) for r in range(cfg.actors)]
+    if cfg.eval_runs > 0 and cfg.eval_envs > 0:
+        # 评测进程要开自己的工作进程，所以不能是守护进程；它在本进程退出后自行退出（退出时也会被强制结束）
+        actors.append(ctx.Process(target=run_evaluator, args=(cfg, str(weights_path), str(run_dir), stop), daemon=False))
+    for p in actors:
+        p.start()
+    prefetch_items = int(cfg.prefetch_steps * cfg.batch_steps / cfg.queue_item_steps) if cfg.prefetch_steps > 0 else 0
+    # 组批进程（async_prep_proc）直接读采集队列；prefetch_steps 时取数线程开在组批进程里，主进程这边不开
+    feeder = Feeder(out_q, prefetch_items) if prefetch_items > 0 and not cfg.async_prep_proc else None
+    bridge = None
+    if cfg.bridge_port:
+        # 双机协同：远程采集机的轨迹直接放进取数线程的本地缓冲（与本机采集进程的轨迹同等对待；缓冲满了就阻塞，对端被 TCP 反压挡住）
+        from .bridge import BridgeServer, load_token
+        if feeder is None:
+            feeder = Feeder(out_q, q_items)
+        bridge = BridgeServer(cfg.bridge_bind, cfg.bridge_port, load_token(cfg.bridge_token_file), feeder.buf.put, weights_path)
+        bridge.set_version(version)
+        print(f"双机协同：在 {cfg.bridge_bind}:{cfg.bridge_port} 等远程采集机", flush=True)
+    sampler_stop = threading.Event(); start_sampler(run_dir, sampler_stop)
+    from .value_probe import LearnerProbe
+    value_probe = LearnerProbe(cfg) if cfg.value_probe else None
+    started_at = time.time()
+    try:   # 续训时沿用第一次开训的时间，看板上的“已训练时长”不因重启归零
+        started_at = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))["started_at"]
+    except Exception:
+        pass
+    log = open(run_dir / "log.jsonl", "a", encoding="utf-8")
+    recent = deque(maxlen=400)
+    label_stats = LabelStats(cfg.run_dir)
+    distill = DistillBuffer(cfg) if cfg.distill_on else None
+    phi_buf: deque = deque(maxlen=cfg.phi_buffer)      # 牌组打分的标签：(局面视图, 幕, 成绩)
+    surv_buf: deque = deque(maxlen=512)                # V4-E 생존 곡선 균등 런 샘플 버퍼: 최근 512개 완료 정규 런
+    ppg_buf: list = []              # 阶段式策略梯度（决策记录 266）存下的最近几版局面
+    # 收集 + 组批独占的跨批状态（macro_pending、group_pending、group_c、got_any，见 PrepState）：async_prep 时只有组批线程碰它
+    prep_state = PrepState()
+    if cfg.combat_anchor_rows not in ("combat", "macro", "all"):
+        raise SystemExit(f"combat_anchor_rows 只能是 combat / macro / all（现在是 {cfg.combat_anchor_rows!r}）")
+    if cfg.macro_seg_adv and not cfg.macro_cross_segment:
+        raise SystemExit("macro_seg_adv 要求 macro_cross_segment（局外步仍要等整局、按组放行，决策记录 269）")
+    if cfg.run_group > 1 and not cfg.macro_cross_segment:
+        raise SystemExit("run_group > 1 要求 macro_cross_segment（同组的局要按整局算局外优势，决策记录 267）")
+    t_last = time.time(); steps_since = 0
+    card_acc = {"cards": [], "ancient": []}
+    _collect_and_prep = lambda version_ref, stop_ev=None: collect_and_prep(
+        prep_state, feeder or out_q, version_ref, cfg, dd=dd, run_dir=run_dir, want_wp=want_wp,
+        want_fh=want_fh, want_co=want_co, stop=stop_ev)
+    # 1 深的收集 + 组批流水线（config.async_prep）：第 k 批的 PPO 一开始就提交第 k+1 批（按 version + 1 判过旧），下一轮开头取走
+    # async_prep_proc：组批放进单独的进程（PrepProcessPipeline），大数组经 /dev/shm 共享内存零拷贝送回，不与 PPO 争 GIL；跨批状态（PrepState）在组批进程里
+    if cfg.async_prep_proc:
+        prep_pipe = PrepProcessPipeline(out_q, cfg, dd=dd, run_dir=run_dir, want_wp=want_wp, want_fh=want_fh,
+                                        want_co=want_co, prefetch_items=prefetch_items, ctx=ctx)
+        print("收集与组批：单独的组批进程与 PPO 重叠（async_prep_proc，1 深，共享内存零拷贝；各步的落后版本数比同步时多 1）", flush=True)
+    elif cfg.async_prep:
+        prep_pipe = PrepPipeline(_collect_and_prep)
+        print("收集与组批：后台线程与 PPO 重叠（async_prep，1 深；各步的落后版本数比同步时多 1）", flush=True)
+    else:
+        prep_pipe = None
+    return Runtime(stop, actors, feeder, bridge, sampler_stop, value_probe, started_at, log, recent, label_stats, distill, phi_buf, surv_buf,
+                   ppg_buf, t_last, steps_since, card_acc, _collect_and_prep, prep_pipe)
+
+
+def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
+    if cfg is None:
+        cfg, device, launch = parse_entry(argv)        # M1 진입(여러 학습 장치면 ddp.launch 로 넘기고 끝난다)
+        if launch is not None:
+            return launch(cfg)
+    distributed = pipe is not None
+    if distributed:
+        from . import ddp
+    world_size = ddp.dist.get_world_size() if distributed else 1
+    inv = 1 / world_size
+    dd = check_entry(cfg)
     # kill（SIGTERM）时走 finally：通知采集进程退出并保存检查点
     complete_version = False
     terminate_pending = False
@@ -165,221 +404,44 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
     if rank == 0:
         (run_dir / "config.json").write_text(json.dumps(cfg.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
     torch.manual_seed(cfg.seed); torch.set_num_threads(cfg.learner_threads); use_tf32()
-    net = PolicyValueNet(cfg.model).to(device)
-    net.fast = cfg.learner_fast and device.type == "cuda"
-    # PPO 小批循环里的前向（learner_compile 时编译；参数与 net 共用，存检查点、牌组打分仍走 net）
-    # forward_all 多给分类价值头、辅助头的输出（决策记录 261）
-    if cfg.learner_compile and device.type == "cuda":
-        if hasattr(torch._dynamo.config, "recompile_limit"):
-            torch._dynamo.config.recompile_limit = 32
-        torch.fx.experimental._config.use_duck_shape = False
-        torch._inductor.config.triton.mix_order_reduction = False
-    fwd = torch.compile(net.forward_all, dynamic=True) if cfg.learner_compile and device.type == "cuda" else net.forward_all
-    teacher = None      # 战斗锚定（决策记录 267）：冻结的老师网络，只做前向
-    if cfg.combat_anchor_coef > 0:
-        if not cfg.combat_anchor_ckpt:
-            raise SystemExit("combat_anchor_coef > 0 要给 combat_anchor_ckpt")
-        if rank == 0 and not Path(cfg.combat_anchor_ckpt).exists() and (run_dir / "latest.pt").exists():
-            # 第一次打开时把续训的检查点存成老师（就是上线那一刻的网络）；之后重启沿用这份，不再覆盖
-            shutil.copyfile(run_dir / "latest.pt", cfg.combat_anchor_ckpt)
-            print(f"战斗锚定：老师文件不存在，已把 {run_dir / 'latest.pt'} 存成 {cfg.combat_anchor_ckpt}", flush=True)
-        if distributed:
-            ddp.dist.barrier()
-        if not Path(cfg.combat_anchor_ckpt).exists():
-            raise SystemExit(f"combat_anchor_ckpt 不存在：{cfg.combat_anchor_ckpt}")
-        tb = torch.load(cfg.combat_anchor_ckpt, map_location="cpu", weights_only=False)
-        teacher = build_teacher(tb, cfg.model, device)
-        teacher.fast = net.fast
-        for q in teacher.parameters():
-            q.requires_grad_(False)
-        print(f"战斗锚定：老师为 {cfg.combat_anchor_ckpt}（第 {tb.get('version')} 版），系数 {cfg.combat_anchor_coef}"
-              f"（老师架构 unified_cand={teacher.cfg.unified_cand}、cand_attn={teacher.cfg.cand_attn}；学生 unified_cand={cfg.model.unified_cand}、cand_attn={cfg.model.cand_attn}）", flush=True)
-        del tb
-    skl = None      # 搜索标签的 KL 辅助损失（2026-11-17 训练中用搜索的试点，sts2rl/search_kl.py）；默认关
-    skl_compiled = [cfg.search_kl_compiled]     # 标签批的前向走编译的 fwd（出错时改成 False，退回 net.forward_all）
-    if cfg.search_kl_coef > 0:
-        if not cfg.search_kl_dir:
-            raise SystemExit("search_kl_coef > 0 要给 search_kl_dir")
-        from .search_kl import SearchKL
-        skl = SearchKL(cfg.search_kl_dir, cfg.search_kl_batch, cfg.search_kl_buffer, cfg.search_kl_max_age, cfg.search_kl_min,
-                       packed=net.fast, device=device, seed=cfg.seed, cand_attn=cfg.model.cand_attn,
-                       unified_cand=cfg.model.unified_cand, **batch_needs(cfg.model))     # 标签批只有学生读
-        print(f"搜索 KL：标签目录 {cfg.search_kl_dir}，系数 {cfg.search_kl_coef}，每小批 {cfg.search_kl_batch} 个，缓冲 {cfg.search_kl_buffer}，"
-              f"最长 {cfg.search_kl_max_age} 版，至少 {cfg.search_kl_min} 个才加", flush=True)
+    net, fwd = build_net(cfg, device)                                           # M2 (torch 난수 ①)
+    teacher = load_teacher(cfg, net, run_dir, device, rank, distributed)       # M2 (torch 난수 ②, DDP barrier)
+    skl, skl_compiled = build_search_kl(cfg, net, device)
     # 后来新增的头各自一个参数组，按新增顺序排在后面：旧检查点的优化器状态只有前几组，缺的组从零开始
     # 파라미터 소유권의 단일 원천(설계서 4.5절, optim_setup.py): 주 그룹 배열(LAYOUT + SWITCH_GROUPS + pub_hl), 따로 클립하는 그룹,
     # 소유 규칙(fh_ → fh_opt, surv_head. → opt_surv)과 Muon 대상을 표 하나에서 계획으로 만들고, 아래 옵티마이저들은 전부 이 계획에서 만든다
-    plan = plan_ownership(net, cfg, rank)
+    plan = plan_ownership(net, cfg, rank)                                       # M3
     groups = plan.param_groups(net)
     own_clip = plan.clip_groups(net)
-    fh_params = plan.params(net, FH)        # 候选未来读数头（愚者决策记录第 25 条）：单独的 Adam（fh_opt），不进主优化器、免调度与 Muon，单独裁剪
     ca_params = plan.group(net, "ca")       # 候选之间的注意力头（model.cand_attn）：ca_lr_mult 要找它的参数组
-    # 显卡上用融合实现（一次内核更新全部参数，结果与逐个张量的实现等价；2026-10-26 起，原来优化器步骤约占学习进程 6%）
-    # 打分头独立（cfg.phi_detach，决策记录 179）：只训练打分头自己的参数，用它自己的优化器（状态不存进检查点，重启后从零开始）
-    opt, opt_phi = build_adam(net, cfg, plan, device)
-    version, progress, total_steps, phi_steps = 0, cfg.progress_init, 0, 0
-    # 专项日程（决策记录 287）：价值一侧的参数（只训价值时只更新它们）与做权重衰减的参数（二维及以上）
-    VALUE_SIDE = ("value_pub", "value_pub_hl", "value_mlp", "value_mlp_m", "value_hl", "value_hl_m", "value_aux", "priv_proj", "priv_enc", "priv_roll", "phi_mlp",
-                  "fut_emb", "fut_slot", "fut_in", "fut_out", "orc_emb", "orc_slot", "orc_sub", "orc_in", "orc_out")
-    value_params = [p for n, p in net.named_parameters() if n.split(".")[0] in VALUE_SIDE]
-    nonvalue_params = [p for n, p in net.named_parameters() if n.split(".")[0] not in VALUE_SIDE]
-    decay_params = [p for p in net.parameters() if p.dim() >= 2]
-    decay_value = [p for p in value_params if p.dim() >= 2]
+    opt, opt_phi = build_adam(net, cfg, plan, device)       # 1단계: 재개 적재가 읽을 주 Adam(SF-Adam 전환은 finish_optimizers)
+    value_params, nonvalue_params, decay_params, decay_value = value_side_params(net)     # 专项日程（决策记录 287）
     lr_now, anc_coef, teacher_on, value_only = cfg.lr, cfg.combat_anchor_coef, teacher is not None, False
-    warmup_left = 0     # 重新建立优化器后逐步升学习率还剩几次更新
     vocab_n = Catalog().vocab_size
     ckpt = run_dir / "latest.pt"
-    ema_loaded = None
-    cn_remap = None         # 换了内容目录时内容先验各列的对齐函数（见下）
-    if ckpt.exists():
-        blob = torch.load(ckpt, map_location=device, weights_only=False)
-        # 换了游戏版本（内容目录）时，内容先验的列按特征名对齐（content.remap_columns）；权重、Adam 的矩、Muon 的动量、滑动平均都要对齐
-        cn_old = checkpoint_content_names(net, blob["state"].get("content_proj.weight"), blob.get("content_names"))
-        cn_remap = (lambda t: remap_columns(t, cn_old, net.content_names)[0]) if cn_old is not None and cn_old != net.content_names else None
-        load_resume_weights(net, blob)
-        ema_loaded = blob.get("ema")
-        if cn_remap is not None and ema_loaded is not None and "content_proj.weight" in ema_loaded:
-            ema_loaded = {**ema_loaded, "content_proj.weight": cn_remap(ema_loaded["content_proj.weight"])}
-            print("滑动平均权重：内容先验的列按特征名对齐", flush=True)
-        old_n = blob.get("vocab_n") or VOCAB_N_LEGACY
-        if old_n < vocab_n:
-            n_unk = zero_new_vocab(net, old_n, vocab_n)
-            # 滑动平均权重同样处理（2026-11-13 补：原来只清了当前参数，滑动平均里这些行还是建网时的随机值，要约 1/(1−衰减) 版才衰减掉）
-            if ema_loaded is not None:
-                zero_new_vocab(ema_loaded, old_n, vocab_n)
-            print(f"词表 {old_n} → {vocab_n} 项：新增 ID 的嵌入行已清零（滑动平均同样处理）"
-                  + (f"，其中旧版就有、当时记 <unk> 的 {n_unk} 个改取 <unk> 那一行（涅奥开局的遗物选项等，model.WAS_UNK_PREFIXES）" if n_unk else ""), flush=True)
-        if cfg.route_summary and not (blob.get("config") or {}).get("route_summary"):
-            # 刚打开路线摘要：这种记录类型以前没出现过，类型嵌入那一行清零，减小上线时的扰动
-            with torch.no_grad():
-                net.kind_emb.weight[int(TokenKind.ROUTE_SUMMARY)].zero_()
-            print("打开路线摘要：记录类型 14 的嵌入行已清零", flush=True)
-        if blob.get("obs_format", 8) < 9:
-            # 观测格式版本 9 新增“升级预览”区域（12），以前没出现过：区域嵌入那一行清零，减小上线时的扰动
-            with torch.no_grad():
-                net.zone_emb.weight[int(Zone.UPGRADE_PREVIEW)].zero_()
-            print("观测格式升到版本 9：区域 12 的嵌入行已清零", flush=True)
-        if blob.get("obs_format", 8) < 14:
-            # 观测格式升到版本 14：打出牌堆（区域 9）里正在结算的牌以前不输出，区域嵌入那一行从没练过，清零减小上线时的扰动
-            with torch.no_grad():
-                net.zone_emb.weight[int(Zone.PLAY)].zero_()
-            print("观测格式升到版本 14：区域 9（打出牌堆）的嵌入行已清零", flush=True)
-        if blob.get("obs_format", 8) < 18:
-            # 观测格式升到版本 18（决策记录 210）：奖励分组的区域 13–15 以前没出现过，区域嵌入那几行清零，减小上线时的扰动
-            with torch.no_grad():
-                for z in (Zone.REWARD_GROUP1, Zone.REWARD_GROUP2, Zone.REWARD_GROUP3):
-                    net.zone_emb.weight[int(z)].zero_()
-            print("观测格式升到版本 18：区域 13–15（奖励分组）的嵌入行已清零", flush=True)
-        if blob.get("obs_format", 8) < 11:
-            # 观测格式升到版本 11：新记录类型 15（战斗计数）以前没出现过，类型嵌入那一行清零，上线时输出与版本 10 相同
-            with torch.no_grad():
-                net.kind_emb.weight[int(TokenKind.COMBAT_STAT)].zero_()
-            print("观测格式升到版本 11：记录类型 15 的嵌入行已清零", flush=True)
-        if "opt" in blob:
-            om = (blob.get("config") or {}).get("model") or {}
-            old_x = switch_groups_of(om)
-            new_x = switch_groups_of(cfg.model.__dict__)
-            sd = align_opt_groups(blob["opt"], old_x, new_x, [len(g) for g in groups])
-            opt.load_state_dict(sd)
-            # 参数比检查点里的宽（内容先验追加了特征列，决策记录 180）：Adam 的一、二阶矩按新形状补 0；
-            # 换了游戏版本时内容先验的列按特征名对齐（cn_remap，v0.113.0 起）
-            for p in net.parameters():
-                st = opt.state.get(p)
-                for k in ("exp_avg", "exp_avg_sq"):
-                    if st and k in st and st[k].shape != p.shape and st[k].dim() == p.dim() and st[k].shape[0] == p.shape[0]:
-                        if cn_remap is not None and p is net.content_proj.weight:
-                            st[k] = cn_remap(st[k]).contiguous()
-                            print(f"优化器状态 {tuple(st[k].shape)}：{k} 按特征名对齐", flush=True)
-                        elif st[k].shape[1] < p.shape[1]:
-                            st[k] = torch.cat([st[k], st[k].new_zeros(p.shape[0], p.shape[1] - st[k].shape[1])], 1)
-                            print(f"优化器状态 {tuple(st[k].shape)}：{k} 按新形状补 0", flush=True)
-                        else:       # 关掉后来追加的内容先验列（决策记录 264）：截掉最后几列
-                            st[k] = st[k][:, :p.shape[1]].contiguous()
-                            print(f"优化器状态 {tuple(st[k].shape)}：{k} 截掉多出的列", flush=True)
-        else:
-            # 模型扩容后的检查点（tools/grow_model.py）不带优化器状态：全新的 Adam 头几步步子偏大，先从一成学习率逐步升上去
-            warmup_left = cfg.opt_warmup
-            print(f"检查点不带优化器状态（模型扩容）：重新建立优化器，前 {warmup_left} 次更新学习率从一成逐步升到 {cfg.lr}", flush=True)
-        # 优化器状态里带着上次的学习率，载入后会盖掉配置：按配置重设，改 lr 的分叉才真正生效（2026-10-26 降学习率前发现）
-        for g in opt.param_groups:
-            if g["lr"] != cfg.lr:
-                print(f"学习率 {g['lr']} → {cfg.lr}（按配置）", flush=True)
-            g["lr"] = cfg.lr
-        version, progress, total_steps = blob["version"], blob["progress"], blob["total_steps"]
-        phi_steps = blob.get("phi_steps", 0)
-        print(f"从检查点继续：版本 {version}，进度 {progress:.2f}，已用 {total_steps} 步，打分头已训练 {phi_steps} 步", flush=True)
-    if distributed:
+    rs = load_resume(net, opt, groups, cfg, ckpt, device, vocab_n)             # M4 재개 수술(체크포인트가 없으면 기본값)
+    blob, cn_remap, ema_loaded = rs.blob, rs.cn_remap, rs.ema_loaded
+    version, progress, total_steps, phi_steps, warmup_left = rs.version, rs.progress, rs.total_steps, rs.phi_steps, rs.warmup_left
+    del rs
+    if distributed:                                                             # M5 (집합 연산 순서 고정: 부록 D.2)
         ddp.check_layout(net, own_clip)
         ddp.broadcast_module(net)
         if teacher is not None:
             ddp.broadcast_module(teacher)
-    # Muon（储君决策记录第 25 条）：隐藏层的二维权重改由 Muon 更新，挂在 opt.muon 上（guarded_step 先走它）；
-    # 检查点里有 muon 就接着它的动量，否则（刚从 Adam 切过来）接着 Adam 的一阶矩
-    # 免调度 Adam（cfg.sf_adam，2026-11-15）：Adam 那部分参数换成免调度更新（模型参数里存 y，平均点 x 只在导出时算），Muon 不变；
-    # 检查点里有 opt_sf 就接着它，否则从当前的 Adam 切过来（z 从当前参数起，二阶矩接着 Adam 的）
-    if cfg.sf_adam:
-        sf_state = blob.get("opt_sf") if ckpt.exists() else None
-        if sf_state:        # 可开关参数组与检查点不同时（如新开 cand_attn）免调度状态同样按名字对齐，新开的组从零开始（自己的 k、平均权重）
-            sf_state = align_opt_groups(sf_state, switch_groups_of((blob.get("config") or {}).get("model") or {}), switch_groups_of(cfg.model.__dict__),
-                                        [len(g) for g in groups], fresh={"k": 0, "weight_sum": 0.0, "lr_max": -1.0}, tag="免调度 Adam")
-        opt, sf_msg = build_sf_adam(net, opt, cfg, plan, sf_state)      # exclude（Muon 管的参数）取自计划
-        print(f"免调度 Adam（Adam 部分，Muon 不变）：学习率 {cfg.sf_lr or cfg.lr}，β {cfg.sf_beta1} / {cfg.sf_beta2}，预热 {cfg.sf_warmup} 步，"
-              f"平均权重 lr_max^{cfg.sf_power}·k^{cfg.sf_r}；{sf_msg}", flush=True)
-    ca_group = next((pg for pg in opt.param_groups if any(q is ca_params[0] for q in pg["params"])), None) if ca_params else None     # uc 组排在它后面
-    if ca_group is not None and cfg.ca_lr_mult != 1.0:
-        base_lr = (cfg.sf_lr or cfg.lr) if cfg.sf_adam else cfg.lr
-        ca_group["lr"] = base_lr * cfg.ca_lr_mult
-        print(f"候选注意力头学习率倍数：ca_lr_mult={cfg.ca_lr_mult}（lr={ca_group['lr']}，主组 lr={base_lr}）", flush=True)
-    muon = None
-    if cfg.optimizer == "muon":
-        muon = build_muon(net, cfg, plan)       # 对象取自计划的 Muon 대상；sf_muon：免调度平均（愚者决策记录第 16 条）
-        msd = blob.get("muon") if ckpt.exists() else None
-        if msd and cn_remap is not None and "content_proj.weight" in (msd.get("buf") or {}):
-            msd = {**msd, "buf": {**msd["buf"], "content_proj.weight": cn_remap(msd["buf"]["content_proj.weight"])}}
-            print("Muon 动量：内容先验的列按特征名对齐", flush=True)
-        n_ok = muon.load_state_dict(msd) if msd else muon.init_from_adam(opt)
-        opt.muon = muon
-        n_el = sum(p.numel() for p in muon.params)
-        print(f"Muon：{len(muon.params)} 个二维权重、{n_el} 个参数（共 {sum(p.numel() for p in net.parameters())}），学习率 {muon.lr}，"
-              f"动量 {muon.momentum}{'（Nesterov）' if muon.nesterov else ''}，迭代 {muon.ns_steps} 次；"
-              f"动量{'接着检查点里的' if msd else '接着 Adam 的一阶矩'} {n_ok} 个", flush=True)
-    elif ckpt.exists() and blob.get("muon"):
-        print("检查点里有 Muon 的动量，但这次用 Adam：Muon 管过的参数接着 Adam 里切换前留下的状态", flush=True)
-    # 重新开始免调度平均（config.sf_restart，愚者决策记录第 19 条）：检查点里记的标记与配置不同才做（从零开训也不做），做完把标记存进检查点
-    sf_restart_tag = (blob.get("sf_restart") or "") if ckpt.exists() else cfg.sf_restart
-    if cfg.sf_restart and cfg.sf_restart != sf_restart_tag and (cfg.sf_adam or cfg.sf_muon):
-        na = opt.restart_average() if cfg.sf_adam else 0
-        nm = muon.restart_average() if muon is not None else 0
-        print(f"免调度平均重新开始（标记 {cfg.sf_restart!r}，检查点里原为 {sf_restart_tag!r}）：参数与 z 都换成平均点 x、累计权重清零；"
-              f"Adam 部分 {na} 个参数，Muon {nm} 个", flush=True)
-        sf_restart_tag = cfg.sf_restart
+    opt, muon, ca_group, sf_restart_tag = finish_optimizers(net, opt, cfg, plan, groups, ca_params, blob, cn_remap)    # 2단계: SF-Adam, Muon, sf_restart
     shaping = lambda: cfg.deck_shaping if phi_steps >= cfg.phi_warmup else 0.0
-    # 胜率势能（决策记录 189）：胜率小模型在学习进程里与主模型一起在线训练（只训通关头，标签为训练整局最后是否通关），
-    # 随权重发给采集进程；采集进程按 Φ = wp_coef × 预测通关概率 给整局做势能塑形。检查点里有就接着练，否则从离线模型（wp_init）开始
+    side = build_side_models(cfg, net, blob, ema_loaded, device, rank)         # M6 (torch 난수 ③ 승률 망, ④ 결과 헤드: rank 0)
+    wp_net, wp_opt, wp_steps, wp_rounds = side.wp_net, side.wp_opt, side.wp_steps, side.wp_rounds
+    ema, co, co_opt = side.ema, side.co, side.co_opt
+    del side
     # 样本缓冲用定长的环形列表：随机抽样要按下标取，双端队列按下标取是线性的（30 万条时一次更新多花约 0.3 秒）
-    wp_net, wp_opt, wp_steps, wp_rounds, wp_buf, wp_pos, wp_loss = None, None, 0, 0, [], 0, None
-    if rank == 0 and cfg.wp_shaping > 0:
-        wb = blob.get("winprob") if ckpt.exists() else None
-        init = wb or (torch.load(os.path.expanduser(cfg.wp_init), map_location="cpu") if cfg.wp_init and os.path.exists(os.path.expanduser(cfg.wp_init)) else None)
-        wp_net = wpo.build((init or {}).get("args")).to(device)
-        if init:
-            wp_net.load_state_dict(init["model"])
-        wp_steps = (wb or {}).get("steps", 0)
-        wp_rounds = (wb or {}).get("rounds", wp_steps)      # 训练过的更新次数（升系数按它算）；旧检查点每次更新只训一步，同步数
-        wp_opt = torch.optim.AdamW(wp_net.parameters(), lr=cfg.wp_lr, weight_decay=0.01)
-        print(f"胜率势能：模型{'接着检查点' if wb else ('从离线模型 ' + cfg.wp_init) if init else '从头'}，已在线训练 {wp_steps} 步", flush=True)
+    wp_buf, wp_pos, wp_loss = [], 0, None
     wp_coef = lambda: cfg.wp_shaping * float(np.clip((wp_rounds - cfg.wp_warmup) / max(1, cfg.wp_ramp), 0, 1)) if wp_net is not None else 0.0
     wp_state = lambda: {"model": {k: v.detach().cpu() for k, v in wp_net.state_dict().items()}, "args": dict(wp_net_args), "steps": wp_steps,
                         "rounds": wp_rounds}
     wp_net_args = ({"vocab_size": wp_net.emb.num_embeddings, "d": wp_net.emb.embedding_dim, "hidden": wp_net.mlp[0].out_features,
                     "dropout": wp_net.drop.p} if wp_net is not None else {})
     wp_extra = lambda: {"winprob": wp_state(), "wp_coef": wp_coef()} if wp_net is not None else {}
-    # 参数的指数滑动平均（决策记录 223）：续训时接着检查点里的 ema，形状对不上的（模型改过）从当前参数起
-    ema = None
-    if cfg.ema_decay > 0:
-        ema = {k: (ema_loaded[k].to(device=v.device, dtype=torch.float32) if ema_loaded is not None and k in ema_loaded and ema_loaded[k].shape == v.shape
-                   else v.detach().float().clone()) for k, v in net.state_dict().items() if torch.is_floating_point(v) and k != "hl_beta"}
-        print(f"滑动平均权重：衰减 {cfg.ema_decay}，{'接着检查点里的' if ema_loaded is not None else '从当前参数起'}", flush=True)
     ema_state = lambda: {k: (ema[k].to(v.dtype) if k in ema else v).detach().cpu() for k, v in net.state_dict().items()}
 
     def sf_x_state() -> dict:
@@ -389,40 +451,9 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
             for n, p, _ in muon.items:
                 st[n] = muon.x_of(n, p).detach().cpu()
         return st
-    # 跳过稳赢战斗的结果头（config.co_heads，model.CombatOutcomeHeads）：单独的模块与 Adam，读主干的 detach 副本，不影响策略与价值的学习；
-    # 随检查点保存（co、co_opt）、随权重文件发给采集进程（co_state）。检查点里没有时用 co_init 的头作初值（tools/combat_model.py 训好的冻结主干模型）
-    co = co_opt = None
-    if cfg.co_heads and cfg.model.shared_id_emb:
-        raise SystemExit("co_heads는 net.id_emb를 직접 읽는다: 공유 ID 표(shared_id_emb)와 함께 쓸 수 없다")
-    if cfg.survival_coef > 0 and not cfg.model.survival_head:
-        raise SystemExit("survival_coef > 0에는 model.survival_head=True가 필요하다")
-    if rank == 0 and cfg.co_heads:
-        co = CombatOutcomeHeads(cfg.model.d).to(device)
-        co_opt = torch.optim.Adam(co.parameters(), lr=cfg.co_lr)
-        cblob = blob if ckpt.exists() else None
-        if cblob is not None and cblob.get("co"):
-            co.load_state_dict(cblob["co"])
-            if cblob.get("co_opt"):
-                co_opt.load_state_dict(cblob["co_opt"])
-            print("结果头：接着检查点里的", flush=True)
-        elif cfg.co_init:
-            init = torch.load(cfg.co_init, map_location="cpu", weights_only=False)["state"]
-            co.load_state_dict({k: v for k, v in init.items() if k.startswith(("hp.", "pot."))})
-            print(f"结果头：初值取自 {cfg.co_init}", flush=True)
-        else:
-            print("结果头：从随机初值起", flush=True)
     co_extra = lambda: {"co_state": {k: v.detach().cpu() for k, v in co.state_dict().items()}} if co is not None else {}
     # 候选未来读数头（愚者决策记录第 25 条）：单独的 Adam；读数各维的滑动标准差（归一化损失用）随检查点保存
-    # 显卡上用融合实现：非有限值的小批靠 found_inf 跳过，不让主机每步等显卡（skip_step）
-    fh_opt = build_fh_opt(net, cfg, plan, device)
-    fh_sd = torch.ones(cfg.model.fh_dims, device=device) if fh_params else None
-    if fh_opt is not None and ckpt.exists() and blob.get("fh_opt"):
-        fh_opt.load_state_dict(blob["fh_opt"])
-        fh_sd = blob.get("fh_sd", fh_sd).to(device)
-        print("未来读数头：优化器接着检查点里的", flush=True)
-    elif fh_opt is not None:
-        print(f"未来读数头：新开（残差最后一层清零，策略输出不变；辅助损失系数 {cfg.fh_coef}、步数 {cfg.fh_h}、学习率 {cfg.fh_lr}"
-              f"{'，读 z 的 detach 副本' if cfg.model.fh_detach else '，辅助梯度传回主干'}）", flush=True)
+    fh_opt, fh_sd = restore_fh_opt(net, cfg, plan, blob, device)
     # 免调度（sf_adam / sf_muon）时发给评测的“ema_state”换成平均点 x：常规评测带 --ema 就评 x（采集端仍用 state，即 y）
     pub_extra = lambda: {**wp_extra(), **({"ema_state": sf_x_state()} if cfg.sf_adam or cfg.sf_muon else {"ema_state": ema_state()} if ema is not None else {}),
                          **co_extra()}
@@ -445,74 +476,10 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
         sync = ddp.FlatGradSync(net.parameters(), grad_dtype)
     if rank == 0:
         publish(net, weights_path, version, progress, shaping(), pub_extra())
-
-        if cfg.async_prep_proc and cfg.bridge_port:
-            raise SystemExit("async_prep_proc 不能与 bridge_port（双机协同）同时用：远程轨迹进的是主进程里的取数缓冲，组批进程拿不到；"
-                             "请改用 async_prep（线程版）或关掉 async_prep_proc")
-        ctx = mp.get_context("spawn")
-        # 反压：队列按“约 1.5 批”的轨迹数设上限（战斗平均约 16 步）；学习跟不上时采集进程阻塞，而不是产生过旧的数据
-        # 双机协同时本机轨迹要过两级队列（这里与取数线程的缓冲），远程的只过缓冲一级，本机的因此排得更久、更容易过旧（决策记录 196、197）：
-        # local_queue_items 给出时这一级只留这么多条，本机轨迹基本只在缓冲里排队
-        q_items = max(64, int(cfg.queue_steps * cfg.batch_steps / cfg.queue_item_steps))
-        out_q = ctx.Queue(maxsize=cfg.local_queue_items if cfg.bridge_port and cfg.local_queue_items else q_items); stop = ctx.Event()
-        actors = [ctx.Process(target=run_actor, args=(r, cfg, str(weights_path), out_q, stop), daemon=True) for r in range(cfg.actors)]
-        if cfg.eval_runs > 0 and cfg.eval_envs > 0:
-            # 评测进程要开自己的工作进程，所以不能是守护进程；它在本进程退出后自行退出（退出时也会被强制结束）
-            actors.append(ctx.Process(target=run_evaluator, args=(cfg, str(weights_path), str(run_dir), stop), daemon=False))
-        for p in actors:
-            p.start()
-        prefetch_items = int(cfg.prefetch_steps * cfg.batch_steps / cfg.queue_item_steps) if cfg.prefetch_steps > 0 else 0
-        # 组批进程（async_prep_proc）直接读采集队列；prefetch_steps 时取数线程开在组批进程里，主进程这边不开
-        feeder = Feeder(out_q, prefetch_items) if prefetch_items > 0 and not cfg.async_prep_proc else None
-        bridge = None
-        if cfg.bridge_port:
-            # 双机协同：远程采集机的轨迹直接放进取数线程的本地缓冲（与本机采集进程的轨迹同等对待；缓冲满了就阻塞，对端被 TCP 反压挡住）
-            from .bridge import BridgeServer, load_token
-            if feeder is None:
-                feeder = Feeder(out_q, q_items)
-            bridge = BridgeServer(cfg.bridge_bind, cfg.bridge_port, load_token(cfg.bridge_token_file), feeder.buf.put, weights_path)
-            bridge.set_version(version)
-            print(f"双机协同：在 {cfg.bridge_bind}:{cfg.bridge_port} 等远程采集机", flush=True)
-        sampler_stop = threading.Event(); start_sampler(run_dir, sampler_stop)
-        from .value_probe import LearnerProbe
-        value_probe = LearnerProbe(cfg) if cfg.value_probe else None
-        started_at = time.time()
-        try:   # 续训时沿用第一次开训的时间，看板上的“已训练时长”不因重启归零
-            started_at = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))["started_at"]
-        except Exception:
-            pass
-        log = open(run_dir / "log.jsonl", "a", encoding="utf-8")
-        recent = deque(maxlen=400)
-        label_stats = LabelStats(cfg.run_dir)
-        distill = DistillBuffer(cfg) if cfg.distill_on else None
-        phi_buf: deque = deque(maxlen=cfg.phi_buffer)      # 牌组打分的标签：(局面视图, 幕, 成绩)
-        surv_buf: deque = deque(maxlen=512)                # V4-E 생존 곡선 균등 런 샘플 버퍼: 최근 512개 완료 정규 런
+        (stop, actors, feeder, bridge, sampler_stop, value_probe, started_at, log, recent, label_stats, distill, phi_buf, surv_buf,
+         ppg_buf, t_last, steps_since, card_acc, _collect_and_prep, prep_pipe) = start_runtime(                  # M7
+            cfg, run_dir, weights_path, version, dd, want_wp=wp_net is not None, want_fh=fh_opt is not None, want_co=co is not None)
         opt_surv = build_opt_surv(net, plan)               # 생존 헤드 전용 AdamW(소유자 opt_surv: survival_coef > 0, rank 0)
-        ppg_buf: list = []              # 阶段式策略梯度（决策记录 266）存下的最近几版局面
-        # 收集 + 组批独占的跨批状态（macro_pending、group_pending、group_c、got_any，见 PrepState）：async_prep 时只有组批线程碰它
-        prep_state = PrepState()
-        if cfg.combat_anchor_rows not in ("combat", "macro", "all"):
-            raise SystemExit(f"combat_anchor_rows 只能是 combat / macro / all（现在是 {cfg.combat_anchor_rows!r}）")
-        if cfg.macro_seg_adv and not cfg.macro_cross_segment:
-            raise SystemExit("macro_seg_adv 要求 macro_cross_segment（局外步仍要等整局、按组放行，决策记录 269）")
-        if cfg.run_group > 1 and not cfg.macro_cross_segment:
-            raise SystemExit("run_group > 1 要求 macro_cross_segment（同组的局要按整局算局外优势，决策记录 267）")
-        t_last = time.time(); steps_since = 0
-        card_acc = {"cards": [], "ancient": []}
-        _collect_and_prep = lambda version_ref, stop_ev=None: collect_and_prep(
-            prep_state, feeder or out_q, version_ref, cfg, dd=dd, run_dir=run_dir, want_wp=wp_net is not None,
-            want_fh=fh_opt is not None, want_co=co is not None, stop=stop_ev)
-        # 1 深的收集 + 组批流水线（config.async_prep）：第 k 批的 PPO 一开始就提交第 k+1 批（按 version + 1 判过旧），下一轮开头取走
-        # async_prep_proc：组批放进单独的进程（PrepProcessPipeline），大数组经 /dev/shm 共享内存零拷贝送回，不与 PPO 争 GIL；跨批状态（PrepState）在组批进程里
-        if cfg.async_prep_proc:
-            prep_pipe = PrepProcessPipeline(out_q, cfg, dd=dd, run_dir=run_dir, want_wp=wp_net is not None, want_fh=fh_opt is not None,
-                                            want_co=co is not None, prefetch_items=prefetch_items, ctx=ctx)
-            print("收集与组批：单独的组批进程与 PPO 重叠（async_prep_proc，1 深，共享内存零拷贝；各步的落后版本数比同步时多 1）", flush=True)
-        elif cfg.async_prep:
-            prep_pipe = PrepPipeline(_collect_and_prep)
-            print("收集与组批：后台线程与 PPO 重叠（async_prep，1 深；各步的落后版本数比同步时多 1）", flush=True)
-        else:
-            prep_pipe = None
     if rank:
         prep_pipe = value_probe = None
     # 2026-12-07 Fable 5.2 训练提速报告 Wave 1：L1-a 的 HL 常数（只在这里等一次显卡）、附录 D.1 的生存头（主优化器走之前清梯度）、
