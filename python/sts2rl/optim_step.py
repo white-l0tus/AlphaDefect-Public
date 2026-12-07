@@ -1,7 +1,6 @@
 """주 옵티마이저 스텝·클립·건너뛰기(설계서 4.2절 `optim_step.py`): `train.py`의 `guarded_step`(함수 속성 `last_bad_host` 포함),
 `clip_groups_`, `skip_step`을 본문 그대로 옮긴 것이다. eager 핫 경로이므로 한 글자도 바꾸지 않는다(이동 동일성 게이트 `F0-e`).
-Wave 1 절편 1C 시점에는 `train.py`의 원본이 그대로 남아 있고, 통합 절편 1Z가 `train.py`에서 이 모듈의 이름을 다시 내보낸다
-(그 뒤 `train.guarded_step is optim_step.guarded_step`).
+`train.py`는 이 모듈의 이름을 다시 내보낸다(`train.guarded_step is optim_step.guarded_step`, 함수 속성도 한 칸).
 """
 from __future__ import annotations
 

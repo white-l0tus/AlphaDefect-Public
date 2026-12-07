@@ -17,10 +17,9 @@ Wave 1 동작 보존. 계획은 현행 `train.main()`의 M3(그룹 구성)과 SF
 `phi_mlp`(B-2)는 `LEGACY_DUAL`로 현행대로 두고 경고로만 통과시킨다.
 
 `SWITCH_GROUPS`, `switch_groups_of`, `align_opt_groups`는 `train.py`에서 본문 그대로 옮긴 것이다(설계서 4.2절, 부록 A).
-Wave 1 절편 1C 시점에는 `train.py`의 원본이 남아 있고, 통합 절편 1Z가 `train.py`의 M3와 한 줄짜리 다섯 곳을 이 모듈 호출로 바꾸고
-옮긴 이름을 `train`에서 다시 내보낸다.
+`train.py`는 옮긴 이름을 다시 내보내고, `main()`의 M3와 한 줄짜리 자리들은 이 모듈 호출이다(Wave 1Z).
 
-1Z 연결 지점(설계서 5.2절, 줄 번호는 기준 커밋 `70b2df6`의 `train.py`):
+`train.main()`의 연결 지점(설계서 5.2절, 줄 번호는 기준 커밋 `70b2df6`의 `train.py`):
 
 ```text
 2041–2118  M3 그룹 구성      plan = plan_ownership(net, cfg, rank); groups = plan.param_groups(net); own_clip = plan.clip_groups(net)
@@ -28,11 +27,11 @@ Wave 1 절편 1C 시점에는 `train.py`의 원본이 남아 있고, 통합 절�
 2224–2226  SF-Adam           opt, sf_msg = build_sf_adam(net, opt, cfg, plan, sf_state)
 2236       Muon              muon = build_muon(net, cfg, plan)   (상태 적재·opt.muon 부착은 main() 그대로)
 2319       fh_opt            fh_opt = build_fh_opt(net, cfg, plan, device); fh_params = plan.params(net, FH)
-2392       opt_surv(rank 0)  opt_surv = build_opt_surv(net, plan)   (rank ≠ 0 에서는 opt_surv = None 으로 둔다)
+2392       opt_surv(rank 0)  opt_surv = build_opt_surv(net, plan)   (rank ≠ 0 에서는 만들지 않고 단언에 None 을 넘긴다)
 2424       no_step           opt.no_step_params = plan.no_step(net)
-2424 뒤    시작 단언         verify_ownership(plan, net, opt, muon=muon, fh_opt=fh_opt, opt_surv=opt_surv, opt_phi=opt_phi, own_clip=own_clip)
-                             steps0 = snapshot_steps(opt)   (rank 0)
-첫 버전 끝 증분 감사         audit_first_version(plan, net, opt, steps0)   (rank 0, 한 번)
+2424 뒤    시작 단언         verify_ownership(plan, net, opt, muon=muon, fh_opt=fh_opt, opt_surv=…, opt_phi=opt_phi, own_clip=own_clip)
+                             own_steps0 = snapshot_steps(opt)   (rank 0)
+첫 버전 끝 증분 감사         audit_first_version(plan, net, opt, own_steps0)   (rank 0, 한 번)
 ```
 """
 from __future__ import annotations
@@ -146,7 +145,7 @@ DEDICATED = (
 
 def muon_deny() -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Muon 제외 규칙(Linear 모듈 경로의 접두사, 접미사): 주 옵티마이저 밖 소유 규칙의 접두사 + MUON_DENY_PREFIX, MUON_DENY_SUFFIX.
-    Wave 1 절편 1C 시점의 muon.select 는 같은 집합을 본문에 갖고 있고(테스트가 대조한다), 1Z 가 select 의 기본값을 이 함수로 바꾼다."""
+    muon.select 가 deny 인자를 받지 않으면 이 함수를 읽는다(원천 하나, Wave 1Z)."""
     return tuple(r.prefix for r in STEPPER_RULES) + MUON_DENY_PREFIX, MUON_DENY_SUFFIX
 
 
