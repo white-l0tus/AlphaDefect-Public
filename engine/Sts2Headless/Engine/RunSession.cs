@@ -502,6 +502,10 @@ public sealed class RunSession : IDisposable
     /// <summary>观测用：当前选牌界面与已选的下标。</summary>
     internal PendingCardChoice? Selecting => _selecting;
     internal IReadOnlyList<int> SelectedIndices => _selected;
+    /// <summary>核对用（实机套件的 L1-b 对照，Sts2LiveFrame.Check）：这个房间已经取消过一次选牌（LiveContext.SelectCancelUsed）。</summary>
+    internal bool SelectCancelUsedHere => ReferenceEquals(_cancelRoom, State.CurrentRoom);
+    /// <summary>核对用：本房间内执行失败过的选项（LiveContext.ShopFailed）。</summary>
+    internal IReadOnlyCollection<object> FailedInRoom => _failed;
 
     Decision CardSelectDecision(PendingCardChoice pc)
     {
