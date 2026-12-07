@@ -1,7 +1,26 @@
 {
  "_doc": "F0-e pinned intended edits (fingerprints.py expect). See README 'Wave 1 사용법'.",
+ "sts2rl.actor:Trajectory.__init__": {
+  "reason": "Hard-case Slice B: is_hard_case, hc_fell_back 슬롯 초기화",
+  "inventoried": true,
+  "fields": [
+   "code",
+   "ast"
+  ],
+  "globals_diff": {},
+  "record": {
+   "code": "3f15bc85444afeeead65204374e41b9910a79942beecea8130ab82cfcf68c78b",
+   "ast": "42660337a7087ce47363675d07e2fca9e30075853864fe3ea4b01389c4e3f949",
+   "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
+   "globals": {
+    "Counter": "class:collections.Counter",
+    "os": "module:os",
+    "time": "module:time"
+   }
+  }
+ },
  "sts2rl.actor:_actor_loop": {
-  "reason": "설계서 4.4·5.3절 Wave 2B: receive() 의 보상 블록 넷을 actor_rewards 호출로 바꿨다(순서·누적 불변). + Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). _actor_loop 는 reset 요청에 mode_flags 를 싣고 커리큘럼에 game_mode 를 넘긴다.",
+  "reason": "설계서 4.4·5.3절 Wave 2B: receive() 의 보상 블록 넷을 actor_rewards 호출로 바꿨다(순서·누적 불변). + Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). _actor_loop 는 reset 요청에 mode_flags 를 싣고 커리큘럼에 game_mode 를 넘긴다. + Hard-case Slice B: hard_case_frac > 0일 때만 전용 난수로 은행 항목을 reset에 싣고, 그 런을 전투 연습 풀에서 뺀다. 0이면 F6 비트 동일",
   "inventoried": true,
   "fields": [
    "code",
@@ -11,7 +30,7 @@
   "globals_diff": {
    "_finish": [
     "func:_finish:1714fb4749a5fc26",
-    "func:_finish:f0043c5b75ea2cae"
+    "func:_finish:bdcfefd0fbf29c5a"
    ],
    "boss3_first_reward": [
     null,
@@ -29,6 +48,10 @@
     "func:milestone_scale:543d0dc6da6d97e5",
     null
    ],
+   "send_segment": [
+    "func:send_segment:5fdfd73707e434af",
+    "func:send_segment:a311aa3212153249"
+   ],
    "shape_deck": [
     null,
     "func:shape_deck:bbd521b2e4091123"
@@ -43,8 +66,8 @@
    ]
   },
   "record": {
-   "code": "31be84648bf171a678f3858702e4117c1bbffa1d328d645a72113e2b0c3a2869",
-   "ast": "981ab0cbb76da43c93d2aca3e5a8972de4bbebd3c83e12fb44e655e4d23c7b8b",
+   "code": "9389131575e1428f57206ff09162f00fb8f4ba3e0b51e429131b091aa5336b33",
+   "ast": "09e9e27f415e71443ecfcf61763781e89559a3e734a961c57baea8c3aa21f598",
    "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
    "globals": {
     "ActionKind": "class:ActionKind",
@@ -73,7 +96,7 @@
     "_DEDUP_MODE": "state:list",
     "_FH_LABELS": "state:list",
     "_cur_version": "state:list",
-    "_finish": "func:_finish:f0043c5b75ea2cae",
+    "_finish": "func:_finish:bdcfefd0fbf29c5a",
     "all": "builtin:builtins.all",
     "ancient_offer": "func:ancient_offer:5317475c37d3dce9",
     "ancient_rows": "func:ancient_rows:dbbbef8a9a7c598f",
@@ -131,7 +154,7 @@
     "reward_event": "func:reward_event:16e30d4ec5b31fe4",
     "round": "builtin:builtins.round",
     "save_run_replay": "func:save_run_replay:170d6175f74f9cbe",
-    "send_segment": "func:send_segment:5fdfd73707e434af",
+    "send_segment": "func:send_segment:a311aa3212153249",
     "set": "class:builtins.set",
     "set_dedup": "func:set_dedup:54c4701d3ac2da0c",
     "settle_discards": "func:settle_discards:abe5b8a73990743e",
@@ -150,7 +173,7 @@
   }
  },
  "sts2rl.actor:_finish": {
-  "reason": "설계서 4.4·5.3절 Wave 2B: _finish() 의 종국 정산(⑤ 퍼텐셜 종국 정산, 승리 보상, 마일스톤 환급, 연속 보스 연습·단판 전투 정산)을 문장 순서 그대로 actor_rewards.settle_terminal(cfg, t, final, win, t.mode == MODE_RUN) 한 줄로 바꿨다. 나머지 본문(생존 프레임 추출의 전역 np.random.choice 포함) 불변. F6 비트 동일.",
+  "reason": "설계서 4.4·5.3절 Wave 2B: _finish() 의 종국 정산(⑤ 퍼텐셜 종국 정산, 승리 보상, 마일스톤 환급, 연속 보스 연습·단판 전투 정산)을 문장 순서 그대로 actor_rewards.settle_terminal(cfg, t, final, win, t.mode == MODE_RUN) 한 줄로 바꿨다. 나머지 본문(생존 프레임 추출의 전역 np.random.choice 포함) 불변. F6 비트 동일. + Hard-case Slice B: hard-case·대체 런의 항목에만 hard_case / hc_fallback 키를 붙인다",
   "inventoried": true,
   "fields": [
    "code",
@@ -184,8 +207,8 @@
    ]
   },
   "record": {
-   "code": "f0043c5b75ea2cae02eb3bd521742ee64c122a0746a6856e2c5bab3d6f49b6b9",
-   "ast": "e8cb3e02c789e734707628fb2de672b2d43377c4aec6715397163a16dc180329",
+   "code": "bdcfefd0fbf29c5ac589fa63a1aa7ace4e0a0639dad75abc81d9553b883430a9",
+   "ast": "376ef59f937de1738ccbfc667004616348f0572b0f8977dd3d4c33546504cdb8",
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {
     "MODE_RUN": "val:int:e79e418e48623569",
@@ -211,7 +234,7 @@
   }
  },
  "sts2rl.actor:run_actor": {
-  "reason": "설계서 4.4·5.3절 Wave 2B: 본문 불변. 읽는 전역 _actor_loop 의 지문만 바뀐다. + Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일).",
+  "reason": "설계서 4.4·5.3절 Wave 2B: 본문 불변. 읽는 전역 _actor_loop 의 지문만 바뀐다. + Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). + Hard-case Slice B: 본문 불변. 전역 _actor_loop의 변경",
   "inventoried": true,
   "fields": [
    "globals"
@@ -219,7 +242,7 @@
   "globals_diff": {
    "_actor_loop": [
     "func:_actor_loop:1ddc35b3d397150a",
-    "func:_actor_loop:31be84648bf171a6"
+    "func:_actor_loop:9389131575e1428f"
    ]
   },
   "record": {
@@ -231,7 +254,7 @@
     "OSError": "class:builtins.OSError",
     "SystemExit": "class:builtins.SystemExit",
     "_STOP": "state:NoneType",
-    "_actor_loop": "func:_actor_loop:31be84648bf171a6",
+    "_actor_loop": "func:_actor_loop:9389131575e1428f",
     "contextlib": "module:contextlib",
     "open": "builtin:_io.open",
     "os": "module:os",
@@ -240,15 +263,35 @@
    }
   }
  },
+ "sts2rl.actor:send_segment": {
+  "reason": "Hard-case Slice B: hard-case 런의 중간 분할에만 start_act, hard_case 키를 붙인다",
+  "inventoried": true,
+  "fields": [
+   "code",
+   "ast"
+  ],
+  "globals_diff": {},
+  "record": {
+   "code": "a311aa3212153249213d060845b877feecc2f7795d943c44506e94c4f888ff39",
+   "ast": "c6cb2a77e2be968f5020f0a5c49a074b5af8f65b1b583a1ae37c83eb804ed51d",
+   "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
+   "globals": {
+    "_put": "func:_put:90e1a4aaf0a8be06",
+    "_steps": "func:_steps:10652844fb6aa03a",
+    "float": "class:builtins.float",
+    "len": "builtin:builtins.len"
+   }
+  }
+ },
  "sts2rl.config:TrainConfig.__eq__": {
-  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다.",
+  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다. + Hard-case Slice B: TrainConfig.hard_case_frac, hard_case_bank 추가",
   "inventoried": true,
   "fields": [
    "code"
   ],
   "globals_diff": {},
   "record": {
-   "code": "16ba55e44052bf0d6ea1efab8bf5d5eb7c7534da95d758a3ae97d12aac08d890",
+   "code": "762ab1b642071b967cd28c01c229ed7eeffa41318c65c31a63cb38ddee496724",
    "ast": null,
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {
@@ -257,7 +300,7 @@
   }
  },
  "sts2rl.config:TrainConfig.__init__": {
-  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다.",
+  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다. + Hard-case Slice B: TrainConfig.hard_case_frac, hard_case_bank 추가",
   "inventoried": true,
   "fields": [
    "code",
@@ -265,28 +308,28 @@
   ],
   "globals_diff": {},
   "record": {
-   "code": "8a3758fd0adc2afab92f0fd36697fa318e9f3734f5ccac56eb1b2bb58bb8a28d",
+   "code": "5778ab5deddc7154a4e676b6d2b7c819ae0ea96341266f25031da49649d63745",
    "ast": null,
-   "defaults": "b4a85276ac798543f2fbd6af842199060737759a04287c09677a5368483ed51b",
+   "defaults": "bb7338505a779d99f92e033f2decd12c0c3425995b062bbe3e316f96521649df",
    "globals": {}
   }
  },
  "sts2rl.config:TrainConfig.__repr__": {
-  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다.",
+  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다. + Hard-case Slice B: TrainConfig.hard_case_frac, hard_case_bank 추가",
   "inventoried": true,
   "fields": [
    "code"
   ],
   "globals_diff": {},
   "record": {
-   "code": "5f7ce31fcc4fdb588e07873b3f4f72b526b36eb42e80ad128a93bac5d3814218",
+   "code": "6e716ff5d343544ce7507343353358aafdbbeee0ff7b29be0c472103a7cca8c2",
    "ast": null,
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {}
   }
  },
  "sts2rl.config:TrainConfig.from_args": {
-  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다.",
+  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다. + Hard-case Slice B: hard_case_frac 범위, 은행 경로, rust 백엔드 검사",
   "inventoried": true,
   "fields": [
    "code",
@@ -294,8 +337,8 @@
   ],
   "globals_diff": {},
   "record": {
-   "code": "94ad6d5f4aaf630777d9a5941c98bb1618cbebe695ac9b73b5f356bdbcc088a6",
-   "ast": "7f09792ceb6b6107e10acd742b199eccbfd30f2b82d014257b07ed8b35ef82c1",
+   "code": "157f90edfad2bf09566c39677f990dc7ede578585fa876e23014915efc41907a",
+   "ast": "6984019e0705e232d6f47978e1e0a10e4936f1960fd796a9650dcec95a35d90e",
    "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
    "globals": {
     "ModelConfig": "class:ModelConfig",
@@ -412,7 +455,7 @@
   }
  },
  "sts2rl.train:main": {
-  "reason": "설계서 4.2절·5.3절 Wave 2A: main() 의 준비 구간 M1–M7 을 함수로 뺐다(parse_entry·check_entry·build_net·load_teacher·build_search_kl·build_side_models·start_runtime 은 train.py, load_resume 은 ckpt_io.py, finish_optimizers·restore_fh_opt·value_side_params 는 optim_setup.py). 본문·문장 순서 불변(난수 소비·DDP 집합 연산·옵티마이저 생성 순서, 부록 D). ckpt.exists() 재검사는 load_resume 의 blob is not None 으로. 학습 루프(M8–M15)와 클로저(shaping·wp_coef·wp_state·pub_extra·ck_extra·terminate)는 그대로. Wave 1Z 의 M3 교체·시작 단언·첫 버전 감사를 포함한다. (Wave 2Z) rank 0 의 opt_surv 는 start_runtime 안의 옛 자리(생존 버퍼 뒤, t_last·조립 파이프라인 앞)에서 만들어 Runtime 으로 받는다. (Wave 2C) M14 기록 조립(sps 계산 다음 줄부터 rec 식 끝까지)을 train_stats.build_record 로 뺐다(본문 AST 동일, 지역 이름 → 같은 이름의 키워드 인자, (rec, flush_cards) 반환). ppo_profile·parent_profile 덧붙임과 기록·상태 파일 쓰기는 main() 에 남는다. (Wave 2C) M12 보조 단계 호출부(PPG 보관·보조 단계, 덱 점수, 승률 망, 생존 헤드, 탐색 증류)를 aux_phases.aux_steps 로 뺐다(본문 AST 동일, 전역 np.random 소비 순서 불변, 다시 대입하는 지역은 AuxResult 로 받는다).",
+  "reason": "설계서 4.2절·5.3절 Wave 2A: main() 의 준비 구간 M1–M7 을 함수로 뺐다(parse_entry·check_entry·build_net·load_teacher·build_search_kl·build_side_models·start_runtime 은 train.py, load_resume 은 ckpt_io.py, finish_optimizers·restore_fh_opt·value_side_params 는 optim_setup.py). 본문·문장 순서 불변(난수 소비·DDP 집합 연산·옵티마이저 생성 순서, 부록 D). ckpt.exists() 재검사는 load_resume 의 blob is not None 으로. 학습 루프(M8–M15)와 클로저(shaping·wp_coef·wp_state·pub_extra·ck_extra·terminate)는 그대로. Wave 1Z 의 M3 교체·시작 단언·첫 버전 감사를 포함한다. (Wave 2Z) rank 0 의 opt_surv 는 start_runtime 안의 옛 자리(생존 버퍼 뒤, t_last·조립 파이프라인 앞)에서 만들어 Runtime 으로 받는다. (Wave 2C) M14 기록 조립(sps 계산 다음 줄부터 rec 식 끝까지)을 train_stats.build_record 로 뺐다(본문 AST 동일, 지역 이름 → 같은 이름의 키워드 인자, (rec, flush_cards) 반환). ppo_profile·parent_profile 덧붙임과 기록·상태 파일 쓰기는 main() 에 남는다. (Wave 2C) M12 보조 단계 호출부(PPG 보관·보조 단계, 덱 점수, 승률 망, 생존 헤드, 탐색 증류)를 aux_phases.aux_steps 로 뺐다(본문 AST 동일, 전역 np.random 소비 순서 불변, 다시 대입하는 지역은 AuxResult 로 받는다). + Hard-case Slice B: 본문 불변. 전역 build_record(hc_n/hc_win/hc_fallback)의 변경",
   "inventoried": true,
   "fields": [
    "code",
@@ -502,7 +545,7 @@
    ],
    "build_record": [
     null,
-    "func:build_record:ecf675773b933434"
+    "func:build_record:ddb99b1efa26e83a"
    ],
    "build_search_kl": [
     null,
@@ -712,7 +755,7 @@
     "bool": "class:builtins.bool",
     "build_adam": "func:build_adam:bdd0444decd25bad",
     "build_net": "func:build_net:c0091c4ba6cebe67",
-    "build_record": "func:build_record:ecf675773b933434",
+    "build_record": "func:build_record:ddb99b1efa26e83a",
     "build_search_kl": "func:build_search_kl:eb048f1b97e68bd7",
     "build_side_models": "func:build_side_models:0eb9fd0c9a21aa53",
     "check_entry": "func:check_entry:7056ca0bfcce6280",

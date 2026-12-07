@@ -315,9 +315,18 @@ def _child(argv: list[str], items: str, teacher: str | None, ownership: str | No
 
 # ---------------------------------------------------------------- digests
 
+# TrainConfig fields added after the F1–F5 baselines were made, with their "feature off" defaults. A field at its default is left
+# out of the digests, so a tree with the field compares equal to the baseline; any other value stays in and changes the digest.
+OPT_IN_DEFAULTS = {"game_mode": "standard", "hard_case_frac": 0.0, "hard_case_bank": ""}
+
+
 def normalize_config(c: dict) -> dict:
-    """config.run_dir is the only excluded field (§6.2); a path under run_dir (V-C teacher) is kept relative to it."""
+    """config.run_dir is excluded (§6.2), as are opt-in fields at their defaults (OPT_IN_DEFAULTS); a path under run_dir
+    (V-C teacher) is kept relative to it."""
     rd = c.pop("run_dir", None)
+    for k, default in OPT_IN_DEFAULTS.items():
+        if k in c and c[k] == default:
+            del c[k]
     ca = c.get("combat_anchor_ckpt")
     if rd and isinstance(ca, str) and ca.startswith(str(rd).rstrip("/") + "/"):
         c["combat_anchor_ckpt"] = "<run_dir>" + ca[len(str(rd).rstrip("/")):]
