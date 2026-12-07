@@ -33,6 +33,18 @@ Wave 1 동작 보존. 계획은 현행 `train.main()`의 M3(그룹 구성)과 SF
                              own_steps0 = snapshot_steps(opt)   (rank 0)
 첫 버전 끝 증분 감사         audit_first_version(plan, net, opt, own_steps0)   (rank 0, 한 번)
 ```
+
+Wave 2A(설계서 4.2절 골격): main() 의 준비 구간을 함수로 뺐다. 순서는 위 표와 같다.
+
+```text
+M3  plan_ownership → build_adam(1단계) → value_side_params        (main)
+M4  ckpt_io.load_resume(net, opt, groups, …)                       재개 수술: 1단계 Adam 에 상태 적재·모양 보정·학습률 재설정
+M5  ddp.check_layout → broadcast(net) → broadcast(teacher)        (main, DDP)
+    finish_optimizers(net, opt, cfg, plan, groups, ca_params, blob, cn_remap) → (opt, muon, ca_group, sf_restart_tag)
+                                                                   SF-Adam 전환 → ca_lr_mult → Muon 적재·opt.muon 부착 → sf_restart
+M6  train.build_side_models(wp_opt, co_opt) → restore_fh_opt → (첫 발행) → train.start_runtime → build_opt_surv(rank 0)
+    → opt.no_step_params → verify_ownership → snapshot_steps        (main)
+```
 """
 from __future__ import annotations
 
@@ -453,6 +465,85 @@ def build_opt_surv(net, plan: OwnershipPlan):
     """생존 헤드 전용 AdamW(소유자 SURV, rank 0, survival_coef > 0). 계획에 SURV 가 없으면 None."""
     sv = plan.params(net, SURV)
     return torch.optim.AdamW(sv, lr=3e-4, weight_decay=0.0) if sv else None
+
+
+def finish_optimizers(net, opt, cfg, plan: OwnershipPlan, groups: list, ca_params: list, blob: dict | None, cn_remap=None) -> tuple:
+    """2단계(재개 적재·DDP 방송 뒤, 설계서 4.2절 M5): SF-Adam 전환 → ca_lr_mult → Muon(상태 적재, opt.muon 부착) → sf_restart.
+    opt 는 load_resume 이 상태를 적재한 1단계 주 Adam, groups 는 plan.param_groups(net), blob 은 재개 체크포인트(없으면 None).
+    돌려주는 (opt, muon, ca_group, sf_restart_tag) 의 opt 는 최종 주 옵티마이저다(sf_adam 이면 SF-Adam). 전환 전 Adam 은
+    돌려주지도 담지도 않는다: 호출하는 쪽이 opt 를 다시 묶으면 남는 참조가 없어야 verify_ownership 의 표 밖 검사가 통과한다.
+    본문은 옛 train.main() 그대로다(ckpt.exists() → blob is not None)."""
+    # Muon（储君决策记录第 25 条）：隐藏层的二维权重改由 Muon 更新，挂在 opt.muon 上（guarded_step 先走它）；
+    # 检查点里有 muon 就接着它的动量，否则（刚从 Adam 切过来）接着 Adam 的一阶矩
+    # 免调度 Adam（cfg.sf_adam，2026-11-15）：Adam 那部分参数换成免调度更新（模型参数里存 y，平均点 x 只在导出时算），Muon 不变；
+    # 检查点里有 opt_sf 就接着它，否则从当前的 Adam 切过来（z 从当前参数起，二阶矩接着 Adam 的）
+    if cfg.sf_adam:
+        sf_state = blob.get("opt_sf") if blob is not None else None
+        if sf_state:        # 可开关参数组与检查点不同时（如新开 cand_attn）免调度状态同样按名字对齐，新开的组从零开始（自己的 k、平均权重）
+            sf_state = align_opt_groups(sf_state, switch_groups_of((blob.get("config") or {}).get("model") or {}), switch_groups_of(cfg.model.__dict__),
+                                        [len(g) for g in groups], fresh={"k": 0, "weight_sum": 0.0, "lr_max": -1.0}, tag="免调度 Adam")
+        opt, sf_msg = build_sf_adam(net, opt, cfg, plan, sf_state)      # exclude（Muon 管的参数）取自计划
+        print(f"免调度 Adam（Adam 部分，Muon 不变）：学习率 {cfg.sf_lr or cfg.lr}，β {cfg.sf_beta1} / {cfg.sf_beta2}，预热 {cfg.sf_warmup} 步，"
+              f"平均权重 lr_max^{cfg.sf_power}·k^{cfg.sf_r}；{sf_msg}", flush=True)
+    ca_group = next((pg for pg in opt.param_groups if any(q is ca_params[0] for q in pg["params"])), None) if ca_params else None     # uc 组排在它后面
+    if ca_group is not None and cfg.ca_lr_mult != 1.0:
+        base_lr = (cfg.sf_lr or cfg.lr) if cfg.sf_adam else cfg.lr
+        ca_group["lr"] = base_lr * cfg.ca_lr_mult
+        print(f"候选注意力头学习率倍数：ca_lr_mult={cfg.ca_lr_mult}（lr={ca_group['lr']}，主组 lr={base_lr}）", flush=True)
+    muon = None
+    if cfg.optimizer == "muon":
+        muon = build_muon(net, cfg, plan)       # 对象取自计划的 Muon 대상；sf_muon：免调度平均（愚者决策记录第 16 条）
+        msd = blob.get("muon") if blob is not None else None
+        if msd and cn_remap is not None and "content_proj.weight" in (msd.get("buf") or {}):
+            msd = {**msd, "buf": {**msd["buf"], "content_proj.weight": cn_remap(msd["buf"]["content_proj.weight"])}}
+            print("Muon 动量：内容先验的列按特征名对齐", flush=True)
+        n_ok = muon.load_state_dict(msd) if msd else muon.init_from_adam(opt)
+        opt.muon = muon
+        n_el = sum(p.numel() for p in muon.params)
+        print(f"Muon：{len(muon.params)} 个二维权重、{n_el} 个参数（共 {sum(p.numel() for p in net.parameters())}），学习率 {muon.lr}，"
+              f"动量 {muon.momentum}{'（Nesterov）' if muon.nesterov else ''}，迭代 {muon.ns_steps} 次；"
+              f"动量{'接着检查点里的' if msd else '接着 Adam 的一阶矩'} {n_ok} 个", flush=True)
+    elif blob is not None and blob.get("muon"):
+        print("检查点里有 Muon 的动量，但这次用 Adam：Muon 管过的参数接着 Adam 里切换前留下的状态", flush=True)
+    # 重新开始免调度平均（config.sf_restart，愚者决策记录第 19 条）：检查点里记的标记与配置不同才做（从零开训也不做），做完把标记存进检查点
+    sf_restart_tag = (blob.get("sf_restart") or "") if blob is not None else cfg.sf_restart
+    if cfg.sf_restart and cfg.sf_restart != sf_restart_tag and (cfg.sf_adam or cfg.sf_muon):
+        na = opt.restart_average() if cfg.sf_adam else 0
+        nm = muon.restart_average() if muon is not None else 0
+        print(f"免调度平均重新开始（标记 {cfg.sf_restart!r}，检查点里原为 {sf_restart_tag!r}）：参数与 z 都换成平均点 x、累计权重清零；"
+              f"Adam 部分 {na} 个参数，Muon {nm} 个", flush=True)
+        sf_restart_tag = cfg.sf_restart
+    return opt, muon, ca_group, sf_restart_tag
+
+
+def restore_fh_opt(net, cfg, plan: OwnershipPlan, blob: dict | None, device) -> tuple:
+    """후보 미래 판독 헤드(愚者决策记录第 25 条)의 전용 Adam 과 판독 각 차원의 이동 표준편차(fh_sd): 생성 → 체크포인트에 있으면 적재.
+    계획에 FH 가 없으면 (None, None). 옵티마이저 생성 순서(…, wp_opt, co_opt, fh_opt, opt_surv)를 지키도록 결과 헤드 뒤에 부른다."""
+    # 显卡上用融合实现：非有限值的小批靠 found_inf 跳过，不让主机每步等显卡（skip_step）
+    fh_opt = build_fh_opt(net, cfg, plan, device)
+    fh_sd = torch.ones(cfg.model.fh_dims, device=device) if plan.params(net, FH) else None
+    if fh_opt is not None and blob is not None and blob.get("fh_opt"):
+        fh_opt.load_state_dict(blob["fh_opt"])
+        fh_sd = blob.get("fh_sd", fh_sd).to(device)
+        print("未来读数头：优化器接着检查点里的", flush=True)
+    elif fh_opt is not None:
+        print(f"未来读数头：新开（残差最后一层清零，策略输出不变；辅助损失系数 {cfg.fh_coef}、步数 {cfg.fh_h}、学习率 {cfg.fh_lr}"
+              f"{'，读 z 的 detach 副本' if cfg.model.fh_detach else '，辅助梯度传回主干'}）", flush=True)
+    return fh_opt, fh_sd
+
+
+# 专项日程（决策记录 287）：价值一侧的参数（只训价值时只更新它们）与做权重衰减的参数（二维及以上）. 소유가 아니라 일정(value_only·weight_decay)용 목록
+VALUE_SIDE = ("value_pub", "value_pub_hl", "value_mlp", "value_mlp_m", "value_hl", "value_hl_m", "value_aux", "priv_proj", "priv_enc", "priv_roll", "phi_mlp",
+              "fut_emb", "fut_slot", "fut_in", "fut_out", "orc_emb", "orc_slot", "orc_sub", "orc_in", "orc_out")
+
+
+def value_side_params(net) -> tuple:
+    """(value_params, nonvalue_params, decay_params, decay_value): 只训价值时清掉其余参数的梯度、解耦权重衰减的对象. 옛 train.main() 의 네 식 그대로."""
+    value_params = [p for n, p in net.named_parameters() if n.split(".")[0] in VALUE_SIDE]
+    nonvalue_params = [p for n, p in net.named_parameters() if n.split(".")[0] not in VALUE_SIDE]
+    decay_params = [p for p in net.parameters() if p.dim() >= 2]
+    decay_value = [p for p in value_params if p.dim() >= 2]
+    return value_params, nonvalue_params, decay_params, decay_value
 
 
 # =============================================================================================== 시작 단언
