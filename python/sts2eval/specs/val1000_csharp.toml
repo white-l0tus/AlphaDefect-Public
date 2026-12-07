@@ -1,0 +1,34 @@
+# C# 기준 val1000 표준 명세(설계서 §5.1, §6.3 W3-1, 게이트 G3-a).
+#
+#   python -m sts2eval run python/sts2eval/specs/val1000_csharp.toml --ckpt keep/v<버전>_ema.pt --out <새 디렉터리>
+#   python -m sts2eval.dual_eval <ability_test 결과 디렉터리> <위 --out 디렉터리>
+#
+# 조건은 현행 감시기(experiments/fool114/pod_scripts/val.py → tools/ability_test.py, --extra 없음)에 맞춘다.
+# G3-a(연속 3개 체크포인트의 시드별 일치)를 통과하기 전에는 이 명세의 숫자를 공식 val1000으로 쓰지 않는다.
+# 감시기는 GPU에서 돌았다. CPU와의 근접 동점 분기가 나오면 dual_eval의 첫 분기 시드부터 확인한다.
+
+name      = "val1000"
+backend   = "csharp"
+seeds     = { file = "../../../seeds/RV1.json", start = 700, count = 1000 }   # RV1 700–1699
+ascension = 10
+arms      = ["greedy"]
+weights   = "state"                 # v<버전>_ema.pt(state = sf_x 또는 EMA) 전용. latest.pt를 넣으면 raw state를 평가하게 된다
+precision = "fp32_strict"
+profile   = "quiet-cpu"
+device    = "cpu"
+envs      = 4
+workers   = 12
+# ability_test 기록의 cards·ancient·route에 대응한다. combats·choices·relic을 만드는 내장 훅은 아직 없다
+hooks     = ["card_stats", "ancient_stats", "route"]
+
+[limits]
+reason = "과거 val1000(ability_test)과 같은 조건: 6,000스텝, 600초"
+preset = "ability_test_compat"
+
+# ability_test가 reset에 고정하거나 보내지 않는 값. 계약(체크포인트 config) 기준으로 통일하는 것은 결정 D6의 이중 평가 뒤다
+[override]
+reason        = "G3-a: 옛 val1000 감시기(ability_test, --req-extra 없음)의 reset 조건 재현"
+route_summary = true
+loop_cut      = false
+stall_turns   = 0
+auto_gold     = true

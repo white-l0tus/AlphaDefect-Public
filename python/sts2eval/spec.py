@@ -3,8 +3,8 @@
 ```toml
 name      = "val200"
 backend   = "csharp"                    # "csharp" / "rust-envd" / "rust-eval"(2G RustEvalDriver)
-seeds     = { prefix = "VAL", count = 200 }   # 또는 ["VAL0000", ...]
-weights   = "ema"                       # 필수(I-6)
+seeds     = { prefix = "VAL", count = 200 }   # 또는 ["VAL0000", ...], {file = "시드.json", count = N[, start = I]}(명세 파일 기준 경로)
+weights  = "ema"                       # 필수(I-6)
 precision = "fp32_strict"
 arms      = ["greedy"]
 envs      = 4                           # 워커당 엔진 수
@@ -30,6 +30,7 @@ arm_args = { ad_search = ["--mode", "mcts", "--ad", "on"] }
 from __future__ import annotations
 
 import dataclasses
+import json
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -124,7 +125,27 @@ class ExperimentSpec:
         return c
 
 
-def _seeds(v) -> tuple[str, ...]:
+def _seed_file(v: dict, source: str | None) -> tuple[str, ...]:
+    """시드 풀 JSON(`{"seeds": [...]}` 또는 배열)의 [start, start + count). 범위가 모자라면 예외다(조용히 줄지 않는다)."""
+    p = Path(v["file"])
+    if not p.is_absolute():
+        if source is None:
+            raise SpecError("seeds.file의 상대 경로는 명세 파일이 있을 때만 쓴다")
+        p = Path(source).resolve().parent / p
+    try:
+        pool = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise SpecError(f"seeds.file을 읽을 수 없다: {p}: {e}") from None
+    pool = pool.get("seeds") if isinstance(pool, dict) else pool
+    start, n = int(v.get("start", 0)), int(v["count"])
+    if not isinstance(pool, list) or n < 1 or start < 0 or start + n > len(pool):
+        raise SpecError(f"seeds.file {p}: [{start}, {start + n})를 읽을 수 없다(시드 {len(pool) if isinstance(pool, list) else 0}개)")
+    return _seeds(pool[start:start + n])
+
+
+def _seeds(v, source: str | None = None) -> tuple[str, ...]:
+    if isinstance(v, dict) and {"file", "count"} <= set(v) <= {"file", "count", "start"}:
+        return _seed_file(v, source)
     if isinstance(v, (list, tuple)) and v and all(isinstance(s, str) and s for s in v):
         if len(set(v)) != len(v):
             raise SpecError("seeds에 중복이 있다")
@@ -135,7 +156,7 @@ def _seeds(v) -> tuple[str, ...]:
             raise SpecError("seeds.count ≥ 1, seeds.start ≥ 0")
         w = int(v.get("width", max(4, len(str(start + n - 1)))))
         return tuple(f"{v['prefix']}{i:0{w}d}" for i in range(start, start + n))
-    raise SpecError("seeds는 문자열 목록 또는 {prefix, count[, start, width]}")
+    raise SpecError("seeds는 문자열 목록, {prefix, count[, start, width]} 또는 {file, count[, start]}")
 
 
 def parse_spec(raw: dict, source: str | None = None) -> ExperimentSpec:
@@ -157,7 +178,7 @@ def parse_spec(raw: dict, source: str | None = None) -> ExperimentSpec:
             raise SpecError(f"[{t}]에는 사유(reason)가 필요하다(I-5, 계약 재정의 규칙)")
     if "limits" in raw and raw["limits"].get("preset", "ability_test_compat") != "ability_test_compat":
         raise SpecError("[limits].preset은 ability_test_compat만 있다")
-    s = ExperimentSpec(name=str(raw["name"]), backend=raw["backend"], seeds=_seeds(raw["seeds"]), weights=str(raw["weights"]),
+    s = ExperimentSpec(name=str(raw["name"]), backend=raw["backend"], seeds=_seeds(raw["seeds"], source),weights=str(raw["weights"]),
                        precision=raw.get("precision", "fp32_strict"), ascension=int(raw.get("ascension", 10)),
                        arms=tuple(raw.get("arms", ("greedy",))), profile=raw.get("profile"), device=str(raw.get("device", "cpu")),
                        envs=int(raw.get("envs", 4)), workers=int(raw.get("workers", 1)),
