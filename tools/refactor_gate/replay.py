@@ -476,7 +476,8 @@ def cross(ref: Path, cand: Path, devices: list[str], jobs: int, work: Path, item
 
     def one(x):
         d, name, roots = x
-        return run_case(roots, variant, d, work / f"F4_{variant}__{d.replace(',', '+')}", name.replace(">", "_to_"), items, timeout, phases)
+        tag = name.replace(">", "_to_")       # one case dir per pair: pairs run concurrently and each owns its run dir
+        return run_case(roots, variant, d, work / f"F4_{variant}__{d.replace(',', '+')}__{tag}", tag, items, timeout, phases)
 
     with ThreadPoolExecutor(jobs) as ex:
         results = list(ex.map(one, jobs_l))
