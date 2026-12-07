@@ -67,6 +67,7 @@ from .ppo_step import chosen_cand_rows, future_label_stats, hl_consts, hl_target
 from .train_stats import _HEAD_PREFIX, _health_groups, grad_decomp_report, grad_decomp_step, macro_diag  # noqa: F401
 from .train_stats import build_record
 from .aux_phases import PHI_BINS, phi_holdout, phi_update, ppg_aux_phase, surv_update  # noqa: F401
+from .aux_phases import AuxResult, aux_steps  # noqa: F401
 from .optim_setup import SWITCH_GROUPS, align_opt_groups, switch_groups_of  # noqa: F401
 from .optim_setup import (
     FH, audit_first_version, build_adam, build_fh_opt, build_muon, build_opt_surv, build_sf_adam, finish_optimizers, plan_ownership, restore_fh_opt,
@@ -974,54 +975,12 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
             del h_before
             t_ppo = time.time() - t_learn
             post_t0 = time.perf_counter()
-            # ---- 阶段式策略梯度（决策记录 266）：存下这一版抽样的局面，每 ppg_every 版做一次辅助阶段
-            ppg_stats = {}
-            if cfg.ppg_every > 0:
-                keep = use if cfg.ppg_keep >= 1 else np.sort(np.random.choice(use, max(1, int(len(use) * cfg.ppg_keep)), replace=False))
-                item = {"data": data.select(keep), "ret": ret[keep].astype(np.float32)}
-                if cfg.model.combat_aux:
-                    item.update({k: per_step[k][keep] for k in ("aux_m", "aux_win", "aux_hp")})
-                ppg_buf.append(item); ppg_buf = ppg_buf[-cfg.ppg_every:]
-                if (version + 1) % cfg.ppg_every == 0 and len(ppg_buf) >= cfg.ppg_every:
-                    ppg_stats = ppg_aux_phase(net, fwd, opt, ppg_buf, cfg, device, own_clip,
-                                              hl_coef_cur if cfg.model.value_hl else 0.0, w_scalar if cfg.model.value_hl else 1.0)
-                    ppg_buf = []
-            # ---- 牌组打分头：每次更新从最近的标签里抽一批训练一步
-            phi_stats = {}
-            if phi_fresh and cfg.phi_holdout:
-                phi_stats["phi_fresh"] = phi_holdout(net, phi_fresh, device)
-            if cfg.phi_coef > 0 and len(phi_buf) >= cfg.phi_batch:
-                pick = np.random.choice(len(phi_buf), cfg.phi_batch, replace=False)
-                items = [phi_buf[j] for j in pick]
-                z, y, l_phi, phi_skip = phi_update(net, opt_phi if opt_phi is not None else opt, items, cfg, device)
-                phi_stats["phi_skipped"] = phi_skip
-                phi_steps += 1 - phi_skip
-                with torch.no_grad():
-                    pred = torch.sigmoid(z).cpu().numpy(); acts_ = np.array([x["act"] for x in items]); yy = y.cpu().numpy()
-                    # 各幕：[样本数, 平均预测, 平均实际]（看板上看校准）
-                    phi_stats |= {"phi_loss": round(l_phi.item(), 4),
-                                 "phi_calib": [[int((acts_ == a).sum()), round(float(pred[acts_ == a].mean()), 4) if (acts_ == a).any() else None,
-                                                round(float(yy[acts_ == a].mean()), 4) if (acts_ == a).any() else None] for a in range(3)]}
-            # ---- 胜率势能的模型：每次更新从最近的整局样本里抽一批训练一步（约 5 万参数，几毫秒）
-            if wp_net is not None and len(wp_buf) >= cfg.wp_batch:
-                for _ in range(cfg.wp_iters):
-                    pick = np.random.choice(len(wp_buf), cfg.wp_batch, replace=False)
-                    rows = [wp_buf[j] for j in pick]
-                    l = wpo.train_step(wp_net, wp_opt, [(r[0], r[1]) for r in rows], np.array([r[2] for r in rows], np.float32),
-                                       np.array([r[3] for r in rows], np.float32), device)
-                    wp_steps += 1; wp_loss = l if wp_loss is None else 0.98 * wp_loss + 0.02 * l
-                wp_rounds += 1
-            # ---- V4-E 생존 곡선 보조 헤드: 완료된 정규 런 전체 균등 샘플로 rank 0 전용 업데이트
-            surv_stats = {}
-            if opt_surv is not None and len(surv_buf) >= 8:
-                surv_stats = surv_update(net, opt_surv, surv_buf, cfg, device)
-                if surv_stats:
-                    stats |= surv_stats
-            # ---- 搜索蒸馏：收新标签（先记一致率），再抽一批训练一步
-            distill_stats = {}
-            if distill is not None:
-                distill.poll(net, version, device, cfg.learner_bf16)
-                distill_stats = distill.step(net, opt, device, cfg.learner_bf16) | distill.stats()
+            (ppg_stats, ppg_buf, phi_stats, phi_steps, wp_steps, wp_loss, wp_rounds, surv_stats, distill_stats) = aux_steps(   # M12(aux_phases.py)
+                cfg,
+                net=net, fwd=fwd, opt=opt, opt_phi=opt_phi, opt_surv=opt_surv, own_clip=own_clip, device=device, version=version, data=data, ret=ret,
+                per_step=per_step, use=use, ppg_buf=ppg_buf, hl_coef_cur=hl_coef_cur, w_scalar=w_scalar, phi_fresh=phi_fresh, phi_buf=phi_buf,
+                phi_steps=phi_steps, wp_net=wp_net, wp_opt=wp_opt, wp_buf=wp_buf, wp_steps=wp_steps, wp_loss=wp_loss, wp_rounds=wp_rounds,
+                surv_buf=surv_buf, stats=stats, distill=distill)
             net.eval()
             t_learn = time.time() - t_learn
             if not params_finite(net):

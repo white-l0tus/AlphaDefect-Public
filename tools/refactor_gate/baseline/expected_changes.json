@@ -332,7 +332,7 @@
   }
  },
  "sts2rl.train:main": {
-  "reason": "설계서 4.2절·5.3절 Wave 2A: main() 의 준비 구간 M1–M7 을 함수로 뺐다(parse_entry·check_entry·build_net·load_teacher·build_search_kl·build_side_models·start_runtime 은 train.py, load_resume 은 ckpt_io.py, finish_optimizers·restore_fh_opt·value_side_params 는 optim_setup.py). 본문·문장 순서 불변(난수 소비·DDP 집합 연산·옵티마이저 생성 순서, 부록 D). ckpt.exists() 재검사는 load_resume 의 blob is not None 으로. 학습 루프(M8–M15)와 클로저(shaping·wp_coef·wp_state·pub_extra·ck_extra·terminate)는 그대로. Wave 1Z 의 M3 교체·시작 단언·첫 버전 감사를 포함한다. (Wave 2Z) rank 0 의 opt_surv 는 start_runtime 안의 옛 자리(생존 버퍼 뒤, t_last·조립 파이프라인 앞)에서 만들어 Runtime 으로 받는다. (Wave 2C) M14 기록 조립(sps 계산 다음 줄부터 rec 식 끝까지)을 train_stats.build_record 로 뺐다(본문 AST 동일, 지역 이름 → 같은 이름의 키워드 인자, (rec, flush_cards) 반환). ppo_profile·parent_profile 덧붙임과 기록·상태 파일 쓰기는 main() 에 남는다.",
+  "reason": "설계서 4.2절·5.3절 Wave 2A: main() 의 준비 구간 M1–M7 을 함수로 뺐다(parse_entry·check_entry·build_net·load_teacher·build_search_kl·build_side_models·start_runtime 은 train.py, load_resume 은 ckpt_io.py, finish_optimizers·restore_fh_opt·value_side_params 는 optim_setup.py). 본문·문장 순서 불변(난수 소비·DDP 집합 연산·옵티마이저 생성 순서, 부록 D). ckpt.exists() 재검사는 load_resume 의 blob is not None 으로. 학습 루프(M8–M15)와 클로저(shaping·wp_coef·wp_state·pub_extra·ck_extra·terminate)는 그대로. Wave 1Z 의 M3 교체·시작 단언·첫 버전 감사를 포함한다. (Wave 2Z) rank 0 의 opt_surv 는 start_runtime 안의 옛 자리(생존 버퍼 뒤, t_last·조립 파이프라인 앞)에서 만들어 Runtime 으로 받는다. (Wave 2C) M14 기록 조립(sps 계산 다음 줄부터 rec 식 끝까지)을 train_stats.build_record 로 뺐다(본문 AST 동일, 지역 이름 → 같은 이름의 키워드 인자, (rec, flush_cards) 반환). ppo_profile·parent_profile 덧붙임과 기록·상태 파일 쓰기는 main() 에 남는다. (Wave 2C) M12 보조 단계 호출부(PPG 보관·보조 단계, 덱 점수, 승률 망, 생존 헤드, 탐색 증류)를 aux_phases.aux_steps 로 뺐다(본문 AST 동일, 전역 np.random 소비 순서 불변, 다시 대입하는 지역은 AuxResult 로 받는다).",
   "inventoried": true,
   "fields": [
    "code",
@@ -407,6 +407,10 @@
    "audit_first_version": [
     null,
     "func:audit_first_version:30e946dc741d21c9"
+   ],
+   "aux_steps": [
+    null,
+    "func:aux_steps:fa295a88874e61f0"
    ],
    "build_adam": [
     null,
@@ -508,9 +512,21 @@
     null,
     "func:parse_entry:58d9a0232ad8378a"
    ],
+   "phi_holdout": [
+    "func:phi_holdout:e0c0f8bafda8e781",
+    null
+   ],
+   "phi_update": [
+    "func:phi_update:03e5b31fa0d114ce",
+    null
+   ],
    "plan_ownership": [
     null,
     "func:plan_ownership:466c309bcede9139"
+   ],
+   "ppg_aux_phase": [
+    "func:ppg_aux_phase:b342bca7d496855b",
+    null
    ],
    "remap_columns": [
     "func:remap_columns:3f9b4ae8b63af272",
@@ -552,6 +568,10 @@
     "func:start_sampler:c8d5b68c81d0ece4",
     null
    ],
+   "surv_update": [
+    "func:surv_update:936c326d570ca4fe",
+    null
+   ],
    "switch_groups_of": [
     "func:switch_groups_of:7b682c93b48ad983",
     null
@@ -572,14 +592,18 @@
     null,
     "func:verify_ownership:e53fa6b435a18403"
    ],
+   "wpo": [
+    "module:sts2rl.winprob_online",
+    null
+   ],
    "zero_new_vocab": [
     "func:zero_new_vocab:e0c0f8bafda8e781",
     null
    ]
   },
   "record": {
-   "code": "c291f6606cc48c02d3ff041c1f68328882f874ab4b8d44b3fcccd1ccaa5a188b",
-   "ast": "6d5f69d442967ac6297b0ac7eb21dea65b19ef2a4c3f61ae76624abe6a7af565",
+   "code": "1f60e5528498596d7ee35966efed6c6984fa02bb2c61b7b9cd3980d27d5a9bbc",
+   "ast": "674c7ef408ae9fb25b83a05e9e0d010da5e095c441fc92aaf47dff18107096b2",
    "defaults": "3cbaf243ebed722c9a0a3edcedd12877561820fc9b18f95eb81bcb95b6affd6d",
    "globals": {
     "BrokenPipeError": "class:builtins.BrokenPipeError",
@@ -602,6 +626,7 @@
     "_shm_release": "func:_shm_release:420814f5da06f312",
     "any": "builtin:builtins.any",
     "audit_first_version": "func:audit_first_version:30e946dc741d21c9",
+    "aux_steps": "func:aux_steps:fa295a88874e61f0",
     "batch_needs": "func:batch_needs:d0b0085860834586",
     "bin": "builtin:builtins.bin",
     "bool": "class:builtins.bool",
@@ -640,10 +665,7 @@
     "os": "module:os",
     "params_finite": "func:params_finite:62a7c93ced691015",
     "parse_entry": "func:parse_entry:58d9a0232ad8378a",
-    "phi_holdout": "func:phi_holdout:e0c0f8bafda8e781",
-    "phi_update": "func:phi_update:03e5b31fa0d114ce",
     "plan_ownership": "func:plan_ownership:466c309bcede9139",
-    "ppg_aux_phase": "func:ppg_aux_phase:b342bca7d496855b",
     "print": "builtin:builtins.print",
     "public_hl_loss": "func:public_hl_loss:91987d7bfad5db15",
     "publish": "func:publish:5c958aa25ae7b205",
@@ -658,7 +680,6 @@
     "start_runtime": "func:start_runtime:a3bf7c0a91a50bac",
     "str": "class:builtins.str",
     "sum": "builtin:builtins.sum",
-    "surv_update": "func:surv_update:936c326d570ca4fe",
     "sys": "module:sys",
     "time": "module:time",
     "torch": "module:torch",
@@ -666,7 +687,6 @@
     "use_tf32": "func:use_tf32:fe282f281d14e6a4",
     "value_side_params": "func:value_side_params:7fba810516f74bdf",
     "verify_ownership": "func:verify_ownership:e53fa6b435a18403",
-    "wpo": "module:sts2rl.winprob_online",
     "zip": "class:builtins.zip"
    }
   }
