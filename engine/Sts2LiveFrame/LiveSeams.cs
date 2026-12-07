@@ -4,8 +4,9 @@
 // 다시 정의한다. 인코더가 읽는 멤버만 둔다 — 인코더가 새 멤버를 쓰기 시작하면 이 프로젝트의 컴파일이 깨져서 드러나야 하므로,
 // 헤드리스 타입의 나머지 표면(실행 함수, 흐름 제어)은 일부러 옮기지 않는다.
 //
-// Wave 0 범위: 전투 턴 접합부만 실제 값을 채운다. 비전투 접합부(선택 화면, 보상 묶음, 수정구, 휴식 진행 상태)는
-// 형태만 두고 비워 둔다(null / 0). Wave 2 의 종류별 절편에서 LiveSession 이 모드가 넘긴 LiveContext 로 채운다.
+// Wave 2: 비전투 접합부(선택 화면, 보상 묶음, 수정구)는 LiveSession 이 모드가 넘긴 LiveContext 로 포착 한 번 동안만 채운다
+// (LiveSession.ApplySeams / ClearSeams). 휴식 회복 예측(RestHealInfo)과 지도 이동 가능 노드(RunSessionMap)는 헤드리스와 같은
+// 소스(DecisionRules.cs)를 링크하므로 여기 두지 않는다.
 
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Players;
@@ -36,7 +37,7 @@ public sealed class RunSession
     /// <summary>실게임은 언제나 정규 런(전투 연습 모드 없음).</summary>
     public bool CombatOnly => false;
 
-    /// <summary>대기 중인 카드 선택(전투 중·비전투 선택 화면). Wave 0 은 비어 있다(카드 선택 프레임 미지원).</summary>
+    /// <summary>대기 중인 카드 선택(전투 중·비전투 선택 화면). 카드 선택 포착 동안만 채운다.</summary>
     internal PendingCardChoice? Selecting { get; set; }
 
     /// <summary>선택 화면에서 이미 고른 카드의 <see cref="PendingCardChoice.Options"/> 인덱스.</summary>
@@ -60,13 +61,29 @@ public sealed class PendingCardChoice(IReadOnlyList<CardModel> options, int min,
     public bool Cancelable { get; } = cancelable;
 }
 
-/// <summary>헤드리스 AgentCardSelector 중 인코더가 읽는 것: 사용 중인 포션(포션이 연 선택 화면의 출처). 키트의 포션 사용 전후 패치가 채운다.</summary>
+/// <summary>
+/// 헤드리스 AgentCardSelector 중 인코더가 읽는 것: 사용 중인 포션(포션이 연 선택 화면의 출처). 키트의 포션 사용 전후 패치가
+/// 기록하고(헤드리스 HeadlessFixes 와 같은 시점), 모드가 LiveContext.UsingPotion 을 넣으면 그 포착 동안은 그 값을 쓴다.
+/// </summary>
 public static class AgentCardSelector
 {
-    public static PotionModel? UsingPotion { get; internal set; }
+    static PotionModel? _tracked, _override;
+    static bool _overridden;
+
+    public static PotionModel? UsingPotion => _overridden ? _override : _tracked;
+
+    /// <summary>포션 사용 전후 패치(LivePatches)가 부른다.</summary>
+    internal static void Track(PotionModel? p) => _tracked = p;
+    internal static PotionModel? Tracked => _tracked;
+
+    internal static void Override(PotionModel? p, bool clear = false)
+    {
+        _overridden = !clear;
+        _override = clear ? null : p;
+    }
 }
 
-/// <summary>헤드리스 FakeScreens 중 인코더가 읽는 것: 열린 수정구 미니게임. Wave 2 에서 모드가 화면에서 넘긴다.</summary>
+/// <summary>헤드리스 FakeScreens 중 인코더가 읽는 것: 열린 수정구 미니게임(모드가 LiveContext.Minigame 으로 넘긴다).</summary>
 public static class FakeScreens
 {
     public static MegaCrit.Sts2.Core.Events.Custom.CrystalSphereEvent.CrystalSphereMinigame? CrystalSphere { get; internal set; }
@@ -82,8 +99,9 @@ public static class UiFlows
 public sealed class PendingRewards(RewardsSet set, IReadOnlySet<Reward> attempted)
 {
     public RewardsSet Set { get; } = set;
+    public IReadOnlySet<Reward> Attempted { get; } = attempted;
     public List<Reward> Available => Set.Rewards
-        .Where(r => !r.SuccessfullySelected && !attempted.Contains(r))
+        .Where(r => !r.SuccessfullySelected && !Attempted.Contains(r))
         .Where(r => r is not PotionReward || Set.Player.HasOpenPotionSlots)
         .ToList();
     public bool IsTerminal => Set.Room is CombatRoom;
@@ -91,7 +109,7 @@ public sealed class PendingRewards(RewardsSet set, IReadOnlySet<Reward> attempte
 
 /// <summary>
 /// 헤드리스 RewardsFlow 중 인코더가 읽는 보상 묶음 뷰(헤더 30, 카드 보상 구역). 실게임은 모드가 NRewardsScreen 의 보상 묶음과
-/// 건너뛴 버튼 목록을 넘겨 채운다(Wave 2, AlphaDefectBlock.Rewards 가 지금 읽는 객체와 같다). Wave 0 은 비어 있다.
+/// 건너뛴 버튼 목록을 LiveContext(RewardSet · RewardAttempted · ActiveReward)로 넘긴다(AlphaDefectBlock.Rewards 가 지금 읽는 객체와 같다).
 /// </summary>
 public static class RewardsFlow
 {
@@ -102,6 +120,11 @@ public static class RewardsFlow
 
     /// <summary>헤드리스와 같은 본문(DecisionRules.Unclaimed).</summary>
     public static IEnumerable<Reward> Unclaimed(RewardsSet set, IReadOnlySet<Reward>? attempted, Reward? except) => DecisionRules.Unclaimed(set, attempted, except);
+
+    internal static void Set(PendingRewards? pending, RewardsSet? activeSet, Reward? activeChoice, IReadOnlySet<Reward>? activeAttempted)
+    {
+        Pending = pending; ActiveSet = activeSet; ActiveChoice = activeChoice; ActiveAttempted = activeAttempted;
+    }
 
     internal static void Reset() { Pending = null; ActiveSet = null; ActiveChoice = null; ActiveAttempted = null; }
 }

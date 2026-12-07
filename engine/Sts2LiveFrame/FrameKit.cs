@@ -33,6 +33,12 @@ public sealed class KitOptions
     public double HardBudgetMs { get; init; } = 16.6;
     /// <summary>예산 검사에서 빼는 첫 포착 수(JIT 예열).</summary>
     public int WarmupCaptures { get; init; } = 3;
+    /// <summary>반복 국면 절단(학습 호스트의 loop_cut, 설계서 4.2.3: 실게임에서도 그대로 적용).</summary>
+    public bool LoopCut { get; init; } = true;
+    /// <summary>보상 화면의 금화를 결정 대신 Auto(TakeReward)로 답한다(학습 호스트 기본).</summary>
+    public bool AutoGold { get; init; } = true;
+    /// <summary>부작용 없는 유물(키트 폴더 no_downside_relics.txt)을 보상 화면·보물 방에서 Auto 로 답한다(학습 호스트 기본).</summary>
+    public bool AutoRelics { get; init; } = true;
     /// <summary>키트 Harmony 인스턴스 ID(모드의 패치와 분리).</summary>
     public string HarmonyId { get; init; } = "sts2liveframe";
 }
@@ -65,15 +71,11 @@ public sealed class KitInfo
     public IReadOnlyList<string> CompatMissing { get; internal set; } = Array.Empty<string>();
     public IReadOnlyList<string> Notes { get; internal set; } = Array.Empty<string>();
     public double InitMs { get; internal set; }
-}
-
-/// <summary>
-/// 모드가 채우는 결정 문맥. 전투 턴에는 비어 있다(키트가 Player 에서 직접 읽는다). 화면 결정(Wave 2)에는 모드의 화면 기술자가
-/// 이미 찾아 둔 모델 객체(대기 중인 선택, 보상 묶음, 미니게임 ...)가 들어간다(설계서 부록 C).
-/// </summary>
-public sealed class LiveContext
-{
-    public static readonly LiveContext Combat = new();
+    /// <summary>no_downside_relics.txt 항목 수(없으면 0: 유물 자동 수령 없음).</summary>
+    public int NoDownsideN { get; internal set; }
+    public bool LoopCut { get; internal set; }
+    /// <summary>포착하는 결정 종류(LiveScreen 이름).</summary>
+    public IReadOnlyList<string> Screens { get; internal set; } = Array.Empty<string>();
 }
 
 /// <summary>후보 하나의 실게임 핸들. 후보 순서와 같은 순서·같은 길이.</summary>
@@ -81,12 +83,26 @@ public sealed class LiveHandle
 {
     /// <summary>후보 번호 = 응답의 best.cand.</summary>
     public int Index { get; internal init; }
-    /// <summary>ActionKind 값(EndTurn 1, PlayCard 2, UsePotion 3 ...; 와이어 handles[i].k).</summary>
+    /// <summary>ActionKind 값(EndTurn 1, PlayCard 2, UsePotion 3 ...; 와이어 handles[i].k). 종류별 필드는 아래 표.</summary>
     public int Kind { get; internal init; }
-    /// <summary>실제 객체 참조(카드, 포션 ...). 모드가 실행·HUD 인덱스 계산에 쓴다.</summary>
+    /// <summary>실제 객체 참조(카드, 포션, 보상, 이벤트 선택지, 휴식 선택지, 지도 노드, 유물 ...). 모드가 실행·HUD 인덱스 계산에 쓴다.</summary>
     public object? A { get; internal init; }
-    /// <summary>대상 생물(없으면 null).</summary>
+    /// <summary>대상 생물(전투), 강화 미리보기 사본(강화 선택), 마우스를 올리면 보이는 카드·유물·포션(이벤트). 없으면 null.</summary>
     public object? B { get; internal init; }
+    /// <summary>
+    /// 화면 위치(없으면 null): SelectCard = LiveContext.SelectOptions 인덱스, PickCardReward = RewardCards 인덱스,
+    /// CardRewardAlt = RewardCards.Count + RewardAlternatives 인덱스, PickBundle = 묶음 인덱스, EventOption = CurrentOptions 인덱스,
+    /// RestOption = 휴식 선택지 인덱스, PickRelic = 보물 유물 인덱스, DiscardPotion = 포션 벨트 슬롯.
+    /// </summary>
+    public int? Slot { get; internal init; }
+    /// <summary>실행용 객체: Buy = MerchantEntry(A 는 그 안의 카드·유물·포션, 제거 서비스는 A = Ref), MinigameCell = 수정구 칸.</summary>
+    public object? Ref { get; internal init; }
+    /// <summary>CardRewardAlt 의 어휘 키(대체 선택지 OptionId 에서 유도).</summary>
+    public string? Key { get; internal init; }
+    /// <summary>Buy: F0 = 가격. PickBundle: F0 = 묶음 인덱스. MinigameCell: F0 = x, F1 = y, F2 = 도구(0 작은, 1 큰).</summary>
+    public float F0 { get; internal init; }
+    public float F1 { get; internal init; }
+    public float F2 { get; internal init; }
     /// <summary>전투 카드 번호(NetCombatCardDb). 손패 카드 후보만.</summary>
     public uint? CardUid { get; internal init; }
     /// <summary>대상 생물 번호(Creature.CombatId).</summary>
@@ -99,6 +115,7 @@ public sealed class LiveHandle
 public sealed class FrameMeta
 {
     public int Format { get; internal init; }
+    /// <summary>전투 밖 프레임이 경로 요약 토큰을 싣고 있다(와이어 frame.expect_route; 전투 프레임은 항상 거짓).</summary>
     public bool ExpectRoute { get; internal init; }
     /// <summary>"full" / "partial" / "none".</summary>
     public string DrawTop { get; internal init; } = "none";
@@ -116,6 +133,27 @@ public sealed class FrameMeta
     public int VocabMissing { get; internal init; }
     /// <summary>이번 런에서 키트가 포착한 결정 순번(헤더 13).</summary>
     public int Step { get; internal init; }
+    /// <summary>결정 종류(LiveScreen 이름).</summary>
+    public string Screen { get; internal init; } = "";
+    /// <summary>후보 열거(DecisionRules) 시간(ms). EncodeMs 에는 들어가지 않는다.</summary>
+    public double RulesMs { get; internal init; }
+}
+
+/// <summary>
+/// 결정 없이 모드가 로컬로 수행할 단계(설계서 4.2.3: 학습 호스트의 자동 단계). 프레임·후보가 없고 결정 순번도 늘지 않는다.
+/// </summary>
+public sealed class LiveAuto
+{
+    /// <summary>
+    /// "SubmitSelection": 고를 것이 없는 선택 — SelectOptions 앞에서부터 Count 장을 골라 확인한다(Count 0 이면 빈 확인).
+    /// "OpenChest": 보물 상자를 연다. "EmptyChest": 빈 상자 — 진행한다.
+    /// "TakeRelic": 보물 유물이 하나뿐이고 부작용이 없다 — Slot 의 유물(Target)을 집는다.
+    /// "TakeReward": 보상 화면에서 Target(금화 또는 부작용 없는 유물 보상)을 받는다.
+    /// </summary>
+    public string Kind { get; internal init; } = "";
+    public int Count { get; internal init; }
+    public int? Slot { get; internal init; }
+    public object? Target { get; internal init; }
 }
 
 /// <summary>한 결정의 정답 프레임.</summary>
@@ -131,6 +169,10 @@ public sealed class LiveFrame
     /// <summary>표시 문자열(게임의 현지화 이름). Rust 는 해석하지 않는다.</summary>
     public IReadOnlyList<string> Labels { get; internal init; } = Array.Empty<string>();
     public FrameMeta Meta { get; internal init; } = new();
+    /// <summary>
+    /// null 이 아니면 결정이 아니라 자동 단계다: Bytes 는 비어 있고 Handles 도 없다. 모드는 모델에 묻지 않고 이 조작을 로컬로 수행한다.
+    /// </summary>
+    public LiveAuto? Auto { get; internal init; }
 }
 
 public static class FrameKit
@@ -192,6 +234,12 @@ public static class FrameKit
                 info.VocabN = Vocab.Count;
                 info.VocabSha = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(vocabPath))).ToLowerInvariant();
                 if (Vocab.Count <= 2) return Fail(info, "vocab.txt is empty", sw, notes);
+                // 부작용 없는 유물 목록(학습 호스트의 자동 수령, engine/catalog/no_downside_relics.txt). 없으면 유물 자동 수령을 하지 않는다.
+                if (!KitData.LoadNoDownside(Path.Combine(kitDir, "no_downside_relics.txt")) && _options.AutoRelics)
+                    notes.Add("no_downside_relics.txt not found: relic rewards are never auto-taken");
+                info.NoDownsideN = KitData.NoDownsideCount;
+                info.LoopCut = _options.LoopCut;
+                info.Screens = Enum.GetNames<LiveScreen>();
 
                 // 3. 관측 플래그 고정(설계서 P-6: 실게임은 기본값을 쓰지 않는다)
                 Observation.RouteSummary = true;
@@ -237,30 +285,53 @@ public static class FrameKit
     }
 
     /// <summary>
-    /// 메인 스레드, 정착 지점에서만 호출. 결정 열거 → 인코딩 → 핸들 생성.
-    /// 키트가 꺼져 있거나, 지원하지 않는 결정(Wave 0: 전투 턴 외 전부)이거나, 결정 지점이 아니면 null(모드는 현행 경로로 보낸다).
+    /// 메인 스레드, 정착 지점에서만 호출. 결정 열거(DecisionRules) → 인코딩 → 핸들 생성.
+    /// 키트가 꺼져 있거나, 결정 지점이 아니거나(전투가 출패 단계가 아님 등), 문맥에 필수 값이 없으면 null(사유는 LastError; 모드는 현행 경로로 보낸다).
+    /// 학습 호스트가 결정 없이 넘기는 단계면 Auto 가 채워진 프레임(바이트·핸들 없음)을 돌려준다.
     /// </summary>
     public static LiveFrame? Capture(LiveContext context)
     {
         if (!_ready) return null;
         if (Environment.CurrentManagedThreadId != _mainThread) { LastError = "Capture called off the main thread"; return null; }
+        context ??= LiveContext.Combat;
         try
         {
             var s = RunSession.State;
             if (s == null || s.Players.Count != 1) return null;     // 매니페스트 범위: 1인 런
             var me = s.Players[0];
-            var run = LiveSession.For(s);
-            Decision? d = LiveRules.Combat(me);
-            if (d == null) return null;
+            var session = LiveSession.For(s);
 
             PurityProbe.Snapshot? before = _options.PurityCheck ? PurityProbe.Take(s, me) : null;
+            var swRules = Stopwatch.StartNew();
+            var plan = session.Decide(context, s, me, _options);
+            swRules.Stop();
+            if (plan.Auto is { } auto)
+                return new LiveFrame
+                {
+                    Kind = (int)ScreenKind(plan.Screen),
+                    Auto = new LiveAuto { Kind = auto.Kind.ToString(), Count = auto.Count, Slot = auto.Slot >= 0 ? auto.Slot : null, Target = auto.Target },
+                    Meta = new FrameMeta { Screen = plan.Screen.ToString(), RulesMs = swRules.Elapsed.TotalMilliseconds, Step = session.Run.Steps },
+                };
+            if (plan.Decision is not { } d)
+            {
+                if (plan.Why != null) LastError = plan.Why;
+                return null;
+            }
+
             var sw = Stopwatch.StartNew();
-            var obs = Observation.Build(run, d, labels: false);
-            byte[] bytes = obs.Serialize();
+            Observation obs;
+            byte[] bytes;
+            session.ApplySeams(plan);
+            try
+            {
+                obs = Observation.Build(session.Run, d, labels: false);
+                bytes = obs.Serialize();
+            }
+            finally { LiveSession.ClearSeams(); }
             sw.Stop();
             List<string> diffs = before != null ? PurityProbe.Diff(before, PurityProbe.Take(s, me)) : new();
             double ms = sw.Elapsed.TotalMilliseconds;
-            run.Steps++;
+            session.Run.Steps++;
             _captures++;
 
             var handles = new List<LiveHandle>(d.Choices.Count);
@@ -274,22 +345,26 @@ public static class FrameKit
                     CardUid = ch.A is CardModel c ? CardUid(c) : null,
                     TargetUid = (ch.B as Creature)?.CombatId,
                     PotionSlot = ch.A is PotionModel p ? IndexOfRef(me.PotionSlots, p) : null,
+                    Slot = ch.Slot >= 0 ? ch.Slot : null, Ref = ch.Ref, Key = ch.Key, F0 = ch.F0, F1 = ch.F1, F2 = ch.F2,
                 });
                 labels.Add(Label(ch));
             }
 
             var cm = CombatManager.Instance;
+            bool inCombat = cm.IsInProgress && me.PlayerCombatState != null;
             var frame = new LiveFrame
             {
                 Bytes = bytes, Kind = (int)d.Kind, NumTokens = obs.NumTokens, NumCands = obs.NumCands,
                 Handles = handles, Labels = labels,
                 Meta = new FrameMeta
                 {
-                    Format = obs.Header[0], ExpectRoute = false, DrawTop = LivePatches.DrawTopState(), EncodeMs = ms,
+                    Format = obs.Header[0], ExpectRoute = !inCombat && HasRouteSummary(obs),
+                    DrawTop = LivePatches.DrawTopState(), EncodeMs = ms,
                     PurityChecked = before != null, PurityOk = diffs.Count == 0, PurityDiffs = diffs,
                     Crc32 = Crc32.Compute(bytes), CombatUid = cm.CurrentCombatId?.Value,
                     Round = me.Creature.CombatState?.RoundNumber ?? 0, Turn = me.PlayerCombatState?.TurnNumber ?? 0,
-                    VocabMissing = obs.Header[14], Step = run.Steps,
+                    VocabMissing = obs.Header[14], Step = session.Run.Steps,
+                    Screen = plan.Screen.ToString(), RulesMs = swRules.Elapsed.TotalMilliseconds,
                 },
             };
 
@@ -305,6 +380,34 @@ public static class FrameKit
             return null;
         }
     }
+
+    /// <summary>
+    /// 프레임에 경로 요약 토큰(TokenKind.RouteSummary)이 있는가. 전투 밖 프레임은 인코더가 RouteSummary 플래그로 갈 수 있는 노드의
+    /// 경로 요약을 붙이지만, 막 끝난 막의 보스 보상·막 전환 이벤트처럼 앞으로 갈 노드가 없으면 토큰이 없다. ExpectRoute 는 그래서
+    /// "이 프레임이 경로 요약을 싣고 있다"는 뜻이다(플래그 자체가 꺼진 키트는 KitInfo.RouteSummary 핸드셰이크가 잡는다).
+    /// </summary>
+    static bool HasRouteSummary(Observation obs)
+    {
+        for (int k = 0; k < obs.TI.Count; k += Observation.TokInts)
+            if (obs.TI[k] == (int)TokenKind.RouteSummary) return true;
+        return false;
+    }
+
+    static DecisionKind ScreenKind(LiveScreen screen) => screen switch
+    {
+        LiveScreen.Combat => DecisionKind.Combat,
+        LiveScreen.CardSelect => DecisionKind.CardSelect,
+        LiveScreen.CardReward => DecisionKind.CardReward,
+        LiveScreen.Bundle => DecisionKind.Bundle,
+        LiveScreen.Rewards => DecisionKind.Rewards,
+        LiveScreen.CrystalSphere => DecisionKind.Minigame,
+        LiveScreen.Event => DecisionKind.Event,
+        LiveScreen.Rest => DecisionKind.RestSite,
+        LiveScreen.Shop => DecisionKind.Shop,
+        LiveScreen.Treasure => DecisionKind.Treasure,
+        LiveScreen.Map => DecisionKind.Map,
+        _ => DecisionKind.Stuck,
+    };
 
     /// <summary>키트를 끄고 패치를 걷는다. 이후 Capture 는 null. 모드는 현행 경로로 돌아간다.</summary>
     public static void Disable(string reason)
@@ -341,7 +444,7 @@ public static class FrameKit
     }
 
     static int TokFeatsFor(int? fmt) => fmt switch { >= 29 => Observation.TokFeats29, 27 or 28 => Observation.TokFeats27, null => 0, _ => Observation.TokFeats };
-    static int CandFeatsFor(int? fmt) => fmt switch { >= 29 => Observation.CandFeats29, null => 0, _ => Observation.CandFeats26 };
+    static int CandFeatsFor(int? fmt) => fmt switch { >= 29 => Observation.CandFeats29, >= 26 => Observation.CandFeats26, null => 0, _ => Observation.CandFeats };
 
     static uint? CardUid(CardModel c)
     {
@@ -368,26 +471,6 @@ public static class FrameKit
             return ch.B is Creature t ? $"{a} -> {(t.IsPlayer ? "self" : t.Name)}" : a;
         }
         catch { return ch.Label; }
-    }
-}
-
-/// <summary>런 단위 키트 상태(헤드리스 RunSession 인스턴스에 해당). 런 상태 객체가 바뀌면 새로 만든다.</summary>
-internal static class LiveSession
-{
-    static object? _state;
-    static RunSession _run = new();
-
-    internal static RunSession For(object state)
-    {
-        if (!ReferenceEquals(state, _state))
-        {
-            _state = state;
-            _run = new RunSession();
-            RewardsFlow.Reset();
-            FakeScreens.CrystalSphere = null;
-            AgentCardSelector.UsingPotion = null;
-        }
-        return _run;
     }
 }
 

@@ -4,8 +4,8 @@
 //   - Observation.DrawTop: 알려진 뽑을 카드 더미 상단 추적(포맷 20 이상의 구역 16–18). 헤드리스와 같은 패치 코드(Regent.cs)를 그대로 설치한다.
 //     전투 도중에 설치되면 그 전투는 추적이 불완전하므로 FrameMeta.DrawTop = "partial" 로 표시한다.
 //   - UiFlows.CombatsWon: CombatManager.CombatWon 이벤트 구독으로 센다(헤더 12).
-//   - AgentCardSelector.UsingPotion(포션이 연 선택 화면의 출처): 카드 선택 프레임이 생기는 Wave 2 에서 설치한다. W0 에서는 대상 메서드가
-//     게임에 있는지만 GameCompat 에 등록해 자가 진단에 포함한다.
+//   - AgentCardSelector.UsingPotion(포션이 연 선택 화면의 출처): PotionModel.OnUseWrapper 전후 패치. 헤드리스 HeadlessFixes 와 같은 시점
+//     (사용 시작에 기록, 효과 결산이 끝난 뒤 지움). 포션이 연 카드 선택 프레임의 선택 안내 출처 번호가 이것으로 정해진다.
 
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Combat;
@@ -29,9 +29,9 @@ internal static class LivePatches
         PartialCombat = CombatManager.Instance.IsInProgress ? CombatManager.Instance.CurrentCombatId : null;
         Observation.DrawTop.Install(h);
 
-        // Wave 2 에서 설치할 패치 대상: 지금은 존재 확인만(자가 진단 보고에 포함)
-        GameCompat.Method(typeof(MegaCrit.Sts2.Core.Models.PotionModel), nameof(MegaCrit.Sts2.Core.Models.PotionModel.OnUseWrapper),
-            "선택 화면 출처: 사용 중인 포션(AgentCardSelector.UsingPotion, Wave 2)");
+        GameCompat.Patch(h, GameCompat.Method(typeof(MegaCrit.Sts2.Core.Models.PotionModel), nameof(MegaCrit.Sts2.Core.Models.PotionModel.OnUseWrapper),
+                "선택 화면 출처: 사용 중인 포션(AgentCardSelector.UsingPotion)"), "PotionModel.OnUseWrapper",
+            prefix: GameCompat.Own(typeof(LivePatches), nameof(PotionStart)), postfix: GameCompat.Own(typeof(LivePatches), nameof(PotionWrap)));
 
         CombatManager.Instance.CombatWon += OnCombatWon;
         _subscribed = true;
@@ -40,6 +40,7 @@ internal static class LivePatches
     internal static void Uninstall()
     {
         try { _harmony?.UnpatchAll(_harmony.Id); } catch { }
+        RestTracker.Detach();
         _harmony = null;
         if (_subscribed)
         {
@@ -49,6 +50,16 @@ internal static class LivePatches
     }
 
     static void OnCombatWon(CombatRoom _) => UiFlows.CombatsWon++;
+
+    static void PotionStart(MegaCrit.Sts2.Core.Models.PotionModel __instance) => AgentCardSelector.Track(__instance);
+
+    static void PotionWrap(MegaCrit.Sts2.Core.Models.PotionModel __instance, ref Task __result) => __result = PotionDone(__instance, __result);
+
+    static async Task PotionDone(MegaCrit.Sts2.Core.Models.PotionModel p, Task t)
+    {
+        try { await t; }
+        finally { if (AgentCardSelector.Tracked == p) AgentCardSelector.Track(null); }
+    }
 
     /// <summary>지금 전투의 DrawTop 추적 상태: "full" / "partial"(전투 도중 설치) / "none"(전투 밖).</summary>
     internal static string DrawTopState()
