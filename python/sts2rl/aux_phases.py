@@ -12,9 +12,9 @@ from .ddp_learner import public_hl_loss
 from .features import Ragged, collate_ragged
 from .model import SURV_MILESTONES
 from .ppo_step import hl_target
-# 1Z: batch_needs·minibatches 는 minibatch.py, guarded_step 은 optim_step.py 로 옮겨 갈 이름이다. 전환 때 그쪽에서 임포트한다
-# (guarded_step 은 함수 속성 last_bad_host 를 읽으므로 갱신하는 쪽과 같은 객체여야 한다).
-from .train import batch_needs, guarded_step, minibatches
+from .minibatch import batch_needs, minibatches
+# guarded_step 은 함수 속성 last_bad_host 를 읽으므로 갱신하는 쪽(optim_step)과 같은 객체여야 한다
+from .optim_step import guarded_step
 
 
 def ppg_aux_phase(net, fwd, opt, buf: list[dict], cfg, device, own_clip, hl_coef_cur: float, w_scalar: float) -> dict:

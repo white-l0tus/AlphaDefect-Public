@@ -62,6 +62,9 @@ from .prep_worker import (  # noqa: F401
     TRAJ_FLAG_KEYS, TRAJ_STEP_KEYS, PrepProcessPipeline, TrajSummaries, _encode_trajs, _prep_proc_main, pack_batch, slim_summary, slim_traj,
     unpack_batch,
 )
+from .ppo_step import chosen_cand_rows, future_label_stats, hl_consts, hl_target, update_future_scale  # noqa: F401
+from .train_stats import _HEAD_PREFIX, _health_groups, grad_decomp_report, grad_decomp_step, macro_diag  # noqa: F401
+from .aux_phases import PHI_BINS, phi_holdout, phi_update, ppg_aux_phase, surv_update  # noqa: F401
 
 # 检查点开始记录词表大小（vocab_n）之前，词表都是 v0.107.1 的 1,873 项
 VOCAB_N_LEGACY = 1873
@@ -73,109 +76,6 @@ def publish(net, path: Path, version: int, progress: float, shaping: float = 0.0
     torch.save({"version": version, "progress": progress, "shaping": shaping,
                 "state": {k: v.detach().cpu() for k, v in net.state_dict().items()}, **(extra or {})}, tmp)
     os.replace(tmp, path)
-
-
-# 梯度分解（诊断）：主干 = 编码器与各类嵌入、汇总、绑定网络等策略和价值共用的部分；这些前缀是各个头与只进价值头的特权通道
-_HEAD_PREFIX = ("cand_mlp", "value_mlp", "value_hl", "value_aux", "value_pub", "surv_head", "phi_mlp", "fh_", "ca_", "priv_", "fut_", "act_emb", "cand_id_emb", "cand_feat", "none_ref", "cand_v19")
-
-
-def grad_decomp_step(net, terms: dict, acc: dict) -> None:
-    """一个小批：各项损失分别对主干参数求梯度，累加范数、与策略梯度的余弦、与总梯度的余弦（在总梯度方向上的分量占比）。"""
-    trunk = [p for n, p in net.named_parameters() if p.requires_grad and not n.startswith(_HEAD_PREFIX)]
-    g = {}
-    for k, t in terms.items():
-        gs = torch.autograd.grad(t, trunk, retain_graph=True, allow_unused=True)
-        g[k] = torch.cat([(x if x is not None else torch.zeros_like(p)).reshape(-1).float() for x, p in zip(gs, trunk)])
-    tot = g["total"]; pol = g["policy"]
-    for k, v in g.items():
-        a = acc.setdefault(k, [0.0, 0.0, 0.0, 0.0])
-        a[0] += float(v.norm()); a[1] += float(F.cosine_similarity(v, pol, 0)) if k != "policy" else 1.0
-        a[2] += float(F.cosine_similarity(v, tot, 0)); a[3] += float((v @ tot) / (tot @ tot).clamp(min=1e-30))
-    acc["n"] += 1
-
-
-def grad_decomp_report(acc: dict, version: int) -> dict:
-    n = acc["n"]
-    return {"version": version, "minibatches": n,
-            "terms": {k: {"trunk_grad_norm": round(a[0] / n, 5), "cos_with_policy": round(a[1] / n, 4), "cos_with_total": round(a[2] / n, 4),
-                          "share_of_total": round(a[3] / n, 4)} for k, a in acc.items() if k != "n"}}
-
-
-def ppg_aux_phase(net, fwd, opt, buf: list[dict], cfg, device, own_clip, hl_coef_cur: float, w_scalar: float) -> dict:
-    """阶段式策略梯度的辅助阶段（决策记录 266）：buf 为最近几版存下的 {"data", "ret", 辅助头标签}。先按固定分块记下当时的策略对数概率，
-    再训 cfg.ppg_epochs 遍：价值损失（与 PPO 里相同：数值头均方误差 × w_scalar、分类头交叉熵 × hl_coef_cur、辅助头）× vf_coef
-    + ppg_beta_clone × KL(当时的策略 ‖ 现在的策略)。梯度累积、裁剪、跳过非有限梯度都与 PPO 相同。返回统计。"""
-    t0 = time.time()
-    data = Ragged.concat([x["data"] for x in buf]); n = len(data)
-    per = {"ppo_ret": np.concatenate([x["ret"] for x in buf])}
-    if cfg.model.combat_aux:
-        for k in ("aux_m", "aux_win", "aux_hp"):
-            per[k] = np.concatenate([x[k] for x in buf])
-    size = cfg.minibatch
-    perm = np.concatenate([np.sort(c) for c in np.array_split(np.random.permutation(n), max(1, -(-n // size)))])
-    needs = batch_needs(cfg.model)      # 辅助阶段只有学生读这些小批
-    old = []
-    net.eval()
-    with torch.no_grad():
-        for _, b in minibatches(data, perm, size, device, None, per, packed=net.fast,
-                                workers=cfg.collate_workers, cand_attn=cfg.model.cand_attn, unified_cand=cfg.model.unified_cand, **needs):
-            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=cfg.learner_bf16 and device.type == "cuda"):
-                lg = fwd(b)[0]
-            old.append(F.log_softmax(lg.float(), -1).cpu())
-    net.train()
-    acc_n = max(1, int(cfg.grad_accum)); n_mb = len(old)
-    sums = torch.zeros(3, device=device); cnt = 0; skipped = 0
-    for _ in range(cfg.ppg_epochs):
-        k_mb = 0
-        for j, (_, b) in enumerate(minibatches(data, perm, size, device, None, per, packed=net.fast,
-                                workers=cfg.collate_workers, cand_attn=cfg.model.cand_attn, unified_cand=cfg.model.unified_cand, **needs)):
-            R = b["ppo_ret"]
-            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=cfg.learner_bf16 and device.type == "cuda"):
-                logits, v, _phi, ex = fwd(b)
-            lp = F.log_softmax(logits.float(), -1); olp = old[j].to(device)
-            kl = (olp.exp() * (olp - lp)).nan_to_num(0.0, 0.0, 0.0).sum(-1).mean()
-            v = v.float()
-            if cfg.model.value_hl:
-                target_hl = hl_target(R, net.hl_edges, cfg.hl_sigma)
-                l_v = w_scalar * F.mse_loss(ex["v_scalar"].float(), R) + hl_coef_cur * (-(target_hl * F.log_softmax(ex["hl_logits"].float(), -1)).sum(-1).mean())
-            else:
-                l_v = F.mse_loss(v, R)
-            loss = cfg.vf_coef * l_v + cfg.ppg_beta_clone * kl
-            if "v_pub_hl_logits" in ex:
-                loss = loss + cfg.pub_val_hl_coef * public_hl_loss(ex["v_pub_hl_logits"], target_hl).mean()
-            if cfg.model.combat_aux:
-                am = b["aux_m"]; na = am.sum().clamp(min=1); ao = ex["aux"].float()
-                loss = loss + cfg.aux_coef * ((F.binary_cross_entropy_with_logits(ao[:, 0], b["aux_win"], reduction="none") * am).sum() / na
-                                              + cfg.aux_hp_w * (((ao[:, 1] - b["aux_hp"]) ** 2) * am).sum() / na)
-            if k_mb % acc_n == 0:
-                opt.zero_grad(set_to_none=True); g_size = min(acc_n, n_mb - k_mb)
-            (loss / g_size).backward(); k_mb += 1
-            if k_mb % acc_n == 0 or k_mb >= n_mb:
-                bad = guarded_step(net, opt, cfg.max_grad_norm, own_clip)
-                skipped += int(guarded_step.last_bad_host if guarded_step.last_bad_host is not None else bad.item())
-            with torch.no_grad():
-                sums += torch.stack([F.mse_loss(v, R), kl, loss.detach()]); cnt += 1
-    net.eval()
-    s = (sums / max(cnt, 1)).tolist()
-    return {"ppg_steps": n, "ppg_loss_v": round(s[0], 5), "ppg_kl": round(s[1], 6), "ppg_loss": round(s[2], 5), "ppg_skipped": skipped,
-            "ppg_seconds": round(time.time() - t0, 1)}
-
-
-def hl_consts(edges: torch.Tensor) -> tuple[float, float, float]:
-    """hl_target 要的三个主机常数 (下端, 上端, 桶宽)。edges 是建网时定好、训练中不变的缓冲（model.hl_edges）：
-    学习端开训前读一次（只在这里等一次显卡），之后每小批把它们传给 hl_target，不再每次 float(edges[…]) 同步（L1-a，2026-12-07）。"""
-    e = edges.detach().cpu()
-    return float(e[0]), float(e[-1]), float(e[1] - e[0])
-
-
-def hl_target(r: torch.Tensor, edges: torch.Tensor, sigma: float, consts: tuple[float, float, float] | None = None) -> torch.Tensor:
-    """HL-Gauss 软标签（决策记录 261）：以回报为中心、标准差 sigma × 桶宽的正态分布落在各桶里的概率，范围外的回报先截到两端，再按桶内总概率归一。
-    consts：hl_consts(edges) 的结果（主机上的 Python 数）；不给时照原来从 edges 现读（等显卡），数值完全相同。"""
-    lo, hi, width = consts if consts is not None else (float(edges[0]), float(edges[-1]), float(edges[1] - edges[0]))
-    s = sigma * width * 2 ** 0.5
-    cdf = torch.special.erf((edges[None, :] - r.clamp(lo, hi)[:, None]) / s)
-    p = cdf[:, 1:] - cdf[:, :-1]
-    return p / p.sum(-1, keepdim=True).clamp(min=1e-12)
 
 
 class _Releaser:
@@ -219,36 +119,6 @@ def _gc_watch(phase: str, info: dict) -> None:
 
 
 gc.callbacks.append(_gc_watch)
-
-
-def macro_diag(d: np.ndarray) -> dict:
-    """d：[遍数, 组, 列]。返回 {决策类型: {"pi": [...], "forced": [...]}}，战斗步记在 "COMBAT"（战斗定向探索改选的步在 forced 下），古神三选一记在 "ANCIENT"（不再算进 EVENT）。
-    每项 [步数, 比率均值, 裁剪比例, 有效样本比例, 比率 < 0.5 或 > 2 的比例, 第一遍平均对数概率, 正优势步对数概率的变化, 负优势步对数概率的变化,
-    正优势步里策略梯度真被截掉的比例, 负优势步里的这个比例]。裁剪比例只看比率出不出界；真被截掉要看优势的正负（第十一份外部评审，决策记录 204）：
-    正优势且比率 > 1 + ε、负优势且比率 < 1 − ε 时 min(r·A, clip(r)·A) 取到截断的一边，这一步没有梯度。
-    比率、裁剪、有效样本取第一遍（参数还接近更新前，比率就是 π/μ 的重要性权重）；有效样本比例 = (Σr)² / Σr² / 步数。
-    变化 = 最后一遍减第一遍的平均对数概率（两遍里参数都在动，看方向和大小：正优势的该升、负优势的该降）。"""
-    f, l = d[0], d[-1]
-    r4 = lambda x: None if x is None else round(float(x), 4)
-
-    def row(g: int) -> list | None:
-        n = f[g, 0]
-        if n < 1:
-            return None
-        dp = l[g, 6] / max(l[g, 7], 1) - f[g, 6] / f[g, 7] if f[g, 7] > 0 else None
-        dn = l[g, 8] / max(l[g, 9], 1) - f[g, 8] / f[g, 9] if f[g, 9] > 0 else None
-        return [int(n), r4(f[g, 1] / n), r4(f[g, 3] / n), r4(f[g, 1] ** 2 / max(f[g, 2], 1e-12) / n), r4(f[g, 4] / n), r4(f[g, 5] / n), r4(dp), r4(dn),
-                r4(f[g, 10] / f[g, 7]) if f[g, 7] > 0 else None, r4(f[g, 11] / f[g, 9]) if f[g, 9] > 0 else None]
-    out = {}
-    for k in range(DIAG_COMBAT // 2):
-        e = {lab: x for lab, x in (("pi", row(2 * k)), ("forced", row(2 * k + 1))) if x is not None}
-        if e:
-            out[DecisionKind(k).name if k in DecisionKind._value2member_map_ else str(k)] = e
-    if e := {lab: x for lab, x in (("pi", row(DIAG_ANCIENT)), ("forced", row(DIAG_ANCIENT + 1))) if x is not None}:
-        out["ANCIENT"] = e
-    if e := {lab: x for lab, x in (("pi", row(DIAG_COMBAT)), ("forced", row(DIAG_COMBAT_F))) if x is not None}:
-        out["COMBAT"] = e
-    return out
 
 
 def save_checkpoint(path: Path, net, opt, cfg, version: int, progress: float, total_steps: int, phi_steps: int = 0, vocab_n: int = 0,
@@ -363,157 +233,8 @@ def build_teacher(tb: dict, student_mcfg: ModelConfig, device) -> PolicyValueNet
     return teacher.to(device).eval()
 
 
-def chosen_cand_rows(cand_step: torch.Tensor, a: torch.Tensor, n_steps: int, cand_slot: torch.Tensor | None = None,
-                     width: int | None = None) -> torch.Tensor:
-    """每步所选动作 a 在候选行（cand_step / cand_slot 的行序）里的下标，没有这个候选时为 −1。
-    候选按步连续、步内序号 0..n−1（collate_ragged 的 step_c / loc_c），所以 = 本步第一行 + a：
-    与先铺 [步数, 宽度] 的行号表再按 a 取值相同，少一张整表的填充、写入与取值，也不同步主机。
-    动作去重（组批的 dedup 不是 "off"）时重复候选不在候选行里、步内序号不连续，要给 cand_slot 与 width：改用行号表。"""
-    if cand_slot is not None:
-        W = int(width) if width is not None else int(cand_slot.max().item()) + 1 if cand_slot.numel() else 1
-        tbl = torch.full((n_steps, max(W, 1)), -1, dtype=torch.long, device=a.device)
-        tbl = tbl.index_put((cand_step, cand_slot), torch.arange(cand_step.shape[0], device=a.device))
-        ok = (a >= 0) & (a < tbl.shape[1])
-        return torch.where(ok, tbl[torch.arange(n_steps, device=a.device), a.clamp(0, tbl.shape[1] - 1)], -1)
-    n_c = torch.zeros(n_steps, dtype=torch.long, device=a.device).index_add_(0, cand_step, torch.ones_like(cand_step))
-    first = torch.cumsum(n_c, 0) - n_c
-    return torch.where(a < n_c, first + a, -1)
-
-
-def _health_groups(net) -> dict[str, list[torch.nn.Parameter]]:
-    """训练健康统计（决策记录 220）的参数分组：编码器逐层、四个头、编号嵌入，其余合为一组。"""
-    g: dict[str, list] = {}
-    for name, p in net.named_parameters():
-        if name.startswith("encoder.layers."):
-            k = "L" + name.split(".")[2]
-        elif name.startswith("fut_"):       # 整局预生成内容的小网络（决策记录 259），看板看它有没有在学
-            k = "fut"
-        else:
-            k = next((h for h in ("cand_mlp_m", "cand_mlp", "value_mlp_m", "value_mlp", "value_hl_m", "value_hl", "value_aux", "id_emb", "aux_emb", "cand_id_emb")
-                      if name.startswith(h + ".")), "other")
-        g.setdefault(k, []).append(p)
-    return g
-
-
-@torch.no_grad()
-def future_label_stats(labels, mask, reduce):
-    # FP64 accumulation keeps small label spreads accurate across shards.
-    values = labels.double()
-    weights = mask.double()[:, None]
-    n = weights.sum()
-    mean = (values * weights).sum(0) / n.clamp_min(1)
-    m2 = ((values - mean).square() * weights).sum(0)
-    if reduce:
-        from torch import distributed as dist
-        local = torch.cat((n.view(1), mean, m2))
-        rows = local.new_zeros(dist.get_world_size(), local.numel())
-        rows[dist.get_rank()].copy_(local)
-        dist.all_reduce(rows)
-        n = rows[0, 0]
-        mean, m2 = rows[0, 1:].chunk(2)
-        for row in rows[1:]:
-            other_n = row[0]
-            other_mean, other_m2 = row[1:].chunk(2)
-            total = n + other_n
-            m2 = m2 + other_m2 + (other_mean - mean).square() * n * other_n / total.clamp_min(1)
-            mean = (mean * n + other_mean * other_n) / total.clamp_min(1)
-            n = total
-    return n.float(), (m2 / n.clamp_min(1)).clamp_min(0).sqrt().float().clamp_min(1e-3)
-
-
-@torch.no_grad()
-def update_future_scale(fh_sd, labels, mask, distributed):
-    count, sd = future_label_stats(labels, mask, distributed)
-    weight = 0.01 * (count > 16).float()
-    fh_sd.mul_(1.0 - weight).add_(weight * sd)
-    return count
-
-
 # F0-d 자리표시자(설계서 4.7절): 다시 대입되는 정수 전역은 쓰는 모듈(prep_worker.py)에만 둔다. 기준선 이름공간 호환용이고 읽는 곳이 없다.
 _pipe_seq = 0
-
-
-PHI_BINS = 20
-
-
-def phi_update(net, opt, items: list[dict], cfg, device):
-    """牌组打分头训练一步，返回 (对数几率, 标签, 损失, 是否跳过)。
-    cfg.phi_detach 为假时（原来的做法）：梯度经共享编码器回传，与 PPO 共用同一个 Adam，会改动策略与价值网络的表示，
-    也会动用 Adam 里 PPO 留下的一阶动量（约九成），相当于每次更新末尾多走一步。
-    为真时（决策记录 179）：编码器不求梯度，只更新打分头（opt 应为只含打分头参数的独立优化器），主干和主优化器都不动。"""
-    vb = collate_ragged(Ragged.concat([x["view"] for x in items])).to(device)
-    y = torch.tensor([x["y"] for x in items], dtype=torch.float32, device=device)
-    if cfg.phi_detach:
-        with torch.no_grad():
-            h = net._encode(vb)[2]
-        z = net.phi_mlp(h).squeeze(-1).float()
-        model = net.phi_mlp
-    else:
-        z = net.deck_score(vb).float()
-        model = net
-    l_phi = F.binary_cross_entropy_with_logits(z, y)
-    opt.zero_grad(set_to_none=True); (cfg.phi_coef * l_phi).backward()
-    bad = guarded_step(model, opt, cfg.max_grad_norm)
-    skip = int(guarded_step.last_bad_host if guarded_step.last_bad_host is not None else bad.item())
-    return z, y, l_phi, skip
-
-
-def surv_update(net, opt_surv, buf: deque, cfg, device, steps: int = 2, runs_per_step: int = 32) -> dict:
-    """V4-E 생존 곡선 보조 헤드 전용 업데이트(rank 0, g.detach() + 전용 AdamW).
-    완료된 정규 런 전체(1–3막, 전투+비전투 균등 추출)에서만 학습해 세그먼트·지연 선택 편향을 원천 제거한다."""
-    if len(buf) < 8:
-        return {}
-    n_runs = min(len(buf), runs_per_step)
-    ms_sum, fl_sum, total_n, skipped = 0.0, 0.0, 0, 0
-    was_fast = net.fast
-    net.fast = False
-    try:
-        for _ in range(steps):
-            pick = np.random.choice(len(buf), n_runs, replace=False)
-            items = [buf[j] for j in pick]
-            rag = Ragged.concat([x[0] for x in items])
-            vb = collate_ragged(rag).to(device)
-            sy = torch.tensor(np.concatenate([np.broadcast_to(x[1], (len(x[0]), SURV_MILESTONES)) for x in items]).copy(),
-                              dtype=torch.float32, device=device)
-            sc = torch.tensor(np.concatenate([np.full(len(x[0]), x[2], np.int64) for x in items]),
-                              dtype=torch.long, device=device)
-            with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=cfg.learner_bf16 and device.type == "cuda"):
-                g = net.forward_all(vb)[3]["g"]
-            so = net.surv_head(g.detach().float())
-            l_sb = F.binary_cross_entropy_with_logits(so[:, :SURV_MILESTONES], sy)
-            l_sc = F.cross_entropy(so[:, SURV_MILESTONES:], sc)
-            opt_surv.zero_grad(set_to_none=True)
-            (l_sb + l_sc).backward()
-            bad = guarded_step(net.surv_head, opt_surv, cfg.max_grad_norm)
-            skip = int(guarded_step.last_bad_host if guarded_step.last_bad_host is not None else bad.item())
-            skipped += skip
-            if not skip:
-                ms_sum += float(l_sb.detach())
-                fl_sum += float(l_sc.detach())
-                total_n += len(rag)
-    finally:
-        net.fast = was_fast
-    if total_n == 0:
-        return {}
-    ok = max(steps - skipped, 1)
-    return {"loss_surv_ms": ms_sum / ok, "loss_surv_floor": fl_sum / ok, "surv_n": total_n, "surv_buf": len(buf)}
-
-
-@torch.no_grad()
-def phi_holdout(net, items: list[dict], device) -> list[list]:
-    """新到的打分标签在进入训练之前的成绩，按幕：[样本数, 平方误差和, 实际成绩和, 实际成绩平方和, 打赢局的预测分档计数, 打输局的预测分档计数]。
-    看板合计多次更新后算区分能力（赢、输两组预测的 AUC）和误差比“只报这一幕平均成绩”降低多少；预测按 0.05 一档。"""
-    vb = collate_ragged(Ragged.concat([x["view"] for x in items])).to(device)
-    pred = torch.sigmoid(net.deck_score(vb).float()).cpu().numpy()
-    out = []
-    for a in range(3):
-        idx = [j for j, x in enumerate(items) if x["act"] == a]
-        y = np.array([items[j]["y"] for j in idx], np.float64); p = pred[idx].astype(np.float64)
-        bins = np.minimum((p * PHI_BINS).astype(int), PHI_BINS - 1)
-        win = y >= 1.0
-        out.append([len(idx), round(float(((p - y) ** 2).sum()), 4), round(float(y.sum()), 4), round(float((y ** 2).sum()), 4),
-                    np.bincount(bins[win], minlength=PHI_BINS).tolist(), np.bincount(bins[~win], minlength=PHI_BINS).tolist()])
-    return out
 
 
 def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):

@@ -6,8 +6,7 @@ import torch
 import torch.nn.functional as F
 from sts2env.protocol import DecisionKind
 
-# 1Z: DIAG_* 는 prep.py 로 옮겨 갈 이름이다. 전환 때 `from .prep import …` 로 바꾼다.
-from .train import DIAG_ANCIENT, DIAG_COMBAT, DIAG_COMBAT_F
+from .prep import DIAG_ANCIENT, DIAG_COMBAT, DIAG_COMBAT_F
 
 
 # 梯度分解（诊断）：主干 = 编码器与各类嵌入、汇总、绑定网络等策略和价值共用的部分；这些前缀是各个头与只进价值头的特权通道
