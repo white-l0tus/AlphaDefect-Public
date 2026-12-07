@@ -656,8 +656,8 @@ class TrainConfig:
             p.error("engine and env_backend disagree")
         if cfg.game_mode not in ("standard", "dread"):
             p.error("--game-mode must be standard or dread")
-        if cfg.game_mode == "dread" and cfg.env_backend != "csharp":
-            p.error("--game-mode dread requires --env-backend csharp (fool-envd rejects dread resets)")
+        if cfg.game_mode == "dread" and cfg.env_backend not in ("csharp", "rust"):
+            p.error("--game-mode dread requires --env-backend csharp or rust")
         if cfg.ddp_grad_dtype not in ("auto", "fp32", "bf16"):
             p.error("--ddp-grad-dtype must be auto, fp32 or bf16")
         if cfg.lr_decay_from and (cfg.lr_decay_until is None or cfg.lr_decay_until <= cfg.lr_decay_from):

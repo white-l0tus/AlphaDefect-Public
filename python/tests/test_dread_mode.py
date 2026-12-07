@@ -57,9 +57,7 @@ def test_config_game_mode_default_and_dread(tmp_path):
     assert TrainConfig.from_args(["--config", str(p)]).game_mode == "dread"
 
 
-@pytest.mark.parametrize("argv", [["--game-mode", "Dread"], ["--game-mode", "hard"],
-                                  ["--game-mode", "dread", "--env-backend", "rust"],
-                                  ["--game-mode", "dread", "--engine", "rust"]])
+@pytest.mark.parametrize("argv", [["--game-mode", "Dread"], ["--game-mode", "hard"]])
 def test_config_game_mode_rejected(argv):
     with pytest.raises(SystemExit):
         TrainConfig.from_args(argv)
@@ -166,8 +164,7 @@ def test_spec_game_mode():
     assert parse_spec({k: v for k, v in dread.as_dict().items() if v is not None}).fingerprint() == dread.fingerprint()
 
 
-@pytest.mark.parametrize("extra", [{"game_mode": "hard"}, {"game_mode": "dread", "backend": "rust-envd"},
-                                   {"game_mode": "dread", "backend": "rust-eval"}, {"game_mode": "dread", "ascension": 9}])
+@pytest.mark.parametrize("extra", [{"game_mode": "hard"}, {"game_mode": "dread", "ascension": 9}])
 def test_spec_game_mode_rejected(extra):
     with pytest.raises(SpecError):
         parse_spec({**RAW, **extra})
@@ -325,3 +322,10 @@ def test_prepared_checkpoint_resumes_with_optimizer_warmup(tmp_path):
     assert (rs.warmup_left, rs.version, rs.total_steps) == (150, 5200, 123)
     assert not opt.state and rs.blob.get("opt_sf") is None and rs.blob.get("muon") is None
     assert not rs.ema_loaded["sid_emb.weight"][list(_ids().values())].any()
+
+
+def test_dread_rust_backend_accepted():
+    cfg = TrainConfig.from_args(["--game-mode", "dread", "--env-backend", "rust"])
+    assert cfg.game_mode == "dread" and cfg.env_backend == "rust"
+    sp = parse_spec({**RAW, "game_mode": "dread", "backend": "rust-envd", "ascension": 10})
+    assert sp.game_mode == "dread" and sp.backend == "rust-envd"

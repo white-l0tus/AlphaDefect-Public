@@ -204,8 +204,8 @@ def parse_spec(raw: dict, source: str | None = None) -> ExperimentSpec:
         raise SpecError(f"{s.backend} 백엔드(PyDriver)의 arm은 {PY_ARMS}만 된다. 탐색 arm은 backend = \"rust-eval\"")
     if s.game_mode not in GAME_MODES:
         raise SpecError(f"game_mode는 {GAME_MODES} 중 하나")
-    if s.game_mode == "dread" and (s.backend != "csharp" or s.ascension != 10):
-        raise SpecError("game_mode = \"dread\"는 backend = \"csharp\", ascension = 10에서만 쓴다")
+    if s.game_mode == "dread" and (s.backend not in ("csharp", "rust-envd", "rust-eval") or s.ascension != 10):
+        raise SpecError("game_mode = \"dread\"는 ascension = 10에서만 쓴다")
     if s.rust is not None and s.backend != "rust-eval":
         raise SpecError("[rust]는 backend = \"rust-eval\"에서만 쓴다")
     if s.backend == "rust-eval":
