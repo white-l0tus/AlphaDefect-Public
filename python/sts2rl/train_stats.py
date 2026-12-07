@@ -95,6 +95,10 @@ def build_record(cfg, *,
     shaping·wp_coef 는 main() 의 클로저(호출 가능 객체)다. 뒤따르는 ppo_profile·parent_profile 은 main() 이 rec 에 덧붙인다."""
     def mean(xs, k):     # 缺这个字段的轨迹（如协同采集机还在跑旧代码）按 0 计，不让学习进程因此退出
         return round(float(np.mean([x.get(k, 0.0) for x in xs])), 4) if xs else None
+    # 어려운 사례 재시작 런(start_act ≠ 0이라 runs에는 없다)은 중간 시작 통계(mid_runs)에서도 빼고 따로 센다
+    hc_runs = [t for t in ended if t.get("hard_case")]
+    hc_fallback = sum(1 for t in ended if t.get("hc_fallback"))
+    mids = [t for t in mids if not t.get("hard_case")]
     run_floors = [t["floor"] for t in runs]
     boss_deck = [[[0, 0] for _ in range(len(DECK_BINS) + 1)] for _ in range(3)]
     for t in boss:
@@ -149,6 +153,9 @@ def build_record(cfg, *,
            # 中途开局：按开局的幕 {"1": [局数, 步数, 层数合计, 通关数], "2": [...]}
            **({"mid_runs": {str(a): [len(g), int(sum(t.get("run_len", t["len"]) for t in g)), int(sum(t["floor"] for t in g)), int(sum(t["win"] for t in g))]
                             for a in (1, 2) if (g := [t for t in mids if t["start_act"] == a])}} if mids else {}),
+           # hard-case 런: 끝난 수, 이긴 수, 재생 실패로 새 런이 된 수(대체 런은 정규 런 통계에 들어간다). 끄면 키가 없다
+           **({"hc_n": len(hc_runs), "hc_win": int(sum(t["win"] for t in hc_runs)), "hc_fallback": hc_fallback}
+              if cfg.hard_case_frac > 0 or hc_runs or hc_fallback else {}),
            "run_floor_mean": round(float(np.mean(run_floors)), 2) if runs else None,
            "run_floor_max": int(max(run_floors)) if runs else None,
            "run_reach_act2": round(float(np.mean([t["final_act"] >= 1 or t["win"] for t in runs])), 4) if runs else None,

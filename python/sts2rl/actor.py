@@ -70,7 +70,8 @@ class Trajectory:
                  "elite_fights", "elite_pots", "boss_pots", "ancient", "cards", "req", "cb_log", "forced", "anc", "seg0", "stage2",
                  "wp_last", "wp_shaped", "wp_rows", "wp_deck", "wp_up", "wp_key",
                  "pg_last", "pg_shaped", "bv_last", "bv_shaped", "pq_v", "pq_entry", "tape", "cx_key", "probe", "gid", "sig", "ms_full",
-                 "co_real", "cb_first", "co_pred", "seg_fill", "det", "srch_ctx", "srch_b3", "fight0", "nv")
+                 "co_real", "cb_first", "co_pred", "seg_fill", "det", "srch_ctx", "srch_b3", "fight0", "nv",
+                 "is_hard_case", "hc_fell_back")
 
     def __init__(self, mode: int, version: int, spec: dict):
         self.mode, self.version, self.spec = mode, version, spec
@@ -144,6 +145,20 @@ class Trajectory:
         self.cb_first = False     # 整局：下一次推理的这一帧是一场战斗的第一帧
         self.co_pred = None       # 整局：这场战斗够条件但真打了（或在完全真打的局里），开战时的预测，打完算校准残差
         self.seg_fill = 0         # 整局分段：这一段里跳过的战斗折合的步数（按这类战斗的平均步数补上，分段长度与原来一样）
+        self.is_hard_case = False   # 어려운 사례 재시작 런(hard_case.py): 정규 런 통계·생존 라벨·전투 연습 풀에서 뺀다
+        self.hc_fell_back = False   # 은행 재생을 요청했지만 엔진이 새 런으로 대체했다
+
+    @property
+    def start_act(self) -> int:
+        """중간 시작한 런의 시작 막 표지(0이면 1층부터). spec["start_act"]가 저장 위치다."""
+        return int(self.spec.get("start_act", 0))
+
+    @start_act.setter
+    def start_act(self, act: int) -> None:
+        if act:
+            self.spec["start_act"] = int(act)
+        else:
+            self.spec.pop("start_act", None)
 
 
 _STOP = None
@@ -379,11 +394,25 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
     # 训练加血（config.train_bonus_hp，铁甲战士决策记录第 24 条）：只加在训练采集的 reset 上（整局与战斗练习），评测等别处不带
     bonus_flags = {"bonus_hp": int(cfg.train_bonus_hp)} if cfg.train_bonus_hp else {}
     mode_flags = cfg.mode_flags()      # 게임 모드(공포 모드일 때만 값이 있다): 전체 런과 전투 연습의 모든 reset에 싣는다
+    # 어려운 사례 재시작(config.hard_case_frac): 전용 난수를 쓴다. 0이면 임포트도 난수 소비도 없다
+    hc_bank = hc_rng = None
+    hc_fallbacks = Counter()
+    if cfg.hard_case_frac > 0:
+        from . import hard_case
+        if cfg.env_backend != "rust":
+            raise ValueError("hard_case_frac > 0 은 env_backend=rust에서만 쓴다")
+        hc_rng = np.random.default_rng(cfg.seed * 1000 + rank + 3_000_017)
+        hc_bank = hard_case.HardCaseBank.for_config(cfg)
+        print(f"采集进程 {rank}：hard-case 은행 {len(hc_bank)}건, 비율 {cfg.hard_case_frac}", flush=True)
 
     def start(i: int):
         if i < n_run:
             spec = {"character": cfg.character, "ascension": 10, "seed": f"R{rank}_{int(rng.integers(1 << 40))}"}
-            if cfg.run_group > 1:       # 同一个种子连续发给 run_group 局（接着空出来的引擎），学习端按种子成组
+            hc = None       # (은행 항목, reseed_ooc 시드)
+            if hc_bank is not None and hc_rng.random() < cfg.hard_case_frac:
+                hc_bank.reload()
+                hc = hc_bank.sample(hc_rng)
+            if cfg.run_group > 1 and hc is None:       # 同一个种子连续发给 run_group 局（接着空出来的引擎），学习端按种子成组
                 if grp["left"] <= 0:
                     grp["seed"], grp["left"] = spec["seed"], cfg.run_group
                 spec["seed"] = grp["seed"]; spec["grp"] = cfg.run_group; grp["left"] -= 1
@@ -404,11 +433,18 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
                 pool = act_pools[a]
                 req["act_start"] = pool[int(rng.integers(len(pool)))]
                 spec["start_act"] = a
+            if hc is not None:      # 은행의 패배 런을 지도 결정까지 재생하고 숨은 정보만 다시 뽑는다. 재생에 실패하면 엔진이 fallback_seed로 새 런을 연다
+                entry, reseed = hc
+                req.update(seed=entry["seed"], replay=entry["actions"], reseed_ooc=int(reseed), fallback_seed=spec["seed"])
+                spec["seed"] = entry["seed"]
             trajs[i] = Trajectory(MODE_RUN, version, spec)
             trajs[i].req = req
+            if hc is not None:
+                trajs[i].start_act = int(entry["act"]) + 1     # 0이 아니어야 정규 런 통계·생존 라벨과 분리된다
+                trajs[i].is_hard_case = True
             if cfg.skip_easy and skip_rng.random() < cfg.skip_real_runs:
                 trajs[i].co_real = True; trajs[i].choices["SKIP_REAL_RUN"] += 1    # 完全真打的局：不跳过任何战斗（对照与校准）
-            if value_probe:
+            if value_probe and hc is None:
                 value_probe.begin(trajs[i])
             if cfg.run_replay_frac > 0 and "start_act" not in spec and tape_rng.random() < cfg.run_replay_frac:
                 trajs[i].tape = []
@@ -485,6 +521,12 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
             end(t, SimpleNamespace(victory=False, stuck=True, hp=hp, floor=t.floor, act=t.act))
             start(i)
             return
+        if t.is_hard_case and t.hp_start is None and not hard_case.replay_ok(o.extra):      # 첫 프레임: 새 런으로 대체됐으면 정규 런으로 센다
+            t.is_hard_case, t.hc_fell_back, t.start_act = False, True, 0
+            t.spec["seed"] = t.req["fallback_seed"]
+            hc_fallbacks["n"] += 1
+            if hc_fallbacks["n"] == 1 or hc_fallbacks["n"] % 100 == 0:
+                print(f"采集进程 {rank}：hard-case 재생 실패 {hc_fallbacks['n']}회(새 런으로 대체), 사유 {(o.extra or {}).get('hard_case')}", flush=True)
         if t.mode == MODE_RUN and o.extra and "combat" in o.extra:
             c = o.extra["combat"]
             t.room, t.cb_hp, t.cb_max = c["room"], o.hp, o.max_hp
@@ -516,13 +558,13 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
         if o.extra:
             if "snapshot" in o.extra:
                 t.snap, t.view, t.snap_n = o.extra["snapshot"], deck_view(o), len(t.obs)
-                if rng.random() < cfg.probe_prob:
+                if not t.is_hard_case and rng.random() < cfg.probe_prob:     # hard-case 런은 전투 연습 풀에 넣지 않는다(분포 왜곡)
                     pools.add_probe(o.act, t.snap, t.view)
             elif "combat" in o.extra and t.snap and len(t.obs) != t.snap_n + 1:
                 # 快照只在选路线时导出：选路之后先经过事件（问号房里的事件开战、事件里回血或加最大生命等）才开打的战斗，
                 # 快照已经不是开战时的状态，不进练习池（第十三份外部评审，决策记录 206）；只收选路之后紧接着开打的
                 t.choices["SNAP_STALE"] += 1
-            elif "combat" in o.extra and t.snap:
+            elif "combat" in o.extra and t.snap and not t.is_hard_case:
                 # 同一幕已经打过一个 Boss：这是 A10 最后一幕的第二个 Boss，带着第一场打完后的血量
                 c = o.extra["combat"]
                 second = c["room"] == "Boss" and any(b[0].startswith(f"{c['act']}:") for b in t.bosses)
@@ -1019,7 +1061,8 @@ def _steps(t: Trajectory, boot: float, after=None) -> dict:
 
 def send_segment(t: Trajectory, boot: float, out_queue, rank: int, after=None) -> None:
     """整局中途送出一段（run_segment_steps）：只有逐步数据，不计入对局统计；结局和整局统计随最后一段送。after 为这一段之后的选路线帧。"""
-    _put(out_queue, ("traj", rank, {**_steps(t, boot, after), "segment": True, "version": t.version}))
+    _put(out_queue, ("traj", rank, {**_steps(t, boot, after), "segment": True, "version": t.version,
+                                    **({"start_act": t.start_act, "hard_case": True} if t.is_hard_case else {})}))
     if t.probe:
         t.probe["segments"].append({"start": t.seg0, "end": len(t.obs), "boot": float(boot), "terminal": False})
     t.seg0 = len(t.obs)
@@ -1077,5 +1120,7 @@ def _finish(cfg, t: Trajectory, final, out_queue, rank: int) -> bool:
         # 死因：输掉的局死在哪场战斗（键同评测的 deaths；死在战斗之外记“非战斗”，打赢或卡住为 None）；打过的 Boss 及胜负
         "death": None if win or final.stuck or t.mode != MODE_RUN else (t.cb_key if t.cb_key and t.cb_floor == final.floor else "非战斗"),
         "bosses": t.bosses,
+        # 어려운 사례 재시작: 해당 런(또는 새 런으로 대체된 런)에만 키를 붙인다
+        **({"hard_case": True} if t.is_hard_case else {}), **({"hc_fallback": True} if t.hc_fell_back else {}),
     }))
     return win
