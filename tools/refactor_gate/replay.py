@@ -279,6 +279,20 @@ class Ownership:
                 "stepped_digest": digest([o["stepped"] for o in opts])}
 
 
+def _no_scan_under_capture() -> None:
+    """The F3 capture (Ownership) holds a strong reference to every optimizer main() builds, including the plain Adam that
+    SF-Adam replaces and main() drops. optim_setup.verify_ownership(scan=True) rightly reports that live leftover as an optimizer
+    outside the table, so under capture only the start check runs with scan=False (all other start-check rules still apply).
+    The scan itself runs in every non-capture case (DDP devices, F4, F5) and in tests/test_optim_ownership.py.
+    Must run before sts2rl.train is imported (train binds verify_ownership by name). No-op on trees without optim_setup."""
+    try:
+        import sts2rl.optim_setup as OS
+    except ImportError:
+        return
+    real = OS.verify_ownership
+    OS.verify_ownership = lambda *a, **k: real(*a, **{**k, "scan": False})
+
+
 def _child(argv: list[str], items: str, teacher: str | None, ownership: str | None) -> int:
     """Inside the timeout-wrapped child: patch run_actor, then the production CLI entry point."""
     os.environ["REFACTOR_GATE_ITEMS"] = items
@@ -289,6 +303,7 @@ def _child(argv: list[str], items: str, teacher: str | None, ownership: str | No
     own = None
     if ownership:
         own = Ownership(); own.install()
+        _no_scan_under_capture()
     import sts2rl.train as T
     from refactor_gate import replay as R      # module-qualified so spawn children unpickle it by reference
     T.run_actor = R.fixture_actor
