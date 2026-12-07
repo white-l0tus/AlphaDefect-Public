@@ -1,0 +1,72 @@
+"""PPO 미니배치 도우미: HL-Gauss 타깃, 후보 행 색인, 미래 판독 표준편차. train.py 에서 옮긴 함수(본문 불변)."""
+from __future__ import annotations
+
+import torch
+
+
+def hl_consts(edges: torch.Tensor) -> tuple[float, float, float]:
+    """hl_target 要的三个主机常数 (下端, 上端, 桶宽)。edges 是建网时定好、训练中不变的缓冲（model.hl_edges）：
+    学习端开训前读一次（只在这里等一次显卡），之后每小批把它们传给 hl_target，不再每次 float(edges[…]) 同步（L1-a，2026-12-07）。"""
+    e = edges.detach().cpu()
+    return float(e[0]), float(e[-1]), float(e[1] - e[0])
+
+
+def hl_target(r: torch.Tensor, edges: torch.Tensor, sigma: float, consts: tuple[float, float, float] | None = None) -> torch.Tensor:
+    """HL-Gauss 软标签（决策记录 261）：以回报为中心、标准差 sigma × 桶宽的正态分布落在各桶里的概率，范围外的回报先截到两端，再按桶内总概率归一。
+    consts：hl_consts(edges) 的结果（主机上的 Python 数）；不给时照原来从 edges 现读（等显卡），数值完全相同。"""
+    lo, hi, width = consts if consts is not None else (float(edges[0]), float(edges[-1]), float(edges[1] - edges[0]))
+    s = sigma * width * 2 ** 0.5
+    cdf = torch.special.erf((edges[None, :] - r.clamp(lo, hi)[:, None]) / s)
+    p = cdf[:, 1:] - cdf[:, :-1]
+    return p / p.sum(-1, keepdim=True).clamp(min=1e-12)
+
+
+def chosen_cand_rows(cand_step: torch.Tensor, a: torch.Tensor, n_steps: int, cand_slot: torch.Tensor | None = None,
+                     width: int | None = None) -> torch.Tensor:
+    """每步所选动作 a 在候选行（cand_step / cand_slot 的行序）里的下标，没有这个候选时为 −1。
+    候选按步连续、步内序号 0..n−1（collate_ragged 的 step_c / loc_c），所以 = 本步第一行 + a：
+    与先铺 [步数, 宽度] 的行号表再按 a 取值相同，少一张整表的填充、写入与取值，也不同步主机。
+    动作去重（组批的 dedup 不是 "off"）时重复候选不在候选行里、步内序号不连续，要给 cand_slot 与 width：改用行号表。"""
+    if cand_slot is not None:
+        W = int(width) if width is not None else int(cand_slot.max().item()) + 1 if cand_slot.numel() else 1
+        tbl = torch.full((n_steps, max(W, 1)), -1, dtype=torch.long, device=a.device)
+        tbl = tbl.index_put((cand_step, cand_slot), torch.arange(cand_step.shape[0], device=a.device))
+        ok = (a >= 0) & (a < tbl.shape[1])
+        return torch.where(ok, tbl[torch.arange(n_steps, device=a.device), a.clamp(0, tbl.shape[1] - 1)], -1)
+    n_c = torch.zeros(n_steps, dtype=torch.long, device=a.device).index_add_(0, cand_step, torch.ones_like(cand_step))
+    first = torch.cumsum(n_c, 0) - n_c
+    return torch.where(a < n_c, first + a, -1)
+
+
+@torch.no_grad()
+def future_label_stats(labels, mask, reduce):
+    # FP64 accumulation keeps small label spreads accurate across shards.
+    values = labels.double()
+    weights = mask.double()[:, None]
+    n = weights.sum()
+    mean = (values * weights).sum(0) / n.clamp_min(1)
+    m2 = ((values - mean).square() * weights).sum(0)
+    if reduce:
+        from torch import distributed as dist
+        local = torch.cat((n.view(1), mean, m2))
+        rows = local.new_zeros(dist.get_world_size(), local.numel())
+        rows[dist.get_rank()].copy_(local)
+        dist.all_reduce(rows)
+        n = rows[0, 0]
+        mean, m2 = rows[0, 1:].chunk(2)
+        for row in rows[1:]:
+            other_n = row[0]
+            other_mean, other_m2 = row[1:].chunk(2)
+            total = n + other_n
+            m2 = m2 + other_m2 + (other_mean - mean).square() * n * other_n / total.clamp_min(1)
+            mean = (mean * n + other_mean * other_n) / total.clamp_min(1)
+            n = total
+    return n.float(), (m2 / n.clamp_min(1)).clamp_min(0).sqrt().float().clamp_min(1e-3)
+
+
+@torch.no_grad()
+def update_future_scale(fh_sd, labels, mask, distributed):
+    count, sd = future_label_stats(labels, mask, distributed)
+    weight = 0.01 * (count > 16).float()
+    fh_sd.mul_(1.0 - weight).add_(weight * sd)
+    return count
