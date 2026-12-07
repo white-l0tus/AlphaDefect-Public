@@ -437,7 +437,7 @@ def batch_to(k: str, v, conv, kind=np.ndarray):
     其余（整数、字符串、None 等）原样。"""
     if isinstance(v, kind):
         t = conv(v)
-        if k in ("width_ref", "dense_width_ref", "pk_max_ref", "upk_max_ref", "b_ref", "w_ref", "mem_width_ref") and torch.is_tensor(t):
+        if k in ("width_ref", "pk_max_ref", "upk_max_ref", "b_ref", "w_ref", "mem_width_ref") and torch.is_tensor(t):
             # Equal sizes in the first batch need not stay equal in the next.
             torch._dynamo.maybe_mark_dynamic(t, 0)
         return t
