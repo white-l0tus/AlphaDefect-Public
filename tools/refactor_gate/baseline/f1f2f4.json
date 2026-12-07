@@ -1,0 +1,798 @@
+{
+ "host": {
+  "cpu": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+  "vendor": "GenuineIntel",
+  "family": "6",
+  "model": "79",
+  "isa": "AVX2",
+  "torch": "2.15.0+cpu",
+  "numpy": "2.5.5",
+  "python": "3.12.3",
+  "env": {},
+  "key": "dabb1a90cb9ea1cd"
+ },
+ "items_content_digest": "78f8943906f831b3b7a92f8d93f44fc9b1749bf2f02cd279bc39abbd046f8e54",
+ "batch_steps": 256,
+ "versions": 3,
+ "reps": 2,
+ "seconds": 617.9,
+ "cases": {
+  "V-A|cpu": {
+   "reps": 2,
+   "ok": true,
+   "seconds": [
+    33.1,
+    25.1
+   ],
+   "ckpt_content": "5c9225e95120b9fb0e2497aa777fdeda4160dbd1f533e9757c9de486e353013d",
+   "ckpt_file_sha256": "167d388640fb78e4a8cc38c81116bff179364dae3b323211fff9b34e947bf4ea",
+   "log": "57df30ac294c07822ef04fe34b2ab939573948b49fe68425af08c48d70f0cf7f",
+   "log_lines": 3,
+   "version": 3,
+   "total_steps": 865,
+   "log_line_digests": [
+    "9134a5aa74fdce21",
+    "0ed69d68c560c2f0",
+    "6a551c8aead8dade"
+   ],
+   "log_dropped_keys": [
+    "parent_profile",
+    "ppo_profile",
+    "rank_lag",
+    "sps",
+    "t_collect",
+    "t_learn",
+    "t_mb_wait",
+    "t_ppo",
+    "t_prep",
+    "time"
+   ],
+   "identical_ckpt": true,
+   "identical_file": true,
+   "identical_log": true,
+   "identical": true
+  },
+  "V-A|cpu,cpu": {
+   "reps": 2,
+   "ok": true,
+   "seconds": [
+    36.4,
+    27.4
+   ],
+   "ckpt_content": "fe270f2d154be83749379b0052f980051ea69bef00ea9778c8cb3aa9e081bb39",
+   "ckpt_file_sha256": "14b13d9db77be70c65b3d77dc5e23a9e6c8f2b79d2141d69aa1bb63307c58e22",
+   "log": "bb2e2e31d4a2b93d9ec3844a0cad2e869945e7c710f9d82b265f625f9c8055cb",
+   "log_lines": 3,
+   "version": 3,
+   "total_steps": 865,
+   "log_line_digests": [
+    "e814e10660e58ccf",
+    "db9995f97ab827c0",
+    "10f4047a6614ae95"
+   ],
+   "log_dropped_keys": [
+    "parent_profile",
+    "ppo_profile",
+    "rank_lag",
+    "sps",
+    "t_collect",
+    "t_learn",
+    "t_mb_wait",
+    "t_ppo",
+    "t_prep",
+    "time"
+   ],
+   "identical_ckpt": true,
+   "identical_file": true,
+   "identical_log": true,
+   "identical": true
+  },
+  "V-A|cpu,cpu,cpu": {
+   "reps": 2,
+   "ok": true,
+   "seconds": [
+    33.4,
+    35.4
+   ],
+   "ckpt_content": "f3ce096a34387485c226fef8e76a7f5bf7f0156144031d124c2d1e6997c8c8f3",
+   "ckpt_file_sha256": "e4787f80aa9f5160e5114be04dd0a71873369ce2e00712b402d6f1ee0d7835bf",
+   "log": "0a95d48841de973f7ad4e0eab4472b1456eb812bc5061e42f583431dfdd95902",
+   "log_lines": 3,
+   "version": 3,
+   "total_steps": 865,
+   "log_line_digests": [
+    "1a7f3d3d19facbb4",
+    "db9995f97ab827c0",
+    "6a551c8aead8dade"
+   ],
+   "log_dropped_keys": [
+    "parent_profile",
+    "ppo_profile",
+    "rank_lag",
+    "sps",
+    "t_collect",
+    "t_learn",
+    "t_mb_wait",
+    "t_ppo",
+    "t_prep",
+    "time"
+   ],
+   "identical_ckpt": true,
+   "identical_file": true,
+   "identical_log": true,
+   "identical": true
+  },
+  "V-B|cpu": {
+   "reps": 2,
+   "ok": true,
+   "seconds": [
+    13.7,
+    14.1
+   ],
+   "ckpt_content": "2222f917cc9e3826faa6069e0e2570e493b50a3040ea82a284db06583a281873",
+   "ckpt_file_sha256": "2a0f776f716d1050c38c0fe490f98cb0a39b08cef0d743a528c7eb9830ad3ce5",
+   "log": "fe735d1065f97e9115f06e2c7856f21dcdb39b34335d4704db8dfec349cd8c98",
+   "log_lines": 3,
+   "version": 3,
+   "total_steps": 865,
+   "log_line_digests": [
+    "528d1fdd1e3afdd3",
+    "344cced7df83b8c7",
+    "bad86590aab7c58d"
+   ],
+   "log_dropped_keys": [
+    "parent_profile",
+    "ppo_profile",
+    "rank_lag",
+    "sps",
+    "t_collect",
+    "t_learn",
+    "t_mb_wait",
+    "t_ppo",
+    "t_prep",
+    "time"
+   ],
+   "identical_ckpt": true,
+   "identical_file": true,
+   "identical_log": true,
+   "identical": true
+  },
+  "V-B|cpu,cpu": {
+   "reps": 2,
+   "ok": true,
+   "seconds": [
+    17.8,
+    17.3
+   ],
+   "ckpt_content": "bdc43ab94759d50cf76aec99d01f9a94de5b5315bf9221e62b2beb2e06337cb8",
+   "ckpt_file_sha256": "01bc5f7654082f2585aa245fbb37d4f1fa2397d47208abfcb8a82f713d5e1214",
+   "log": "fe735d1065f97e9115f06e2c7856f21dcdb39b34335d4704db8dfec349cd8c98",
+   "log_lines": 3,
+   "version": 3,
+   "total_steps": 865,
+   "log_line_digests": [
+    "528d1fdd1e3afdd3",
+    "344cced7df83b8c7",
+    "bad86590aab7c58d"
+   ],
+   "log_dropped_keys": [
+    "parent_profile",
+    "ppo_profile",
+    "rank_lag",
+    "sps",
+    "t_collect",
+    "t_learn",
+    "t_mb_wait",
+    "t_ppo",
+    "t_prep",
+    "time"
+   ],
+   "identical_ckpt": true,
+   "identical_file": true,
+   "identical_log": true,
+   "identical": true
+  },
+  "V-B|cpu,cpu,cpu": {
+   "reps": 2,
+   "ok": true,
+   "seconds": [
+    16.7,
+    16.9
+   ],
+   "ckpt_content": "1fc2739b3f64b7dddec5dc25e6b9a8ad0395efff3617f3a38e3931bfdacdd58d",
+   "ckpt_file_sha256": "addf3b89711874d53a4704a1498fa18b6461e41d21c03f7efc044cbee2df1edc",
+   "log": "fe735d1065f97e9115f06e2c7856f21dcdb39b34335d4704db8dfec349cd8c98",
+   "log_lines": 3,
+   "version": 3,
+   "total_steps": 865,
+   "log_line_digests": [
+    "528d1fdd1e3afdd3",
+    "344cced7df83b8c7",
+    "bad86590aab7c58d"
+   ],
+   "log_dropped_keys": [
+    "parent_profile",
+    "ppo_profile",
+    "rank_lag",
+    "sps",
+    "t_collect",
+    "t_learn",
+    "t_mb_wait",
+    "t_ppo",
+    "t_prep",
+    "time"
+   ],
+   "identical_ckpt": true,
+   "identical_file": true,
+   "identical_log": true,
+   "identical": true
+  },
+  "V-C|cpu": {
+   "reps": 2,
+   "ok": true,
+   "seconds": [
+    24.6,
+    23.7
+   ],
+   "ckpt_content": "ac0accf8bdeca0b0f8dbeade24f5dca57a10c8c59d4fe3fd504d4fc3d4086d1b",
+   "ckpt_file_sha256": "57c24d9ed57743316a833bed9b369cf29c622ee175b1fe9b3949477163c48568",
+   "log": "697e94fbd5093401843bf6d85c5795dfb60e91b5b3464b19621b2c7f84bf40ab",
+   "log_lines": 3,
+   "version": 3,
+   "total_steps": 865,
+   "log_line_digests": [
+    "7056cf99a383cd77",
+    "f852d898cc415762",
+    "0cb80eaef1edc6a5"
+   ],
+   "log_dropped_keys": [
+    "parent_profile",
+    "ppo_profile",
+    "rank_lag",
+    "sps",
+    "t_collect",
+    "t_learn",
+    "t_mb_wait",
+    "t_ppo",
+    "t_prep",
+    "time"
+   ],
+   "identical_ckpt": true,
+   "identical_file": true,
+   "identical_log": true,
+   "identical": true
+  },
+  "V-C|cpu,cpu": {
+   "reps": 2,
+   "ok": true,
+   "seconds": [
+    27.1,
+    36.0
+   ],
+   "ckpt_content": "7fe0d031987d208f721dfd61ea0c0e55ab134b2ca15062fb79b8c4e67485736f",
+   "ckpt_file_sha256": "dc347dddb36049e6d196dbca04fba06ec10f039f6082161210e2afc669fe458d",
+   "log": "e60e7326937b0bc1d6e384d07fb1ac0569fde0ab05d7069571fb90a4dc890476",
+   "log_lines": 3,
+   "version": 3,
+   "total_steps": 865,
+   "log_line_digests": [
+    "e86f4787292ffef1",
+    "f852d898cc415762",
+    "0cb80eaef1edc6a5"
+   ],
+   "log_dropped_keys": [
+    "parent_profile",
+    "ppo_profile",
+    "rank_lag",
+    "sps",
+    "t_collect",
+    "t_learn",
+    "t_mb_wait",
+    "t_ppo",
+    "t_prep",
+    "time"
+   ],
+   "identical_ckpt": true,
+   "identical_file": true,
+   "identical_log": true,
+   "identical": true
+  },
+  "V-C|cpu,cpu,cpu": {
+   "reps": 2,
+   "ok": true,
+   "seconds": [
+    34.7,
+    38.8
+   ],
+   "ckpt_content": "78c0dfce0830b48f5c7999d7df36be6ff052d3c0f741207d35ad375d046befea",
+   "ckpt_file_sha256": "e03ff58cfb27abb1e6b7c0185b7bc71064bf1a75159d0ae99031761bec6074e5",
+   "log": "efb49e7788f978cee7bf894dd979e2817145adf1ce618b19afd0975566a4f416",
+   "log_lines": 3,
+   "version": 3,
+   "total_steps": 865,
+   "log_line_digests": [
+    "e979f02fa4042253",
+    "5fe6987373aa3a21",
+    "de02659a8e26eb83"
+   ],
+   "log_dropped_keys": [
+    "parent_profile",
+    "ppo_profile",
+    "rank_lag",
+    "sps",
+    "t_collect",
+    "t_learn",
+    "t_mb_wait",
+    "t_ppo",
+    "t_prep",
+    "time"
+   ],
+   "identical_ckpt": true,
+   "identical_file": true,
+   "identical_log": true,
+   "identical": true
+  },
+  "V-D|cpu": {
+   "reps": 2,
+   "ok": true,
+   "seconds": [
+    34.1,
+    29.1
+   ],
+   "ckpt_content": "1d83f83ade60505769ab8ea9ce8ac32336f506faa33e7cc66c165f143f306262",
+   "ckpt_file_sha256": "346a335919d56d146804553ae3a5c4aeea51a51dc8ef00a75ba33b99430c31ac",
+   "log": "7b11bfa398cbcb1adc27daa9076710dfd18d197c7bf3e876d27706e75969c713",
+   "log_lines": 3,
+   "version": 3,
+   "total_steps": 865,
+   "log_line_digests": [
+    "924e887f6a6509d4",
+    "fcd6464f27366914",
+    "8ed13194c432ad54"
+   ],
+   "log_dropped_keys": [
+    "parent_profile",
+    "ppo_profile",
+    "prep_profile",
+    "rank_lag",
+    "sps",
+    "t_collect",
+    "t_learn",
+    "t_mb_wait",
+    "t_ppo",
+    "t_prep",
+    "t_prep_wait",
+    "t_publish",
+    "t_side_sync",
+    "time"
+   ],
+   "identical_ckpt": true,
+   "identical_file": true,
+   "identical_log": true,
+   "identical": true
+  },
+  "V-D|cpu,cpu": {
+   "reps": 2,
+   "ok": true,
+   "seconds": [
+    33.9,
+    44.0
+   ],
+   "ckpt_content": "2978b7419e869caf4af522744b1f9d789f05e38f581daee8231e0101102be0f3",
+   "ckpt_file_sha256": "e0a95e0cc2e85693b7b56529d4d8efbc4a9035709c872d8a0c93e1764015dab6",
+   "log": "819ead7502fa046c315fc6f905856c364fe334ad3d9c0a697acc7f67974db994",
+   "log_lines": 3,
+   "version": 3,
+   "total_steps": 865,
+   "log_line_digests": [
+    "924e887f6a6509d4",
+    "b34d1548332b1a6f",
+    "fbf3a67416016aed"
+   ],
+   "log_dropped_keys": [
+    "parent_profile",
+    "ppo_profile",
+    "prep_profile",
+    "rank_lag",
+    "sps",
+    "t_collect",
+    "t_learn",
+    "t_mb_wait",
+    "t_ppo",
+    "t_prep",
+    "t_prep_wait",
+    "t_publish",
+    "t_side_sync",
+    "time"
+   ],
+   "identical_ckpt": true,
+   "identical_file": true,
+   "identical_log": true,
+   "identical": true
+  },
+  "V-D|cpu,cpu,cpu": {
+   "reps": 2,
+   "ok": true,
+   "seconds": [
+    45.6,
+    39.8
+   ],
+   "ckpt_content": "b69a717e285b40a2d1a92320a805f7837378eb1fc934342df90a9b2ad7ca3a2e",
+   "ckpt_file_sha256": "69b219c5cb2bd3e7647849b47b96e3a4fd65f8da1f8fd16f8e971a2eb53d31d0",
+   "log": "60db911a85f89c5f72f8a22d0309faa06631ea9c767adb6c68076701c143af3c",
+   "log_lines": 3,
+   "version": 3,
+   "total_steps": 865,
+   "log_line_digests": [
+    "1609453d9bb7f2da",
+    "b8569dbd88b41730",
+    "04263f9900e57746"
+   ],
+   "log_dropped_keys": [
+    "parent_profile",
+    "ppo_profile",
+    "prep_profile",
+    "rank_lag",
+    "sps",
+    "t_collect",
+    "t_learn",
+    "t_mb_wait",
+    "t_ppo",
+    "t_prep",
+    "t_prep_wait",
+    "t_publish",
+    "t_side_sync",
+    "time"
+   ],
+   "identical_ckpt": true,
+   "identical_file": true,
+   "identical_log": true,
+   "identical": true
+  },
+  "V-E|cpu": {
+   "reps": 2,
+   "ok": true,
+   "seconds": [
+    36.8,
+    32.7
+   ],
+   "ckpt_content": "bc72746d2c0b7cd9cbd2e38cf714025337abc93c9518041921d3440233d9c871",
+   "ckpt_file_sha256": "ce97fa663a8c97fd3974d5f2cf34a96c601819d63ce124d22fb13906e13689e3",
+   "log": "2937245e2c81600797c3596ecff8c44a94236c576fa7214ff92392ab074b468f",
+   "log_lines": 3,
+   "version": 3,
+   "total_steps": 865,
+   "log_line_digests": [
+    "41629bc12023e21f",
+    "4c0a56b2c828a7d4",
+    "b0cf7bbbc3d30410"
+   ],
+   "log_dropped_keys": [
+    "parent_profile",
+    "ppo_profile",
+    "rank_lag",
+    "sps",
+    "t_collect",
+    "t_learn",
+    "t_mb_wait",
+    "t_ppo",
+    "t_prep",
+    "time"
+   ],
+   "identical_ckpt": true,
+   "identical_file": true,
+   "identical_log": true,
+   "identical": true
+  },
+  "V-E|cpu,cpu": {
+   "reps": 2,
+   "ok": true,
+   "seconds": [
+    39.5,
+    46.2
+   ],
+   "ckpt_content": "64f9eb16da8cbc64b7fe68d0efba4ebcf102a04ee299cb53828f70ea9889844a",
+   "ckpt_file_sha256": "c43020db9a957c0a57f4c7d816802faf84feab1907543b873695b3c3ef07ebb1",
+   "log": "8a53aca02272679cd0026bb86c4180c85d12f0b13a6924eb9059a5fe448405df",
+   "log_lines": 3,
+   "version": 3,
+   "total_steps": 865,
+   "log_line_digests": [
+    "3b84ba1b2520300d",
+    "3ad98d4cdb87f7c2",
+    "b0cf7bbbc3d30410"
+   ],
+   "log_dropped_keys": [
+    "parent_profile",
+    "ppo_profile",
+    "rank_lag",
+    "sps",
+    "t_collect",
+    "t_learn",
+    "t_mb_wait",
+    "t_ppo",
+    "t_prep",
+    "time"
+   ],
+   "identical_ckpt": true,
+   "identical_file": true,
+   "identical_log": true,
+   "identical": true
+  },
+  "V-E|cpu,cpu,cpu": {
+   "reps": 2,
+   "ok": true,
+   "seconds": [
+    46.2,
+    42.3
+   ],
+   "ckpt_content": "2e662e42d726160adcae9e541e1d30c98b804d5634a071cb83d17f4e7a858016",
+   "ckpt_file_sha256": "3418f9230af0f74b2f61d20f82258e0cc3c5a5af0d82f4fd8b1bbe7d88ceaf3e",
+   "log": "cf9574e50592705ffd1460b819ac04f15f4b729611978d05b9305e19955abbea",
+   "log_lines": 3,
+   "version": 3,
+   "total_steps": 865,
+   "log_line_digests": [
+    "e187fda9d63abdbd",
+    "3ad98d4cdb87f7c2",
+    "9a420e917d4e7e83"
+   ],
+   "log_dropped_keys": [
+    "parent_profile",
+    "ppo_profile",
+    "rank_lag",
+    "sps",
+    "t_collect",
+    "t_learn",
+    "t_mb_wait",
+    "t_ppo",
+    "t_prep",
+    "time"
+   ],
+   "identical_ckpt": true,
+   "identical_file": true,
+   "identical_log": true,
+   "identical": true
+  },
+  "V-F|cpu": {
+   "reps": 2,
+   "ok": true,
+   "seconds": [
+    36.0,
+    33.8
+   ],
+   "ckpt_content": "b7f386b835f975e167074e0ebeaeb4546f081a4f5f4eb41ac732a6fb52e39e9a",
+   "ckpt_file_sha256": "1f96c9a36725757dcf83a2b808fd10af55cef5bd051c1fd901ab2767a7fa5f22",
+   "log": "570ab1c6240f7be4153ccceb5fab2c89f5ca590bbdb336518b74a6aa7d1884d0",
+   "log_lines": 3,
+   "version": 3,
+   "total_steps": 865,
+   "log_line_digests": [
+    "b9843620138cf28a",
+    "5aecd13352997a40",
+    "c435290b441f629d"
+   ],
+   "log_dropped_keys": [
+    "parent_profile",
+    "ppg_seconds",
+    "ppo_profile",
+    "rank_lag",
+    "sps",
+    "t_collect",
+    "t_learn",
+    "t_mb_wait",
+    "t_ppo",
+    "t_prep",
+    "time"
+   ],
+   "identical_ckpt": true,
+   "identical_file": true,
+   "identical_log": true,
+   "identical": true
+  },
+  "V-F|cpu,cpu": {
+   "reps": 2,
+   "ok": true,
+   "seconds": [
+    38.8,
+    42.4
+   ],
+   "ckpt_content": "9bb9bfb849a2083f174ede57ba0db2309fa1855a15f1cf9c0875534095b72c8d",
+   "ckpt_file_sha256": "6741a8307d345077c244c8403f40e82bf809ab1bb439350a866be18e2f2dfd96",
+   "log": "504ce394b584f6aeb40a0f0b1eb185051c14b1281f89ff42a7a3305573ca75f4",
+   "log_lines": 3,
+   "version": 3,
+   "total_steps": 865,
+   "log_line_digests": [
+    "5fb1454671d3ba0c",
+    "e59582fdb19d95c0",
+    "353f9bf42bebdd67"
+   ],
+   "log_dropped_keys": [
+    "parent_profile",
+    "ppg_seconds",
+    "ppo_profile",
+    "rank_lag",
+    "sps",
+    "t_collect",
+    "t_learn",
+    "t_mb_wait",
+    "t_ppo",
+    "t_prep",
+    "time"
+   ],
+   "identical_ckpt": true,
+   "identical_file": true,
+   "identical_log": true,
+   "identical": true
+  },
+  "V-F|cpu,cpu,cpu": {
+   "reps": 2,
+   "ok": true,
+   "seconds": [
+    41.7,
+    37.5
+   ],
+   "ckpt_content": "c7aa54ae2c7880e90f7da97f57862fdfc97a050b598fd0aba7c6dfb273bb09b4",
+   "ckpt_file_sha256": "3485a912edc2aa8d49de36508f355e5d93a12a944abc9fcb16dced55e1b4255e",
+   "log": "00843098ae06a79fee1556eab61db67593a6b5c94eb4617301553ea42b510aee",
+   "log_lines": 3,
+   "version": 3,
+   "total_steps": 865,
+   "log_line_digests": [
+    "5f3ca46bd418c23f",
+    "f7bb8bdab9db711d",
+    "353f9bf42bebdd67"
+   ],
+   "log_dropped_keys": [
+    "parent_profile",
+    "ppg_seconds",
+    "ppo_profile",
+    "rank_lag",
+    "sps",
+    "t_collect",
+    "t_learn",
+    "t_mb_wait",
+    "t_ppo",
+    "t_prep",
+    "time"
+   ],
+   "identical_ckpt": true,
+   "identical_file": true,
+   "identical_log": true,
+   "identical": true
+  }
+ },
+ "variants": {
+  "V-A": {
+   "doc": "FOOL prod switches as-is (Muon + schedule-free Adam/Muon, EMA, HL value head, combat aux, future head, run segments)",
+   "train": {},
+   "model": {}
+  },
+  "V-B": {
+   "doc": "all switches off: plain Adam, no EMA / schedule-free / head clip, every ModelConfig bool False",
+   "train": {
+    "optimizer": "adam",
+    "sf_adam": false,
+    "sf_muon": false,
+    "ema_decay": 0.0,
+    "head_own_clip": false,
+    "fh_coef": 0.0,
+    "hl_scalar_full": false,
+    "explore_offpolicy": false,
+    "combat_fight_boot": false,
+    "combat_fight_boot_map": false,
+    "combat_fight_center": false,
+    "phi_detach": false
+   },
+   "model": {
+    "content_enchant": false,
+    "content_upgrade": false,
+    "obs_v16": false,
+    "obs_v17": false,
+    "obs_v18": false,
+    "obs_v19": false,
+    "obs_v26": false,
+    "obs_v27": false,
+    "future_content": false,
+    "value_hl": false,
+    "hl_detach": false,
+    "combat_aux": false,
+    "macro_attend": false,
+    "oracle": false,
+    "future_head": false,
+    "recycle": false,
+    "obs_v29": false,
+    "fh_detach": false,
+    "cand_attn": false,
+    "unified_cand": false,
+    "cand_edge_bias": false,
+    "cand_zero_sum": false,
+    "public_value_head": false,
+    "public_value_hl": false,
+    "xmem_attn": false,
+    "typed_stem": false,
+    "shared_id_emb": false,
+    "survival_head": false
+   }
+  },
+  "V-C": {
+   "doc": "co_heads=True with value_hl=False (co_heads + value_hl waits for B-1 / Wave 0B)",
+   "train": {
+    "co_heads": true
+   },
+   "model": {
+    "value_hl": false
+   }
+  },
+  "V-D": {
+   "doc": "candidate attention + unified candidates (arch 1/2) + action dedup + async_prep_proc (shared-memory prep process)",
+   "train": {
+    "action_dedup": true,
+    "async_prep_proc": true
+   },
+   "model": {
+    "cand_attn": true,
+    "cand_attn_cross": false,
+    "cand_edge_bias": true,
+    "cand_zero_sum": true,
+    "unified_cand": true
+   }
+  },
+  "V-E": {
+   "doc": "v4 A1 arch: XMem, typed stem, shared ID table, survival head (survival_coef 0.1), recycle; future_head off",
+   "train": {
+    "survival_coef": 0.1,
+    "fh_coef": 0.0
+   },
+   "model": {
+    "xmem_attn": true,
+    "xmem_layers": [
+     1
+    ],
+    "typed_stem": true,
+    "shared_id_emb": true,
+    "survival_head": true,
+    "recycle": true,
+    "future_head": false
+   }
+  },
+  "V-F": {
+   "doc": "macro cross-segment advantages (+ per-segment bootstrap), public value head with HL (pub_hl group), macro_attend, PPG aux phase",
+   "train": {
+    "macro_cross_segment": true,
+    "macro_seg_adv": true,
+    "ppg_every": 2
+   },
+   "model": {
+    "public_value_head": true,
+    "public_value_hl": true,
+    "macro_attend": true
+   }
+  }
+ },
+ "log_exclude": [
+  "cpu",
+  "elapsed",
+  "gpu",
+  "mem",
+  "parent_profile",
+  "ppo_profile",
+  "rank_lag",
+  "rss",
+  "sps",
+  "started_at",
+  "time"
+ ],
+ "log_exclude_prefix": [
+  "t_",
+  "sec",
+  "wait",
+  "res_",
+  "host_"
+ ],
+ "log_exclude_suffix": [
+  "_profile",
+  "_seconds"
+ ]
+}
