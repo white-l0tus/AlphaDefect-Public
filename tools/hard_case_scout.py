@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import queue
 import sys
@@ -97,14 +98,15 @@ def scout_loop(make_env, act, seeds, n_envs: int, make_req, on_result, *, floor_
             try:
                 got = env.recv_ready(timeout=1.0)
                 failures = 0
-            except EngineError as e:
+            except (EngineError, OSError) as e:      # OSError: 죽은 엔진 프로세스에 쓰기(BrokenPipe)
                 failures += 1
                 for r in runs.values():
                     on_result({"seed": r.seed, "error": str(e).splitlines()[0][:300]})
                 if failures >= MAX_ENGINE_FAILURES:
                     raise
                 runs.clear()
-                env.close()
+                with contextlib.suppress(OSError):
+                    env.close()
                 env = make_env()
                 for i in range(n_envs):
                     start(i)
@@ -122,7 +124,8 @@ def scout_loop(make_env, act, seeds, n_envs: int, make_req, on_result, *, floor_
                     runs[i].decide(o, int(a))
                     env.send_step(i, int(a))
     finally:
-        env.close()
+        with contextlib.suppress(OSError):
+            env.close()
 
 
 def pick_weights(blob: dict, weights: str) -> str:
@@ -265,7 +268,7 @@ def main(argv=None) -> int:
     seed_q, results = ctx.Queue(), ctx.Queue()
     for s in seeds:
         seed_q.put(s)
-    for _ in range(a.workers * a.envs_per_worker):      # 워커마다 슬롯 수만큼 읽을 수 있게 끝 표지를 넉넉히
+    for _ in range(a.workers):      # 워커마다 끝 표지 하나(끝난 iter는 다시 읽지 않는다)
         seed_q.put(None)
     procs = [ctx.Process(target=_worker, args=(w, opts, seed_q, results), daemon=True) for w in range(a.workers)]
     tally = Tally(len(seeds))
