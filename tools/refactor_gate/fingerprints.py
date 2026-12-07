@@ -16,6 +16,14 @@ Usage (tree under test = --root, default this checkout):
   python tools/refactor_gate/fingerprints.py snapshot  [--root R] [--out baseline/f0.json]
   python tools/refactor_gate/fingerprints.py check     [--root R] [--baseline baseline/f0.json] [--moves moves.json]
 
+  python tools/refactor_gate/fingerprints.py expect    [--root R] --key sts2rl.ddp:read_fields --reason "..."
+
+``baseline/expected_changes.json`` (Wave 1Z+) pins *intended* edits of an inventoried function (design §5.2: the M3 swap in
+``train.main``, the ``ddp.py`` import relocation). Each entry holds the exact new record (code / AST / defaults / resolved globals)
+of that function on the tree that made the change; F0-e accepts the function only if it equals the baseline record (unchanged) or
+that pinned record exactly. Any further edit fails again until the entry is re-pinned with ``expect`` (one entry per function,
+with the reason and the changed globals spelled out for review). The baseline itself (f0.json) is never rewritten for this.
+
 ``moves.json`` (optional, for Wave 1+) maps an old location to the new one, e.g.
   {"sts2rl.train:gae": "sts2rl.ppo_math:gae", "sts2rl.model:load_state": "sts2rl.ckpt:load_state"}
 Functions missing from their old module and not listed in moves are searched in every loaded sts2rl module by qualname.
@@ -386,15 +394,21 @@ def _locate(key: str):
     return module_functions(mod).get(q)
 
 
-def check_moved(base_inv: dict, moves: dict[str, str] | None = None) -> dict:
-    """F0-e: every baseline function is identical where it was, or identical where it moved (code, AST, defaults, closure)."""
+EXPECTED_FILE = BASELINE_DIR / "expected_changes.json"
+RECORD_KEYS = ("code", "ast", "defaults", "globals")
+
+
+def check_moved(base_inv: dict, moves: dict[str, str] | None = None, expected: dict | None = None) -> dict:
+    """F0-e: every baseline function is identical where it was, or identical where it moved (code, AST, defaults, closure),
+    or equals the record pinned for it in expected_changes.json (an intended, reviewed edit)."""
     moves = dict(moves or {})
+    expected = {k: v for k, v in (expected or {}).items() if not k.startswith("_")}
     for m in sorted({k.split(":")[0] for k in moves.values()} | set(INVENTORY_MODULES)):
         try:
             importlib.import_module(m)
         except ImportError:
             pass
-    rep = {"identical": 0, "moved_identical": [], "changed": {}, "missing": [], "ambiguous": {}}
+    rep = {"identical": 0, "moved_identical": [], "expected_changed": [], "expected_unmet": [], "changed": {}, "missing": [], "ambiguous": {}}
     for key, rec in base_inv.items():
         target = moves.get(key, key)
         f = _locate(target)
@@ -414,6 +428,12 @@ def check_moved(base_inv: dict, moves: dict[str, str] | None = None) -> dict:
                  if rec["globals"].get(n) != cur["globals"].get(n)}
         if gdiff:
             diffs.append("globals")
+        exp = expected.get(key)
+        if diffs and exp is not None and exp.get("at", key) == target and {k: cur[k] for k in RECORD_KEYS} == exp["record"]:
+            rep["expected_changed"].append(key)
+            continue
+        if exp is not None and not diffs:
+            rep["expected_unmet"].append(key)          # pinned edit not present (tree older than the pin): unchanged is fine
         if diffs:
             rep["changed"][key] = {"at": target, "fields": diffs, **({"globals": gdiff} if gdiff else {})}
         elif target != key:
@@ -424,7 +444,7 @@ def check_moved(base_inv: dict, moves: dict[str, str] | None = None) -> dict:
     return rep
 
 
-def compare(base: dict, cur: dict, moves: dict | None = None) -> dict:
+def compare(base: dict, cur: dict, moves: dict | None = None, expected: dict | None = None) -> dict:
     res = {}
     a0, a1 = base["F0-a"], cur["F0-a"]
     fa = {"n_funcs": [a0["n_funcs"], a1["n_funcs"]], "n_consts": [a0["n_consts"], a1["n_consts"]],
@@ -468,21 +488,45 @@ def compare(base: dict, cur: dict, moves: dict | None = None) -> dict:
           "switch_groups_same": d0["switch_groups"] == d1["switch_groups"]}
     fd["ok"] = not fd["missing"] and not fd["changed"] and not imp_fail and fd["switch_groups_same"]
     res["F0-d"] = fd
-    res["F0-e"] = check_moved(base["F0-e"], moves)
+    res["F0-e"] = check_moved(base["F0-e"], moves, expected)
     res["ok"] = all(v["ok"] for v in res.values() if isinstance(v, dict))
     return res
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("snapshot", "check"))
+    ap.add_argument("cmd", choices=("snapshot", "check", "expect"))
     ap.add_argument("--root", default=None, help="tree under test (default: this checkout)")
     ap.add_argument("--out", default=None)
     ap.add_argument("--baseline", default=str(BASELINE_DIR / "f0.json"))
     ap.add_argument("--moves", default=None, help="JSON {old 'mod:qualname': new 'mod:qualname'} for F0-e")
     ap.add_argument("--no-imports", action="store_true", help="skip the fresh-interpreter import sweep (F0-d)")
+    ap.add_argument("--expected", default=str(EXPECTED_FILE), help="pinned intended edits (F0-e); 'none' to ignore")
+    ap.add_argument("--key", action="append", default=[], help="expect: 'mod:qualname' of an inventoried function to pin (repeatable)")
+    ap.add_argument("--reason", default=None, help="expect: why the function changed (required)")
     a = ap.parse_args(argv)
     root = use_root(a.root)
+    exp_path = None if a.expected == "none" else Path(a.expected)
+    expected = read_json(exp_path) if exp_path is not None and exp_path.exists() else {}
+    if a.cmd == "expect":
+        if not a.key or not a.reason:
+            ap.error("expect needs --key and --reason")
+        base_inv = read_json(a.baseline)["F0-e"]
+        for key in a.key:
+            f = _locate(key)
+            if f is None or key not in base_inv:
+                ap.error(f"{key}: not an inventoried baseline function present in this tree")
+            cur = func_record(f)
+            old = base_inv[key]
+            gdiff = {n: [old["globals"].get(n), cur["globals"].get(n)] for n in sorted(set(old["globals"]) | set(cur["globals"]))
+                     if old["globals"].get(n) != cur["globals"].get(n)}
+            expected[key] = {"reason": a.reason, "fields": [k for k in ("code", "ast", "defaults") if cur[k] != old[k]] + (["globals"] if gdiff else []),
+                             "globals_diff": gdiff, "record": {k: cur[k] for k in RECORD_KEYS}}
+        expected = {"_doc": "F0-e pinned intended edits (fingerprints.py expect). See README 'Wave 1 사용법'.",
+                    **{k: v for k, v in sorted(expected.items()) if not k.startswith("_")}}
+        write_json(exp_path or EXPECTED_FILE, expected)
+        print(json.dumps({k: {"fields": expected[k]["fields"], "globals_diff": expected[k]["globals_diff"]} for k in a.key}, ensure_ascii=False, indent=1))
+        return 0
     snap = snapshot(root, with_imports=not a.no_imports)
     if a.cmd == "snapshot":
         out = Path(a.out or BASELINE_DIR / "f0.json")
@@ -494,7 +538,7 @@ def main(argv=None):
     snap = json.loads(json.dumps(snap, ensure_ascii=False))     # compare in JSON form (tuples -> lists, like the baseline)
     if a.no_imports:
         base["F0-d"].pop("imports", None)
-    res = compare(base, snap, read_json(a.moves) if a.moves else None)
+    res = compare(base, snap, read_json(a.moves) if a.moves else None, expected)
     res["snapshot_digest"] = digest(snap)
     if a.out:
         write_json(Path(a.out), res)

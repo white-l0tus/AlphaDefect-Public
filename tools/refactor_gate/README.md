@@ -94,3 +94,4 @@ cd python && $PY -m pytest tests -n 12                   # 전체(느린 CPU tor
 - facade(`sts2rl.train` 등)는 기존 이름을 모두 재노출해야 F0-d를 통과한다. 새 이름 추가는 허용(`added`로만 보고)된다.
 - `UNK_ID`를 `model_state.py`로 옮겨도 동결 함수가 읽는 값은 F0-a 상수 지문으로 고정된다.
 - 의도된 동작 변경이 있는 웨이브는 기준선을 갱신하는 별도 커밋으로 분리하고, 갱신 전후 digest를 커밋 메시지에 남긴다.
+- **의도된 함수 본문 변경(이동이 아닌 것)**: 설계서 5.2절이 허용한 편집(`train.main`의 M3 교체와 한 줄짜리 7곳, `ddp.py`의 공유 메모리 임포트 위치)은 `f0.json`을 다시 찍지 않고 `baseline/expected_changes.json`에 그 함수의 **새 지문 전체**(바이트코드·AST·기본값·전역 해석)를 고정한다. `fingerprints.py expect --key <mod:qualname> --reason "…"`가 현재 트리에서 기록하고, 바뀐 필드와 전역 해석 차이(`globals_diff`)를 남긴다. F0-e는 그 함수가 기준선과 같거나 고정한 지문과 정확히 같을 때만 통과(`expected_changed`)시키고, 그 뒤 한 글자라도 더 바뀌면 다시 실패한다.
