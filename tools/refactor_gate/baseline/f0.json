@@ -6140,6 +6140,11 @@
      "'DEFECT'"
     ],
     [
+     "game_mode",
+     "str",
+     "'standard'"
+    ],
+    [
      "actors",
      "int",
      "2"
@@ -7892,26 +7897,26 @@
    ]
   },
   "TrainConfig.to_dict": {
-   "sha256": "9dc77349bdcb80cb1e4dad322c3e5aaa7a140cbbe2512bec0e9d25349382f3ba",
-   "bytes": 7780
+   "sha256": "8e83a040feec71a148666bab9772213610b277a435cfd0bb1993a562d8137351",
+   "bytes": 7805
   },
   "TrainConfig.from_args([]).to_dict": {
-   "sha256": "9dc77349bdcb80cb1e4dad322c3e5aaa7a140cbbe2512bec0e9d25349382f3ba",
+   "sha256": "8e83a040feec71a148666bab9772213610b277a435cfd0bb1993a562d8137351",
    "same_as_default": true
   },
   "TrainConfig.from_args(sample).to_dict": {
-   "sha256": "4582b6e6b1cf45e8156abb788b3da0ab9ad7df4657e52d96e069802b50459b39"
+   "sha256": "2407d698a801a608dbb7b34453533a1023a1865fdab109fc0723c6d34d9ebf39"
   },
   "ModelConfig.asdict": {
    "sha256": "e1372a8ed0a5dac0151bc27f29abb763e709866dbbefad811b33ab8cf8ea2b9a"
   },
   "TrainConfig.from_args(run10_v4a).to_dict": {
-   "sha256": "8fa900d8b2c3b2a3768205daa0262a4bdc98e8b44aa3229249b91445b5c8abd4",
-   "bytes": 9096,
+   "sha256": "131f9139f9752b7ab326d84a819c9eade79481384dde54bcca483f6f835dac57",
+   "bytes": 9123,
    "top_keys_in_field_order": true
   },
   "counts": {
-   "TrainConfig": 301,
+   "TrainConfig": 302,
    "ModelConfig": 50
   }
  },

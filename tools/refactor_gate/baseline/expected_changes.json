@@ -1,7 +1,7 @@
 {
  "_doc": "F0-e pinned intended edits (fingerprints.py expect). See README 'Wave 1 사용법'.",
  "sts2rl.actor:_actor_loop": {
-  "reason": "설계서 4.4·5.3절 Wave 2B: receive() 의 보상 블록 넷(① 체력·유물 퍼텐셜, ② 3막 첫 보스 마일스톤과 남은 체력 보상, ③ 층·막 마일스톤, ④ 덱 퍼텐셜)을 문장 순서 그대로 actor_rewards.shape_hp_relic / boss3_first_reward / milestone_rewards / shape_deck 호출로 바꿨다. 호출 위치와 t.rewards[-1] 누적 순서는 그대로, 나머지 본문 불변. F6 비트 동일.",
+  "reason": "설계서 4.4·5.3절 Wave 2B: receive() 의 보상 블록 넷을 actor_rewards 호출로 바꿨다(순서·누적 불변). + Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). _actor_loop 는 reset 요청에 mode_flags 를 싣고 커리큘럼에 game_mode 를 넘긴다.",
   "inventoried": true,
   "fields": [
    "code",
@@ -43,8 +43,8 @@
    ]
   },
   "record": {
-   "code": "092cf4276adb8f01d6725a6752a2d29098b69ed54634587b98030813072a4ffa",
-   "ast": "417b7edfe50674a9e8fb3204303962ac144b5d9f778ce8bfb2101f9ad2c28de7",
+   "code": "31be84648bf171a678f3858702e4117c1bbffa1d328d645a72113e2b0c3a2869",
+   "ast": "981ab0cbb76da43c93d2aca3e5a8972de4bbebd3c83e12fb44e655e4d23c7b8b",
    "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
    "globals": {
     "ActionKind": "class:ActionKind",
@@ -211,7 +211,7 @@
   }
  },
  "sts2rl.actor:run_actor": {
-  "reason": "설계서 4.4·5.3절 Wave 2B: 본문 불변. 읽는 전역 _actor_loop 의 지문만 바뀐다(receive() 의 보상 블록 추출).",
+  "reason": "설계서 4.4·5.3절 Wave 2B: 본문 불변. 읽는 전역 _actor_loop 의 지문만 바뀐다. + Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일).",
   "inventoried": true,
   "fields": [
    "globals"
@@ -219,7 +219,7 @@
   "globals_diff": {
    "_actor_loop": [
     "func:_actor_loop:1ddc35b3d397150a",
-    "func:_actor_loop:092cf4276adb8f01"
+    "func:_actor_loop:31be84648bf171a6"
    ]
   },
   "record": {
@@ -231,12 +231,92 @@
     "OSError": "class:builtins.OSError",
     "SystemExit": "class:builtins.SystemExit",
     "_STOP": "state:NoneType",
-    "_actor_loop": "func:_actor_loop:092cf4276adb8f01",
+    "_actor_loop": "func:_actor_loop:31be84648bf171a6",
     "contextlib": "module:contextlib",
     "open": "builtin:_io.open",
     "os": "module:os",
     "signal": "module:signal",
     "traceback": "module:traceback"
+   }
+  }
+ },
+ "sts2rl.config:TrainConfig.__eq__": {
+  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다.",
+  "inventoried": true,
+  "fields": [
+   "code"
+  ],
+  "globals_diff": {},
+  "record": {
+   "code": "16ba55e44052bf0d6ea1efab8bf5d5eb7c7534da95d758a3ae97d12aac08d890",
+   "ast": null,
+   "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
+   "globals": {
+    "NotImplemented": "obj:builtins.NotImplementedType"
+   }
+  }
+ },
+ "sts2rl.config:TrainConfig.__init__": {
+  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다.",
+  "inventoried": true,
+  "fields": [
+   "code",
+   "defaults"
+  ],
+  "globals_diff": {},
+  "record": {
+   "code": "8a3758fd0adc2afab92f0fd36697fa318e9f3734f5ccac56eb1b2bb58bb8a28d",
+   "ast": null,
+   "defaults": "b4a85276ac798543f2fbd6af842199060737759a04287c09677a5368483ed51b",
+   "globals": {}
+  }
+ },
+ "sts2rl.config:TrainConfig.__repr__": {
+  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다.",
+  "inventoried": true,
+  "fields": [
+   "code"
+  ],
+  "globals_diff": {},
+  "record": {
+   "code": "5f7ce31fcc4fdb588e07873b3f4f72b526b36eb42e80ad128a93bac5d3814218",
+   "ast": null,
+   "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
+   "globals": {}
+  }
+ },
+ "sts2rl.config:TrainConfig.from_args": {
+  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다.",
+  "inventoried": true,
+  "fields": [
+   "code",
+   "ast"
+  ],
+  "globals_diff": {},
+  "record": {
+   "code": "94ad6d5f4aaf630777d9a5941c98bb1618cbebe695ac9b73b5f356bdbcc088a6",
+   "ast": "7f09792ceb6b6107e10acd742b199eccbfd30f2b82d014257b07ed8b35ef82c1",
+   "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
+   "globals": {
+    "ModelConfig": "class:ModelConfig",
+    "TrainConfig": "class:TrainConfig",
+    "ValueError": "class:builtins.ValueError",
+    "_parse_bool": "func:_parse_bool:031e2ef329eba37d",
+    "argparse": "module:argparse",
+    "bool": "class:builtins.bool",
+    "dataclasses": "module:dataclasses",
+    "dedup_mode": "func:dedup_mode:6b29249e88e5b562",
+    "getattr": "builtin:builtins.getattr",
+    "int": "class:builtins.int",
+    "isinstance": "builtin:builtins.isinstance",
+    "json": "module:json",
+    "len": "builtin:builtins.len",
+    "open": "builtin:_io.open",
+    "setattr": "builtin:builtins.setattr",
+    "str": "class:builtins.str",
+    "tuple": "class:builtins.tuple",
+    "type": "class:builtins.type",
+    "vars": "builtin:builtins.vars"
    }
   }
  },
