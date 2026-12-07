@@ -30,9 +30,7 @@ from . import features as _features
 from .content import CATALOG_VERSION
 from .model import ModelConfig, PolicyValueNet
 from .model_state import load_state
-# 1Z: switch_groups_of 는 optim_setup.py(절편 1C)로 옮겨 갈 이름이다. 전환 때 그쪽에서 임포트한다
-# (train 이 이 모듈을 임포트하기 시작하면 아래 줄은 순환 임포트가 된다).
-from .train import switch_groups_of
+from .optim_setup import switch_groups_of
 
 # 检查点开始记录词表大小（vocab_n）之前，词表都是 v0.107.1 的 1,873 项
 VOCAB_N_LEGACY = 1873
