@@ -1,10 +1,12 @@
 """F0 static fingerprints for the sts2rl core refactor (Wave 0A).
 
-  F0-a  frozen zone of sts2rl/model.py: 55 functions (bytecode + AST + defaults + global-name closure),
-        36 module constants, and ``__module__ == "sts2rl.model"`` for every frozen function and class.
+  F0-a  frozen zone of sts2rl/model.py (§4.3 grade C): 55 functions (bytecode + AST + defaults + global-name closure),
+        the 36 module constants they read (value digests; the read set itself must stay exactly these 36),
+        zone extras _install_ca_eager / ModelConfig, and ``__module__ == "sts2rl.model"`` for every frozen function and class.
   F0-b  PolicyValueNet parameter / buffer / state_dict order + ``seed=0`` initial-state hash over a config grid
-        (FOOL prod config, all-off, default, and all-off + each bool switch / the pub_hl switch group).
-  F0-c  TrainConfig / ModelConfig field names, order, defaults, annotations, and ``to_dict()`` JSON bytes.
+        (run10_v4a prod model, all-off, default, and all-off + each bool switch incl. the 14 SWITCH_GROUPS / the pub_hl group).
+  F0-c  TrainConfig (301) / ModelConfig (50) field names, order, defaults, annotations, and ``to_dict()`` JSON bytes
+        (defaults and the run10_v4a config through ``TrainConfig.from_args(["--config", ...])``).
   F0-d  namespace inventory of sts2rl.train / model / actor (facade completeness) + fresh-interpreter import
         of every sts2rl module (circular-import check).
   F0-e  inventory of every function defined in the core modules (bytecode/AST identity + resolved free-name
@@ -39,19 +41,28 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from refactor_gate.common import BASELINE_DIR, child_env, digest, host_info, read_json, use_root, write_json  # noqa: E402
 
-# ---------------------------------------------------------------- frozen zone definition (F0-a)
-# 55 functions = _mha + CandAttnBlock(2) + XRead(3) + PolicyValueNet(39) + _split_v11.._split_v13 (8) + _split + _zero_sum;
-# 36 constants = ORC_SLOTS .. OPTION (model.py lines 148-1679 at a743fdb).
-# Batch/layout helpers (packed_meta, cand_attn_meta, batch_to, ...) and checkpoint/vocab helpers (load_state,
-# zero_new_vocab, ...) are movable: they are tracked by the F0-e inventory instead.
+# ---------------------------------------------------------------- frozen zone definition (F0-a, design §4.3 grade C / §6.1)
+# 55 functions = _mha + CandAttnBlock (2) + XRead (3) + PolicyValueNet (39) + _split_v11.._split_v13 (8) + _split + _zero_sum.
+# 36 constants = exactly the module globals those 55 functions read that are not callables / modules / classes
+# (§6.1 "그 함수들이 읽는 모듈 상수 36개"): 34 defined in model.py + N_POOLS (from features) + UNK_ID (read by _vemb; §4.3 moves
+# its definition to model_state.py in Wave 1, the value read by the frozen bytecode must stay). CA_BUCKETS / CA_BUCKETS_NOCROSS
+# are NOT read by frozen code (grade B, batch layout) and are tracked by F0-e through their readers.
+# Zone extras (§4.3 grade C, outside the 55 count): _install_ca_eager (patches PolicyValueNet._ca_stack_eager) and ModelConfig
+# (fields / defaults are F0-c; its module must stay sts2rl.model).
+# Batch/layout helpers (packed_meta, cand_attn_meta, batch_to, ...) and checkpoint/vocab helpers (load_state, zero_new_vocab, ...)
+# are movable: they are tracked by the F0-e inventory instead.
 FROZEN_CLASSES = ("CandAttnBlock", "XRead", "PolicyValueNet")
 FROZEN_FUNCS_TOP = ("_mha", "_split_v11", "_split_v19", "_split_v18", "_split_v17", "_split_v16", "_split_v15", "_split_v14",
                     "_split_v13", "_split", "_zero_sum")
-FROZEN_CONSTS = ("ORC_SLOTS", "ORC_SUBS", "FUT_CODES", "RCY_C", "RCY_S", "V29_TF", "V29_KINDS", "V29_CF", "ID_ROLES", "XM_ROLES",
-                 "XM_OWNERS", "XM_SUBS", "STEM_F", "STEM_TYPES", "PLE_EDGES", "PLE_TOK_COLS", "PLE_CAND_COLS", "SURV_MILESTONES",
-                 "SURV_BINS", "CA_BUCKETS", "CA_BUCKETS_NOCROSS", "POWER", "CREATURE", "RELIC", "ORB", "MOVE", "SPHERE_CELL",
-                 "ROUTE_SUMMARY", "COMBAT_STAT", "MAP_NODE", "GLOBAL", "CARD", "SELECTED_CARD", "MINIGAME_CELL", "BUY", "OPTION")
+FROZEN_CONSTS = ("BUY", "CARD", "COMBAT_STAT", "CREATURE", "FUT_CODES", "GLOBAL", "ID_ROLES", "MAP_NODE", "MINIGAME_CELL", "MOVE",
+                 "N_POOLS", "OPTION", "ORB", "ORC_SLOTS", "ORC_SUBS", "PLE_CAND_COLS", "PLE_EDGES", "PLE_TOK_COLS", "POWER", "RCY_C",
+                 "RCY_S", "RELIC", "ROUTE_SUMMARY", "SELECTED_CARD", "SPHERE_CELL", "STEM_F", "STEM_TYPES", "SURV_BINS",
+                 "SURV_MILESTONES", "UNK_ID", "V29_CF", "V29_KINDS", "V29_TF", "XM_OWNERS", "XM_ROLES", "XM_SUBS")
+FROZEN_EXTRA_FUNCS = ("_install_ca_eager",)
+FROZEN_EXTRA_CLASSES = ("ModelConfig",)
 N_FROZEN_FUNCS, N_FROZEN_CONSTS = 55, 36
+# Design §4.7 namespace counts at a743fdb (module globals without dunders); F0-d records and checks the live counts.
+DESIGN_NAMESPACE_COUNTS = {"sts2rl.train": 159, "sts2rl.model": 92, "sts2rl.actor": 110}
 
 # Modules whose functions are inventoried for F0-e (anything Wave 1 may move out of / within).
 INVENTORY_MODULES = ("sts2rl.train", "sts2rl.model", "sts2rl.actor", "sts2rl.config", "sts2rl.ddp", "sts2rl.ddp_learner")
@@ -66,10 +77,12 @@ FLAG_PARENTS = {"cand_attn_cross": ("cand_attn",), "cand_edge_bias": ("cand_attn
                 "pub_val_stop_grad": ("public_value_head",)}
 # Extra settings a switch needs to be constructible at the default depth (layers=2).
 FLAG_EXTRA = {"xmem_attn": {"xmem_layers": (1,)}}
-# FOOL production model switches (weights/files_v5/fool_ema_v24181.pt "config.model" minus defaults).
-PROD_MODEL = {"d": 256, "layers": 6, "ff_mult": 4, "n_zones": 19, "content_enchant": True, "content_upgrade": True, "obs_v16": True,
-              "obs_v17": True, "obs_v18": True, "obs_v19": True, "obs_v26": True, "obs_v27": True, "future_content": True,
-              "value_hl": True, "combat_aux": True, "future_head": True}
+
+
+def prod_model() -> dict:
+    """run10_v4a ModelConfig overrides (full size: d=256, 8 layers; design B.1/B.3: 296 tensors, 8 buffers, 297 state keys)."""
+    from refactor_gate.common import run10_config
+    return dict(run10_config()["model"])
 
 
 # ---------------------------------------------------------------- code identity helpers (shared by F0-a / F0-e)
@@ -169,19 +182,38 @@ def module_functions(mod) -> dict[str, object]:
 
 # ---------------------------------------------------------------- F0-a
 
-def f0a() -> dict:
+def frozen_funcs() -> dict:
     import sts2rl.model as M
     funcs = {name: getattr(M, name) for name in FROZEN_FUNCS_TOP}
     for cname in FROZEN_CLASSES:
         for v in vars(getattr(M, cname)).values():
             if isinstance(v, types.FunctionType):
                 funcs[v.__qualname__] = v
+    return funcs
+
+
+def read_constants(funcs) -> list[str]:
+    """Module globals the frozen functions read that hold plain values (not callables, modules or classes)."""
+    import sts2rl.model as M
+    used = set()
+    for f in funcs.values():
+        used |= set(global_names(unwrap(f).__code__))
+    return sorted(n for n in used if n in vars(M) and not callable(getattr(M, n)) and not isinstance(getattr(M, n), types.ModuleType))
+
+
+def f0a() -> dict:
+    import sts2rl.model as M
+    funcs = frozen_funcs()
     consts = {}
     for name in FROZEN_CONSTS:
         v = getattr(M, name, "<MISSING>")
         consts[name] = {"type": type(v).__name__, "repr": repr(v)[:200], "digest": digest(v)}
-    return {"n_funcs": len(funcs), "n_consts": len(consts), "class_modules": {c: getattr(M, c).__module__ for c in FROZEN_CLASSES},
-            "funcs": {q: func_record(f) for q, f in sorted(funcs.items())}, "consts": consts}
+    extras = {name: func_record(getattr(M, name)) for name in FROZEN_EXTRA_FUNCS if hasattr(M, name)}
+    read = read_constants(funcs)
+    return {"n_funcs": len(funcs), "n_consts": len(consts),
+            "class_modules": {c: getattr(M, c).__module__ for c in FROZEN_CLASSES + FROZEN_EXTRA_CLASSES},
+            "funcs": {q: func_record(f) for q, f in sorted(funcs.items())}, "consts": consts, "extras": extras,
+            "read_consts": read, "read_consts_match": read == sorted(FROZEN_CONSTS)}
 
 
 # ---------------------------------------------------------------- F0-b
@@ -190,7 +222,7 @@ def model_grid() -> list[tuple[str, dict]]:
     from sts2rl.model import ModelConfig
     bools = [f.name for f in dataclasses.fields(ModelConfig) if isinstance(getattr(ModelConfig(), f.name), bool)]
     off = {k: False for k in bools}
-    grid = [("prod", {**off, **PROD_MODEL}), ("all_off", dict(off)), ("default", {})]
+    grid = [("prod", {**off, **prod_model()}), ("all_off", dict(off)), ("default", {})]
     for k in bools:
         cfg = dict(off)
         for p in FLAG_PARENTS.get(k, ()):
@@ -205,7 +237,7 @@ def model_grid() -> list[tuple[str, dict]]:
 def net_record(overrides: dict) -> dict:
     import torch
     from sts2rl.model import CombatOutcomeHeads, ModelConfig, PolicyValueNet
-    cfg = ModelConfig(**overrides)
+    cfg = ModelConfig(**{k: tuple(v) if isinstance(getattr(ModelConfig(), k, None), tuple) else v for k, v in overrides.items()})
     torch.manual_seed(0)
     net = PolicyValueNet(cfg)
     sd = net.state_dict()
@@ -263,6 +295,13 @@ def f0c() -> dict:
                                 "--model-value-hl", "True", "--model-xmem-layers", "1,3"])
     out["TrainConfig.from_args(sample).to_dict"] = {"sha256": digest(json.dumps(pc.to_dict(), ensure_ascii=False).encode())}
     out["ModelConfig.asdict"] = {"sha256": digest(json.dumps(dataclasses.asdict(ModelConfig()), ensure_ascii=False).encode())}
+    # §6.1: to_dict() of the live (run10_v4a) config through the real CLI path, as main() writes it to config.json
+    from refactor_gate.common import BASE_CONFIG
+    pr = TrainConfig.from_args(["--config", str(BASE_CONFIG)]).to_dict()
+    pb = json.dumps(pr, ensure_ascii=False, indent=2).encode()
+    out["TrainConfig.from_args(run10_v4a).to_dict"] = {"sha256": digest(pb), "bytes": len(pb),
+                                                       "top_keys_in_field_order": list(pr) == [f.name for f in dataclasses.fields(TrainConfig)]}
+    out["counts"] = {"TrainConfig": len(dataclasses.fields(TrainConfig)), "ModelConfig": len(dataclasses.fields(ModelConfig))}
     return out
 
 
@@ -292,6 +331,7 @@ def import_check(root: Path, jobs: int = 4) -> dict[str, str]:
 def f0d(root: Path, with_imports: bool = True) -> dict:
     import sts2rl.train as T
     out = {"namespaces": {m: namespace(m) for m in FACADE_MODULES},
+           "name_counts": {m: len(namespace(m)) for m in FACADE_MODULES}, "design_name_counts": DESIGN_NAMESPACE_COUNTS,
            "switch_groups": [list(x) for x in T.SWITCH_GROUPS],
            "switch_keys_match": tuple(k for _, k in T.SWITCH_GROUPS) == SWITCH_KEYS}
     if with_imports:
@@ -384,8 +424,10 @@ def compare(base: dict, cur: dict, moves: dict | None = None) -> dict:
           "const_diff": sorted(k for k in a0["consts"] if a0["consts"][k] != a1["consts"].get(k)),
           "module_ok": all(v == "sts2rl.model" for v in a1["class_modules"].values())
                        and all(f["module"] == "sts2rl.model" for f in a1["funcs"].values())}
+    fa["extras_diff"] = sorted(k for k in set(a0.get("extras", {})) | set(a1.get("extras", {})) if a0.get("extras", {}).get(k) != a1.get("extras", {}).get(k))
+    fa["read_consts_match"] = a1.get("read_consts_match", False)
     fa["ok"] = (a1["n_funcs"] == N_FROZEN_FUNCS and a1["n_consts"] == N_FROZEN_CONSTS and not fa["func_diff"]
-                and not fa["const_diff"] and fa["module_ok"])
+                and not fa["const_diff"] and fa["module_ok"] and not fa["extras_diff"] and fa["read_consts_match"])
     res["F0-a"] = fa
     # F0-b holds init digests (torch CPU RNG kernels): only comparable on the same host key; F0-a/c/d/e are static
     b0, b1 = base["F0-b"], cur["F0-b"]

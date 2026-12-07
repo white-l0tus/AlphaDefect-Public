@@ -34,19 +34,17 @@ from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from refactor_gate.common import BASELINE_DIR, CACHE_DIR, ENGINE_DLL, digest, file_sha256, host_info, read_json, use_root, write_json  # noqa: E402
+from refactor_gate.common import (BASELINE_DIR, CACHE_DIR, ENGINE_DLL, SCALE_MODEL, config_source_info, digest,  # noqa: E402
+                                  file_sha256, host_info, read_json, run10_config, use_root, write_json)
 
-STREAM_NAME = "actor_stream_v1.pkl.gz"
-ITEMS_NAME = "train_items_v1.pkl.gz"
+# v2 (Wave 0 closeout): recorded and replayed with the run10_v4a actor config (v1 used the older v24181 prod config)
+STREAM_NAME = "actor_stream_v2.pkl.gz"
+ITEMS_NAME = "train_items_v2.pkl.gz"
 EXCLUDE_KEYS = ("gid", "t_send", "seconds")
 SEED = 0
 
 
 # ---------------------------------------------------------------- config
-
-def prod_cfg_dict() -> dict:
-    return read_json(BASELINE_DIR / "prod_train_config.json")
-
 
 def apply_cfg(cfg, train: dict, model: dict):
     import sts2rl.config as C
@@ -60,16 +58,17 @@ def apply_cfg(cfg, train: dict, model: dict):
 
 
 def actor_cfg(run_dir: str, envs: int = 4):
-    """FOOL prod TrainConfig with a small actor net (frames do not depend on the net) and all label producers on."""
+    """run10_v4a TrainConfig with a small actor net (SCALE_MODEL), CPU, one actor, the C# engine and every label producer on
+    (co_heads; fh / survival labels follow the live future_head / survival_head)."""
     from sts2rl.config import TrainConfig
-    p = prod_cfg_dict()
-    cfg = apply_cfg(TrainConfig(), p["train"], p["model"])
+    p = run10_config()
+    cfg = apply_cfg(TrainConfig(), {k: v for k, v in p.items() if k != "model"}, p["model"])
     return apply_cfg(cfg, {
         "run_dir": run_dir, "seed": SEED, "actors": 1, "envs_per_actor": envs, "actor_device": "cpu", "learner_device": "cpu",
-        "actor_threads": 1, "actor_fast": False, "actor_compile": False, "actor_nice": 0, "eval_runs": 0, "run_fraction": 0.5,
+        "actor_threads": 1, "actor_fast": False, "actor_compile": False, "actor_bf16": False, "actor_nice": 0, "eval_runs": 0,
         "co_heads": True, "value_probe": False, "run_replay_frac": 0.0, "luck_cv": False, "skip_easy": False,
         "search_collect_rooms": "", "bridge_port": None, "chain_problems": "", "env_backend": "csharp",
-    }, {"d": 64, "layers": 2, "heads": 4, "ff_mult": 2})
+    }, SCALE_MODEL)
 
 
 def publish_weights(cfg, path: Path) -> None:
@@ -370,7 +369,8 @@ def main(argv=None):
         if not same:
             print(json.dumps({"identical": False, "runs": [r[2]["items_digest"] for r in runs]}))
             return 1
-        res = {"tool": "refactor_gate.actor_replay/1", "host": host_info(), "exclude_keys": list(EXCLUDE_KEYS), "stream": stream_info(sp, stream),
+        res = {"tool": "refactor_gate.actor_replay/2", "host": host_info(), "config": config_source_info(), "exclude_keys": list(EXCLUDE_KEYS),
+               "stream": stream_info(sp, stream),
                "replay": runs[0][2], "reproducible_runs": len(runs),
                "train_items": freeze(runs[0][0], Path(a.out) if a.out else items_path())}
         write_json(Path(a.baseline), res)

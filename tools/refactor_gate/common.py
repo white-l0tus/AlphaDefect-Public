@@ -21,6 +21,14 @@ CACHE_DIR = Path(os.environ.get("REFACTOR_GATE_CACHE", Path.home() / "refactor_g
 # Defaults for sts2-builder; override with STS2_HEADLESS_DLL (dotnet is found by sts2env.runtime).
 ENGINE_DLL = Path(os.environ.get("STS2_HEADLESS_DLL", "/home/bluearan/sts2/AlphaDefect-Public/engine/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll"))
 
+# Live run10_v4a config (Vast 3-GPU DDP + Rust actors). baseline/run10_v4a_config.json is its byte copy; every gate config
+# (F1 variants, F5 dry resume, F6 actor, F0-b/F0-c "prod") is derived from the committed copy so the gate does not move when
+# the experiments/ file is edited. config_source_info() reports whether the two still agree.
+SOURCE_CONFIG = Path(os.environ.get("REFACTOR_GATE_SOURCE_CONFIG", "/home/bluearan/sts2/experiments/fool114/run10_v4a_config.json"))
+BASE_CONFIG = BASELINE_DIR / "run10_v4a_config.json"
+# CPU scale-down of the model (F1 replay, F6 actor). xmem_layers must index the 2 layers.
+SCALE_MODEL = {"d": 64, "layers": 2, "heads": 4, "ff_mult": 2, "xmem_layers": [1]}
+
 THREAD_ENV = {"OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "TORCH_NUM_THREADS": "1"}
 
 
@@ -144,3 +152,16 @@ def write_json(path: Path, obj) -> None:
 
 def read_json(path: Path):
     return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def run10_config() -> dict:
+    """The committed run10_v4a config (TrainConfig fields + "model")."""
+    return read_json(BASE_CONFIG)
+
+
+def config_source_info() -> dict:
+    info = {"path": "tools/refactor_gate/baseline/run10_v4a_config.json", "sha256": file_sha256(BASE_CONFIG), "source": str(SOURCE_CONFIG)}
+    if SOURCE_CONFIG.exists():
+        info["source_sha256"] = file_sha256(SOURCE_CONFIG)
+        info["same_as_source"] = info["source_sha256"] == info["sha256"]
+    return info
