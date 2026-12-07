@@ -62,7 +62,8 @@ def parse_spec(spec: str) -> dict:
 
 def load_net(ckpt: str, device: str = "cpu", ema: bool = False):
     """按 boss_pimc.Runner 的办法载入检查点（ema 时有滑动平均权重就用它）。
-    检查点训练配置里的动作去重（action_dedup / action_dedup_scope）记在 net.action_dedup（组批模式），InferEngine 默认照它组批。"""
+    检查点训练配置里的动作去重（action_dedup / action_dedup_scope）记在 net.action_dedup（组批模式），InferEngine 默认照它组批。
+    net.forward / forward_infer 据此核对批次的 dedup，对不上就报错（W1-7；InferEngine 显式给 dedup 时按给的值核对）。"""
     import torch
     from .model import ModelConfig, PolicyValueNet, load_state
     blob = torch.load(ckpt, map_location="cpu", weights_only=False)
@@ -154,9 +155,12 @@ class InferEngine:
         torch = self.torch
         tf32_old, fast_old = torch.backends.cuda.matmul.allow_tf32, getattr(self.net, "fast", False)
         mha_old = torch.backends.mha.get_fastpath_enabled()
+        dd_old = getattr(self.net, "action_dedup", None)
         try:
             torch.backends.cuda.matmul.allow_tf32 = self.precision == "tf32"
             self.net.fast = self.fast
+            if self.dedup is not None:      # 명시한 dedup(명령줄 --no-action-dedup 등)은 의도한 재정의: 망의 중복 제거 대조(W1-7)를 그 값으로 맞춘다
+                self.net.action_dedup = self.dedup
             if self.int8:       # 编码器层的融合快速路径要读 linear1.weight 等张量，量化后的 Linear 没有，只能走普通路径
                 torch.backends.mha.set_fastpath_enabled(False)
             if self.amp is None:
@@ -167,6 +171,11 @@ class InferEngine:
         finally:
             torch.backends.cuda.matmul.allow_tf32 = tf32_old
             self.net.fast = fast_old
+            if self.dedup is not None:
+                if dd_old is None:
+                    self.net.__dict__.pop("action_dedup", None)
+                else:
+                    self.net.action_dedup = dd_old
             torch.backends.mha.set_fastpath_enabled(mha_old)
 
     def run_batch(self, b: Batch) -> tuple[np.ndarray, np.ndarray]:

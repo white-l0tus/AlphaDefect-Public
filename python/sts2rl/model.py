@@ -1275,6 +1275,7 @@ class PolicyValueNet(nn.Module):
 
     def forward(self, b: dict) -> tuple[torch.Tensor, torch.Tensor]:
         """b 为 Batch.to() 的结果；记录和候选是整批拼接的一维序列，见 features.py。"""
+        self._check_dedup(b)
         if self.cfg.public_value_head:
             return self.forward_infer(b)
         return self.forward_phi(b)[:2]
@@ -1410,7 +1411,16 @@ class PolicyValueNet(nn.Module):
     def _encode_checked(self, b: dict, rec: dict | None = None, act: torch.Tensor | None = None):
         if bool(b.get("attend", False)) != self.cfg.macro_attend:
             raise RuntimeError(f"组批的局外注意力扩展（attend={b.get('attend', False)}）与网络配置 macro_attend={self.cfg.macro_attend} 不一致（决策记录 262）")
+        self._check_dedup(b)
         return self._encode(b, rec, act)
+
+    def _check_dedup(self, b: dict) -> None:
+        """추론 진입의 중복 제거 대조(평가·브리지 리팩토링 W1-7): 로더(infer.load_net, sts2eval.load_policy)가 붙인 action_dedup과
+        배치의 dedup이 다르면 예외. 속성이 없는 망(학습·수집)은 검사하지 않는다. forward_all·forward_phi(컴파일 경로)는 거치지 않는다."""
+        want = getattr(self, "action_dedup", None)
+        if want is not None and b.get("dedup", "off") != want:
+            raise RuntimeError(f"组批的动作去重（dedup={b.get('dedup', 'off')!r}）与网络载入时的 action_dedup={want!r} 不一致："
+                               "collate_ragged(..., dedup=net.action_dedup)로 조립한다")
 
     def _cand_v29(self, b: dict, act: torch.Tensor):
         """格式 29 的候选新列 14–19（ModelConfig.obs_v29）：战斗内、战斗外各一块（按这一行是不是局外决策分），经 cand_v29 加到动作嵌入；没打开时为 0。"""

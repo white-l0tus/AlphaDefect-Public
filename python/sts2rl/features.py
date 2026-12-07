@@ -395,6 +395,7 @@ def collate_ragged(r: Ragged, attend: bool | None = None, dedup: str | None = No
     """全向量化的组批（无逐条 Python 循环）。attend：局外帧扩展注意力（决策记录 262），None 时用 ATTEND（建网时按配置设好）。
     dedup：动作去重模式（DEDUP_MODES），None 时用 DEDUP（各进程按配置设好）；"off" 时与原来逐位相同。
     xmem：V4-A 메모리 토큰(mem_*)을 붙일지, None이면 XMEM. False면 mem_* 는 None(기존 배치와 동일)."""
+    check_run_only(r)
     if r.header.shape[1] < HEADER_INTS:
         r = dataclasses.replace(r, header=_pad_header(r.header))
     attend = ATTEND if attend is None else attend
@@ -568,6 +569,20 @@ def _v19_feats(r: Ragged, step_t: np.ndarray, glob_tok: np.ndarray) -> np.ndarra
 def macro_rows(header: np.ndarray, modes: np.ndarray) -> np.ndarray:
     """整局里战斗之外的决策：不在战斗中，且不是战斗、结束、卡住这几类（与 actor.is_macro 一致）。"""
     return (modes == 1) & (header[:, 11] == 0) & ~np.isin(header[:, 1], [DecisionKind.COMBAT, DecisionKind.GAME_OVER, DecisionKind.STUCK])
+
+
+# 정합 검사(평가·브리지 리팩토링 W1-7): 전투 과제(모드 0)에는 오지 않는, 런에서만 나오는 결정(지도·상점·휴식·보물)
+RUN_ONLY_DECISIONS = np.array([DecisionKind.MAP, DecisionKind.SHOP, DecisionKind.REST_SITE, DecisionKind.TREASURE], np.int64)
+
+
+def check_run_only(r: Ragged) -> None:
+    """모드 0(전투) 행에 런 전용 결정이 있으면 예외: Ragged.from_obs에서 모드를 빠뜨렸거나 손으로 조립한 런 배치다
+    (12/07 사고 S1; 빠뜨리면 전투 밖 결정이 전투용 정책·가치 헤드로 가 조용히 틀린다). 검사만 하고 조립 결과는 바꾸지 않는다."""
+    bad = (r.modes() == 0) & np.isin(r.header[:, 1], RUN_ONLY_DECISIONS)
+    if bad.any():
+        i = int(np.flatnonzero(bad)[0])
+        raise ValueError(f"모드 0(전투) 행 {int(bad.sum())}개에 런 전용 결정이 있다(첫 행 {i}, 결정 {int(r.header[i, 1])}): "
+                         "런 프레임은 Ragged.from_obs(obs, mode=[MODE_RUN, ...])으로 모드를 넘긴다")
 
 
 def _groups(n_core: np.ndarray, K: int) -> list:
