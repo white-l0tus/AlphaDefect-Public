@@ -483,7 +483,12 @@ def compare(base: dict, cur: dict, moves: dict | None = None, expected: dict | N
         changed[m] = {k: [ns0[k], ns1[k]] for k in ns0 if k in ns1 and ns0[k] != ns1[k]}
         added[m] = sorted(k for k in ns1 if k not in ns0)
     imp_fail = {m: s for m, s in d1.get("imports", {}).items() if s != "ok"}
+    # a facade name whose new identity is exactly a pinned intended edit (expected_changes.json) is accepted, not "changed"
+    pinned = {f"func:{k.split(':', 1)[1]}:{v['record']['code'][:16]}" for k, v in (expected or {}).items() if not k.startswith("_")}
+    exp_ns = {m: sorted(k for k, (_, new) in v.items() if new in pinned) for m, v in changed.items()}
+    changed = {m: {k: v for k, v in c.items() if k not in exp_ns[m]} for m, c in changed.items()}
     fd = {"missing": {m: v for m, v in missing.items() if v}, "changed": {m: v for m, v in changed.items() if v},
+          "expected_changed": {m: v for m, v in exp_ns.items() if v},
           "added": {m: v for m, v in added.items() if v}, "import_failures": imp_fail,
           "switch_groups_same": d0["switch_groups"] == d1["switch_groups"]}
     fd["ok"] = not fd["missing"] and not fd["changed"] and not imp_fail and fd["switch_groups_same"]
@@ -514,13 +519,14 @@ def main(argv=None):
         base_inv = read_json(a.baseline)["F0-e"]
         for key in a.key:
             f = _locate(key)
-            if f is None or key not in base_inv:
-                ap.error(f"{key}: not an inventoried baseline function present in this tree")
+            if f is None:
+                ap.error(f"{key}: no such function in this tree")
             cur = func_record(f)
-            old = base_inv[key]
+            # not inventoried by F0-e (e.g. muon.select re-exported as train.muon_select): pinned for the F0-d facade identity only
+            old = base_inv.get(key) or {"code": None, "ast": None, "defaults": None, "globals": {}}
             gdiff = {n: [old["globals"].get(n), cur["globals"].get(n)] for n in sorted(set(old["globals"]) | set(cur["globals"]))
                      if old["globals"].get(n) != cur["globals"].get(n)}
-            expected[key] = {"reason": a.reason, "fields": [k for k in ("code", "ast", "defaults") if cur[k] != old[k]] + (["globals"] if gdiff else []),
+            expected[key] = {"reason": a.reason, "inventoried": key in base_inv, "fields": [k for k in ("code", "ast", "defaults") if cur[k] != old[k]] + (["globals"] if gdiff else []),
                              "globals_diff": gdiff, "record": {k: cur[k] for k in RECORD_KEYS}}
         expected = {"_doc": "F0-e pinned intended edits (fingerprints.py expect). See README 'Wave 1 사용법'.",
                     **{k: v for k, v in sorted(expected.items()) if not k.startswith("_")}}
