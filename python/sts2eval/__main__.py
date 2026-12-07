@@ -4,6 +4,10 @@
   worker DIR --shard wNNN          (내부: 발사기·join이 띄운다)
   join DIR --workers N · yield DIR --workers K · stop DIR · status DIR [--json]
   diff DIR_A DIR_B [--arm-a A] [--arm-b B] [--json] · canary SPEC --ckpt FILE --out DIR · doctor
+  report DIR [--agg NAME ...] [--arm A] [--out RDIR] · lint-md FILE ... · serve --ckpt FILE --socket PATH [...]
+
+접합(Wave 2 통합): 백엔드 rust-eval → `driver_rust.RustEvalDriver`(워커당 `sts2eval serve` 추론 서버 하나),
+내장 훅 → `hooks.HOOKS`, 리포트 → `hooks.AGGREGATORS` + `report.KorNames`·린트, 자원 계획·PID 파일·종료·게시판 → `pod`.
 
 종료 코드: 0 정상, 1 오류, 2 명세·사용법 오류, 3 카나리아 불합격, 4 승률 인계철선, 5 중지됨.
 종료는 PID 파일의 검증된 PID·PGID에만 한다(이름 패턴으로 찾아 죽이는 코드가 없다).
@@ -15,25 +19,34 @@ import dataclasses
 import importlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from itertools import groupby
 from pathlib import Path
 
-from .queue import Heartbeat, LeaseLost, QueueError, WorkQueue, sync_done, worker_token
-from .sink import ResumeMismatch, read_runs
-from .spec import ExperimentSpec, SpecError, load_spec, parse_spec
-
 THREAD_ENV = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "TORCH_NUM_THREADS")
+if __name__ == "__main__":      # python -m sts2eval: numpy(OpenBLAS)·torch가 임포트되기 전에 스레드 수를 고정한다(설계서 4.9절)
+    for _k in THREAD_ENV:
+        os.environ.setdefault(_k, "1")
+    os.environ.setdefault("RAYON_NUM_THREADS", "1")
+
+from . import pod  # noqa: E402  (스레드 고정 뒤에 임포트한다)
+from .queue import Heartbeat, LeaseLost, QueueError, WorkQueue, sync_done, worker_token  # noqa: E402
+from .sink import ResumeMismatch, read_runs  # noqa: E402
+from .spec import ExperimentSpec, SpecError, load_spec, parse_spec  # noqa: E402
 CANARY_SEEDS = tuple(f"CANARY{i:04d}" for i in range(24))
 CANARY_LOOSE_MISS, SEARCH_SLACK = 2, 4          # 느슨한 구성은 22/24 이상, 탐색 arm은 그리디 승수 − 4 이상
 TRIP_Z, TRIP_MARGIN, TRIP_MIN = 3.2905, 0.10, 30    # 99.9% 상한, 여유 10%p, 30판 이후
 EXIT_ERR, EXIT_USAGE, EXIT_CANARY, EXIT_TRIP, EXIT_STOPPED = 1, 2, 3, 4, 5
 SUPERVISE_S = 5.0
-DENY_COMM = {"sshd", "ssh", "tmux", "tmux: server", "bash", "sh", "zsh", "systemd", "init"}
+STOP_PATTERN = "sts2eval"                         # 종료 대상 명령줄에 반드시 있어야 하는 문자열(pod.verify_*)
+CORES_PER_WORKER = {"csharp": 2, "rust-envd": 2, "rust-eval": 2}   # 첫 계획은 워커당 2코어[추정](설계서 4.9절)
+PRESSURE_EVERY_S = 30.0
 
 
 def pin_threads(rayon: int = 1) -> None:
@@ -45,13 +58,14 @@ def pin_threads(rayon: int = 1) -> None:
         sys.modules["torch"].set_num_threads(int(os.environ["TORCH_NUM_THREADS"]))
 
 
-def set_nice(target: int) -> None:
-    """nice는 절대값으로 맞춘다(부모에게서 물려받은 값에 더하지 않는다). ionice는 best-effort 최하위."""
+def set_nice(target: int, profile: str | None = None) -> None:
+    """nice는 절대값으로 맞춘다(부모에게서 물려받은 값에 더하지 않는다). ionice는 프로파일(pod.PROFILES) 등급, 없으면 2·7."""
     cur = os.getpriority(os.PRIO_PROCESS, 0)
     if cur < target:
         os.setpriority(os.PRIO_PROCESS, 0, target)
+    cls = pod.PROFILES[profile].ionice if profile else ("-c", "2", "-n", "7")
     try:
-        subprocess.run(["ionice", "-c", "2", "-n", "7", "-p", str(os.getpid())], check=False, capture_output=True)
+        subprocess.run(["ionice", *cls, "-p", str(os.getpid())], check=False, capture_output=True)
     except OSError:
         pass
 
@@ -130,29 +144,37 @@ def resolve_expect(spec: ExperimentSpec, ckpt: str) -> tuple[float | None, str]:
 # ---------------------------------------------------------------- 실행 단위 조립
 
 def resolve_hooks(names) -> list:
-    """`모듈:클래스`는 그대로 임포트한다. 내장 이름은 `sts2eval.hooks.BUILTIN` 표 하나로 푼다(2H)."""
+    """`모듈:클래스`는 그대로 임포트한다. 내장 이름은 `sts2eval.hooks.HOOKS` 표 하나로 푼다(2H)."""
     out = []
     for n in names:
         if ":" in n:
             mod, cls = n.split(":", 1)
             out.append(getattr(importlib.import_module(mod), cls)())
             continue
-        try:
-            table = getattr(importlib.import_module("sts2eval.hooks"), "BUILTIN")
-        except (ModuleNotFoundError, AttributeError):
-            raise SpecError(f"내장 훅 {n!r}: sts2eval.hooks.BUILTIN이 아직 없다(2H). '모듈:클래스'로 지정한다") from None
-        if n not in table:
-            raise SpecError(f"모르는 내장 훅 {n!r}: {sorted(table)}")
-        out.append(table[n]())
+        from .hooks import HOOKS
+        if n not in HOOKS:
+            raise SpecError(f"모르는 내장 훅 {n!r}: {sorted(HOOKS)}")
+        out.append(HOOKS[n]())
     return out
+
+
+def _file_digest(path: Path) -> str:
+    import hashlib
+    h = hashlib.blake2b(digest_size=8)
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
 
 
 class Unit:
     """한 프로세스의 러너·풀·훅·샤드·arm별 드라이버(워커와 카나리아가 함께 쓴다)."""
 
     def __init__(self, spec: ExperimentSpec, ckpt: str, out: Path, shard: str, expect_fp: str | None = None):
+        self.spec, self.rust = spec, None
         if spec.backend == "rust-eval":
-            raise NotImplementedError("rust-eval 백엔드는 RustEvalDriver(2G, driver_rust.py) 통합 뒤 쓸 수 있다")
+            self._init_rust(spec, ckpt, Path(out), shard, expect_fp)
+            return
         from .driver_py import PyDriver, run_identity
         from .envpool import open_pool
         from .policy import MERGED, PolicyRunner, load_policy
@@ -176,7 +198,72 @@ class Unit:
                                     log_dir=out / "logs", select=sel[a], keep_actions=spec.keep_actions, worker=shard)
                         for a in spec.arms}
 
+    def _init_rust(self, spec: ExperimentSpec, ckpt: str, out: Path, shard: str, expect_fp: str | None) -> None:
+        """rust-eval: 청크마다 run_eval 한 번(arm별), 추론은 워커당 `sts2eval serve` 서버 하나(remote:소켓)."""
+        from contextlib import ExitStack
+
+        from sts2env.runtime import find_rust_bin
+
+        from .driver_rust import RustEvalDriver
+        from .policy import load_policy
+        from .sink import ShardSink, fingerprint
+        lp = load_policy(ckpt, weights=spec.weights, device="cpu")       # 계약·출처만(추론은 서버 프로세스가 한다)
+        self.lp, self.contract = lp, spec.apply(lp.contract)
+        if expect_fp is not None and self.contract.fingerprint() != expect_fp:
+            raise ResumeMismatch(f"{out}: 계약 지문이 run.json과 다르다({expect_fp} → {self.contract.fingerprint()})")
+        rust = spec.rust or {}
+        binary = find_rust_bin("run_eval", rust.get("binary"))
+        arm_args = {a: spec.rust_arm_args(a) for a in spec.arms}
+        ident = {"policy": dict(lp.provenance), "contract": self.contract.fingerprint(),
+                 "engine": {"backend": "rust-eval", "run_eval": _file_digest(Path(binary))}, "arm": "+".join(spec.arms),
+                 "limits": self.contract.limits.as_dict(), "hooks": {},
+                 "rust": {"arm_args": {a: list(v) for a, v in arm_args.items()}, "value_mode": rust.get("value_mode", "contract"),
+                          "precision": spec.precision}}
+        self.sink = ShardSink(out, ident, shard=shard, manifest={"spec": spec.as_dict(), "contract": self.contract.as_dict(),
+                                                                   "contract_fp": self.contract.fingerprint()})
+        # AF_UNIX 경로는 108바이트 제한이라 출력 디렉터리가 아니라 임시 디렉터리에 둔다(출력·샤드마다 고유)
+        sock = Path(tempfile.gettempdir()) / f"sts2eval-{fingerprint([str(out.resolve()), shard, os.getpid()])}.sock"
+        self.rust = {a: RustEvalDriver(model=rust.get("model", ckpt), socket_path=sock, binary=binary, arm=a, arm_args=arm_args[a],
+                                       spec=self.sink.fp, worker=shard) for a in spec.arms}
+        for d in self.rust.values():
+            d.context.update(asc=spec.ascension, character=self.contract.character)
+        self.raw_dir = out / "rust_raw" / shard
+        self.raw_dir.mkdir(parents=True, exist_ok=True)
+        self._stack = ExitStack()
+        try:
+            self._restart = self._stack.enter_context(next(iter(self.rust.values())).inference_server(
+                ckpt, device=spec.device, precision=spec.precision, value_mode=rust.get("value_mode", "contract"),
+                weights=spec.weights))
+        except BaseException:
+            self._stack.close()
+            self.sink.close()
+            raise
+
+    def _run_rust_chunk(self, tasks: list[dict], stop: threading.Event) -> None:
+        """arm별로 아직 기록되지 않은 시드만 모아 run_eval 한 번. 시드 우선 순서를 arm별로 묶어 프로세스 수를 줄인다.
+
+        run_eval 실행 중에는 중단할 수 없다(청크 경계에서만 stop을 본다). 이미 기록된 키는 쓰지 않는다(중복 0).
+        """
+        by_arm: dict[str, list[str]] = {}
+        for t in tasks:
+            key = {"arm": t["arm"], "seed": t["seed"], "asc": int(t["asc"]), "character": self.contract.character,
+                   "parent": None, "tag": None, "kind": "run"}
+            if not self.sink.has(key):
+                by_arm.setdefault(t["arm"], []).append(t["seed"])
+        for arm, seeds in by_arm.items():
+            if stop.is_set():
+                return
+            stem = self.raw_dir / f"{arm}_{seeds[0]}_{len(seeds)}"
+            seeds_file = stem.with_suffix(".seeds.json")
+            seeds_file.write_text(json.dumps(seeds), encoding="utf-8")
+            for rec in self.rust[arm].run_chunk(seeds_file, stem.with_suffix(".jsonl"), count=len(seeds),
+                                                restart_server=self._restart):
+                if not self.sink.has(rec["key"]):
+                    self.sink.write(rec)
+
     def run_chunk(self, tasks: list[dict], stop: threading.Event) -> None:
+        if self.rust is not None:
+            return self._run_rust_chunk(tasks, stop)
         from .contract import EpisodeKind, ResetSpec
         for arm, grp in groupby(tasks, key=lambda t: t["arm"]):
             if stop.is_set():
@@ -184,15 +271,42 @@ class Unit:
             self.drivers[arm].run([ResetSpec(EpisodeKind.RUN, t["seed"], ascension=int(t["asc"])) for t in grp], stop=stop)
 
     def close(self) -> None:
+        if self.rust is not None:
+            try:
+                self._stack.close()
+            finally:
+                self.sink.close()
+            return
         self.sink.close()
         self.pool.close()
 
 
+class PressureGate:
+    """실행 중 감시(설계서 4.9절): `PRESSURE_EVERY_S`마다 cgroup 사용량을 재고, 여유 코어·메모리 상한을 넘으면 새 청크를 임대하지 않는다."""
+
+    def __init__(self, every_s: float = PRESSURE_EVERY_S, probe=None, clock=time.monotonic):
+        self.every_s, self._probe, self._clock = every_s, probe or (lambda: pod.pressure(sample_s=3.0)), clock
+        self._at, self._last = -float("inf"), []
+
+    def __call__(self) -> list[str]:
+        if self._clock() - self._at >= self.every_s:
+            self._last, self._at = self._probe(), self._clock()
+            if self._last:
+                print(f"자원 압박: 새 청크 임대를 멈춘다 {self._last}", flush=True)
+        return self._last
+
+
 def work_loop(q: WorkQueue, sink, run_chunk, token: str, stop: threading.Event, stop_file: Path | None = None,
-              idle_s: float = 2.0, renew_s: float = 30.0) -> dict:
-    """청크를 임대해 돌린다. 중지·양보면 임대를 반납하고, 다 끝나면 `done`으로 옮긴다. 큐가 비면 끝난다."""
+              idle_s: float = 2.0, renew_s: float = 30.0, gate=None) -> dict:
+    """청크를 임대해 돌린다. 중지·양보면 임대를 반납하고, 다 끝나면 `done`으로 옮긴다. 큐가 비면 끝난다.
+
+    `gate()`가 비어 있지 않은 사유 목록을 돌려주면(자원 압박) 새 청크를 임대하지 않고 기다린다.
+    """
     st = {"done": 0, "released": 0, "lost": 0}
     while not stop.is_set() and not (stop_file is not None and stop_file.exists()):
+        if gate is not None and gate():
+            stop.wait(idle_s)
+            continue
         lease = q.claim(token)
         if lease is None:
             if q.finished():
@@ -214,72 +328,41 @@ def work_loop(q: WorkQueue, sink, run_chunk, token: str, stop: threading.Event, 
     return st
 
 
-# ---------------------------------------------------------------- 프로세스 안전(PID 파일만)
+# ---------------------------------------------------------------- 프로세스 안전(PID 파일만, pod.py에 위임)
 
-def _stat(pid: int) -> tuple[int, int]:
-    s = Path(f"/proc/{pid}/stat").read_text()
-    rest = s[s.rindex(")") + 2:].split()
-    return int(rest[1]), int(rest[2])          # ppid, pgrp
-
-
-def _ancestors() -> set[int]:
-    out, p = set(), os.getpid()
-    while p > 1:
-        out.add(p)
-        try:
-            p = _stat(p)[0]
-        except (FileNotFoundError, ValueError):
-            break
-    return out
+VERDICT = {"terminated": "TERM으로 종료", "killed": "KILL로 종료", "not_running": "이미 없다(PID 파일 정리)"}
 
 
 def check_target(pid: int, *, group: bool) -> str | None:
-    """종료해도 되는지. 거부 사유(문자열) 또는 None. 자기·조상·sshd·tmux·셸, sts2eval이 아닌 명령줄은 거부한다."""
-    anc = _ancestors()
-    if pid <= 1 or pid in anc:
-        return f"PID {pid}는 자기 자신이거나 조상 프로세스다"
+    """종료해도 되는지(pod.verify_target·verify_process). 거부 사유(문자열) 또는 None."""
     try:
-        cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
-        comm = Path(f"/proc/{pid}/comm").read_text().strip()
-    except FileNotFoundError:
-        return f"PID {pid}가 이미 없다"
-    if comm in DENY_COMM or "sts2eval" not in cmd:
-        return f"PID {pid}({comm}: {cmd[:80]!r})는 sts2eval 프로세스가 아니다(낡은 PID 파일)"
-    if group:
-        if os.getpgid(pid) != pid:
-            return f"PID {pid}는 프로세스 그룹 리더가 아니다"
-        for d in Path("/proc").iterdir():
-            if d.name.isdigit():
-                try:
-                    if _stat(int(d.name))[1] == pid and (int(d.name) in anc or
-                                                         (d / "comm").read_text().strip() in DENY_COMM - {"bash", "sh"}):
-                        return f"PGID {pid}에 조상 또는 sshd·tmux(PID {d.name})가 있다"
-                except (FileNotFoundError, ProcessLookupError, ValueError):
-                    pass
+        (pod.verify_target if group else pod.verify_process)(pod.read_procs(), pid, STOP_PATTERN, self_pid=os.getpid())
+    except pod.PodError as e:
+        return str(e)
     return None
 
 
-def terminate(pid: int, *, group: bool, wait_s: float = 20.0) -> str:
-    why = check_target(pid, group=group)
-    if why is not None:
-        return f"거부: {why}"
-    kill = (lambda s: os.killpg(pid, s)) if group else (lambda s: os.kill(pid, s))
-    kill(signal.SIGTERM)
-    t = time.monotonic() + wait_s
-    while time.monotonic() < t:
-        if not _alive(pid):
-            return f"TERM으로 종료({'PGID' if group else 'PID'} {pid})"
-        time.sleep(0.2)
-    if check_target(pid, group=group) is not None:      # 그사이 끝났거나 다른 프로세스가 PID를 물려받았다
-        return f"TERM 뒤 종료 확인(PID {pid})"
-    kill(signal.SIGKILL)
-    return f"KILL로 종료({'PGID' if group else 'PID'} {pid})"
+def terminate(pid_file: Path, *, wait_s: float = 20.0, guard: pod.PodGuard | None = None) -> str:
+    """PID 파일 하나의 검증된 종료. 독립 세션 리더면 그 그룹 전체(`PodGuard.stop`), 아니면 그 PID만(`stop_process`)."""
+    guard = guard or pod.PodGuard()
+    try:
+        pid, _ = pod.read_pid_file(pid_file)
+        p = pod.read_procs().get(pid)
+        group = p is not None and p.pgid == p.sid == pid
+        verdict = (guard.stop if group else guard.stop_process)(pid_file, STOP_PATTERN, term_wait_s=wait_s, kill_wait_s=10.0)
+    except pod.UnsafeStop as e:
+        return f"거부: {e}"
+    except FileNotFoundError:
+        return "PID 파일이 없다"
+    except pod.PodError as e:
+        return f"실패: {e}"
+    return f"{VERDICT[verdict]}({'PGID' if group else 'PID'} {pid})"
 
 
 def _pidof(path: Path) -> int | None:
     try:
-        return int(path.read_text().strip())
-    except (FileNotFoundError, ValueError):
+        return pod.read_pid_file(path)[0]
+    except (FileNotFoundError, pod.PodError):
         return None
 
 
@@ -316,7 +399,7 @@ def spawn_worker(out: Path, *, detach: bool) -> tuple[str, subprocess.Popen]:
     log = open(out / "logs" / f"{shard}.log", "ab")
     p = subprocess.Popen([sys.executable, "-m", "sts2eval", "worker", str(out), "--shard", shard], stdout=log,
                          stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=detach)
-    (out / "workers" / f"{shard}.pid").write_text(str(p.pid))
+    pod.write_pid_file(out / "workers" / f"{shard}.pid", p.pid)
     return shard, p
 
 
@@ -426,14 +509,48 @@ def cmd_run(a) -> int:
                           "canary": not a.no_canary and spec.canary.get("enabled", True),
                           "tripwire": {"expect": expect[0], "source": expect[1]}}, ensure_ascii=False, indent=1, default=str))
         return 0
-    set_nice(spec.nice)
+    set_nice(spec.nice, spec.profile)
+    n_workers = a.workers or spec.workers
+    try:                                                    # I-11: 계획이 cgroup 예산을 넘으면 띄우지 않는다
+        plan = pod.ResourcePlan.probe()
+        plan.check(n_workers, CORES_PER_WORKER[spec.backend])
+    except pod.PlanRejected as e:
+        print(f"자원 계획 거부: {e}", file=sys.stderr)
+        return EXIT_USAGE
     run = _prepare(spec, ckpt, out, contract, expect)
     q = WorkQueue.create(out, tasks, spec.chunk)
-    (out / "run.pid").write_text(str(os.getpid()))
+    pod.write_pid_file(out / "run.pid", os.getpid())
     for f in ("STOP", "ABORTED.json"):
         if (out / f).exists():
             print(f"{out / f}가 있다. 원인을 확인하고 지운 뒤 다시 실행한다", file=sys.stderr)
             return EXIT_ERR
+    job = re.sub(r"[^A-Za-z0-9_.-]", "_", f"sts2eval-{spec.name}-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}")
+    board = pod.JobBoard()
+    try:
+        board_on = board.register(job, owner=f"sts2eval {spec.name}", command=" ".join(["python -m sts2eval", *sys.argv[1:]]),
+                                  log_file=out / "launcher.log", pid_file=out / "run.pid",
+                                  processes=f"발사기 PID {os.getpid()}, 워커 {n_workers}개",
+                                  resources=f"CPU {n_workers * CORES_PER_WORKER[spec.backend]}코어(nice {spec.nice}) · "
+                                            f"장치 {spec.device} · 할당 {plan.cores}코어 중 다른 작업 {plan.other_cores}",
+                                  output=out, progress=f"0 / {len(tasks)}")
+    except pod.PodError as e:
+        print(f"게시판 등록 실패(계속 진행): {e}", file=sys.stderr)
+        board_on = False
+    code = EXIT_ERR
+    try:
+        code = _run_after_prepare(a, spec, ckpt, out, run, q, contract, n_workers)
+        return code
+    finally:
+        if board_on:
+            try:
+                board.finish(job, {0: "완료", EXIT_CANARY: "카나리아 불합격", EXIT_TRIP: "인계철선 중단",
+                                   EXIT_STOPPED: "중지됨"}.get(code, f"오류(종료 코드 {code})"),
+                             progress=f"기록 {len(read_runs(out)[0])} / {len(tasks)}")
+            except Exception as e:                      # 게시판 갱신 실패가 실행 결과를 가리지 않게 한다
+                print(f"게시판 종료 기록 실패: {e}", file=sys.stderr)
+
+
+def _run_after_prepare(a, spec: ExperimentSpec, ckpt: str, out: Path, run: dict, q: WorkQueue, contract, n_workers: int) -> int:
     if a.no_canary or not spec.canary.get("enabled", True):
         _jdump(out / "canary_skipped.json", {"time": time.time(), "by": "--no-canary" if a.no_canary else "spec"})
     elif not q.finished() and not (_jload(out / "canary.json") or {}).get("pass"):     # 끝난 큐에는 카나리아가 필요 없다
@@ -442,12 +559,21 @@ def cmd_run(a) -> int:
         if not v["pass"]:
             _abort(out, "canary", contract.as_dict(), spec, collate=contract.collate_kwargs())
             return EXIT_CANARY
-    return supervise(out, spec, q, a.workers or spec.workers, run, contract)
+    return supervise(out, spec, q, n_workers, run, contract)
 
 
 def supervise(out: Path, spec: ExperimentSpec, q: WorkQueue, n: int, run: dict, contract) -> int:
+    """워커 감독. SIGTERM·SIGINT(전경 Ctrl-C)는 워커에 TERM을 전해 임대를 반납시킨다. 끝나면 신호 처리기를 되돌린다."""
     stopping = threading.Event()
-    signal.signal(signal.SIGTERM, lambda *_: stopping.set())
+    old = {sig: signal.signal(sig, lambda *_: stopping.set()) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        return _supervise(out, spec, q, n, run, contract, stopping)
+    finally:
+        for sig, h in old.items():
+            signal.signal(sig, h)
+
+
+def _supervise(out: Path, spec: ExperimentSpec, q: WorkQueue, n: int, run: dict, contract, stopping: threading.Event) -> int:
     procs = [spawn_worker(out, detach=False)[1] for _ in range(n if not q.finished() else 0)]
     arm = spec.tripwire.get("arm", spec.arms[0])
     code = 0
@@ -489,16 +615,17 @@ def cmd_worker(a) -> int:
     out = Path(a.dir)
     run = _jload(out / "run.json")
     spec = _spec_of(run)
-    set_nice(spec.nice)
+    set_nice(spec.nice, spec.profile)
     pidf = out / "workers" / f"{a.shard}.pid"
     pidf.parent.mkdir(exist_ok=True)
-    pidf.write_text(str(os.getpid()))
+    pod.write_pid_file(pidf, os.getpid())
     stop = threading.Event()
-    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    for sig in (signal.SIGTERM, signal.SIGINT):         # 양보·중지·Ctrl-C: 진행 중인 런을 버리고 임대를 반납한다
+        signal.signal(sig, lambda *_: stop.set())
     try:
         u = Unit(spec, run["ckpt"], out, a.shard, run["contract_fp"])
         try:
-            st = work_loop(WorkQueue(out), u.sink, u.run_chunk, worker_token(a.shard), stop, out / "STOP")
+            st = work_loop(WorkQueue(out), u.sink, u.run_chunk, worker_token(a.shard), stop, out / "STOP", gate=PressureGate())
         finally:
             u.close()
         print(f"{a.shard}: {st}", flush=True)
@@ -517,9 +644,10 @@ def cmd_join(a) -> int:
 
 
 def cmd_yield(a) -> int:
-    live = live_workers(Path(a.dir))
+    out = Path(a.dir)
+    live = live_workers(out)
     for shard in sorted(live, reverse=True)[:a.workers]:
-        print(f"양보 {shard}: {terminate(live[shard], group=False)}")
+        print(f"양보 {shard}: {terminate(out / 'workers' / f'{shard}.pid')}")
     return 0
 
 
@@ -527,9 +655,9 @@ def cmd_stop(a) -> int:
     out = Path(a.dir)
     pid = _pidof(out / "run.pid")
     if pid is not None and _alive(pid):
-        print(f"발사기: {terminate(pid, group=os.getpgid(pid) == pid)}")
-    for shard, wpid in live_workers(out).items():
-        print(f"워커 {shard}: {terminate(wpid, group=False)}")
+        print(f"발사기: {terminate(out / 'run.pid')}")
+    for shard in live_workers(out):
+        print(f"워커 {shard}: {terminate(out / 'workers' / f'{shard}.pid')}")
     return 0
 
 
@@ -600,6 +728,58 @@ def cmd_canary(a) -> int:
     return 0 if v["pass"] else EXIT_CANARY
 
 
+def cmd_report(a) -> int:
+    """기록 → 집계기(`hooks.AGGREGATORS`) → 한국어 명칭(`report.KorNames`) → 린트 통과한 Markdown·CSV."""
+    from .hooks import AGGREGATORS
+    from .report import KorNames, LintError
+    d = Path(a.dir)
+    recs, _ = read_runs(d)
+    names = a.agg or list(_spec_of(_jload(d / "run.json")).report if (d / "run.json").is_file() else [])
+    if not names:
+        raise SpecError("집계기가 없다(--agg 또는 명세 report = [...])")
+    bad = sorted(set(names) - set(AGGREGATORS))
+    if bad:
+        raise SpecError(f"모르는 집계기 {bad}: {sorted(AGGREGATORS)}")
+    arms = [a.arm] if a.arm else sorted({r["key"]["arm"] for r in recs})
+    kor = KorNames(a.names)
+    out, code = Path(a.out) if a.out else d / "report", 0
+    for arm in arms:
+        rs = [r for r in recs if r["key"]["arm"] == arm]
+        for name in names:
+            agg = AGGREGATORS[name]()
+            summary = agg.reduce(rs)
+            dest = out / arm if len(arms) > 1 or a.arm is None else out
+            try:
+                paths = agg.render(summary, kor).save(dest, kor)
+            except LintError as e:
+                print(f"리포트 거부 {arm}/{name}: {e}", file=sys.stderr)
+                code = EXIT_ERR
+                continue
+            _jdump(dest / f"{name}.summary.json", summary)
+            print(f"{arm}/{name}: " + ", ".join(map(str, paths)))
+    return code
+
+
+def cmd_lint_md(a) -> int:
+    from .report import lint_markdown
+    n = 0
+    for f in a.files:
+        for issue in lint_markdown(Path(f).read_text(encoding="utf-8")):
+            print(f"{f}:{issue}")
+            n += 1
+    print(f"표기 린트: {len(a.files)}개 파일, 위반 {n}건", file=sys.stderr)
+    return EXIT_ERR if n else 0
+
+
+def cmd_serve(argv: list[str]) -> int:
+    """ADINFER1 추론 서버(`policy_batch.serve`). torch 임포트 전에 스레드를 고정하고 nice 10(`search` 프로파일의 서버 몫)."""
+    pin_threads()
+    set_nice(pod.PROFILES["search"].server_nice)
+    from .policy_batch import serve
+    serve(argv)
+    return 0
+
+
 def cmd_doctor(a) -> int:
     from importlib.util import find_spec
 
@@ -607,12 +787,21 @@ def cmd_doctor(a) -> int:
     print(doctor())
     threads = ", ".join(f"{k}={os.environ.get(k, '-')}" for k in THREAD_ENV)
     print(f"python {sys.version.split()[0]} · 스레드 {threads}")
-    for m in ("torch", "sts2eval.pod", "sts2eval.hooks", "sts2eval.report", "sts2eval.driver_rust"):
+    for m in ("torch", "sts2eval.pod", "sts2eval.hooks", "sts2eval.report", "sts2eval.driver_rust", "sts2eval.policy_batch"):
         print(f"[{'정상' if find_spec(m) else '없음'}] {m}")
+    try:
+        plan = pod.ResourcePlan.probe(sample_s=1.0)
+        print(f"cgroup 할당 {plan.cores}코어 · 여유 {pod.spare_cores(plan.cores)} · 다른 작업 {plan.other_cores} · "
+              f"CPU 예산 {plan.cpu_budget()} · 메모리 잔여 {plan.mem_budget() >> 20} MiB")
+    except (OSError, ValueError, KeyError) as e:
+        print(f"[없음] 자원 계획: {e}")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["serve"]:                   # 인자는 policy_batch.serve가 그대로 해석한다
+        return cmd_serve(argv[1:])
     ap = argparse.ArgumentParser(prog="python -m sts2eval")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("run")
@@ -645,9 +834,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--ckpt")
     p.add_argument("--out", required=True)
     sub.add_parser("doctor")
+    p = sub.add_parser("report")
+    p.add_argument("dir")
+    p.add_argument("--agg", nargs="+")
+    p.add_argument("--arm")
+    p.add_argument("--out")
+    p.add_argument("--names", help="localization_kor 루트(기본: STS2_LOCALIZATION_KOR 또는 자동 탐색)")
+    sub.add_parser("lint-md").add_argument("files", nargs="+")
+    sub.add_parser("serve", help="ADINFER1 추론 서버(인자는 python -m sts2eval.policy_batch --help)")
     a = ap.parse_args(argv)
     fn = {"run": cmd_run, "worker": cmd_worker, "join": cmd_join, "yield": cmd_yield, "stop": cmd_stop, "status": cmd_status,
-          "diff": cmd_diff, "canary": cmd_canary, "doctor": cmd_doctor}[a.cmd]
+          "diff": cmd_diff, "canary": cmd_canary, "doctor": cmd_doctor, "report": cmd_report, "lint-md": cmd_lint_md}[a.cmd]
     try:
         return fn(a)
     except (SpecError, QueueError, ResumeMismatch) as e:

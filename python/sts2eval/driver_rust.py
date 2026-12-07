@@ -126,7 +126,7 @@ class RustEvalDriver:
     def inference_server(self, checkpoint, *, device, precision="fp32_strict", value_mode="contract",
                          weights="auto", timeout=180):
         """GPU당 서버 하나. 반환된 재시작 함수를 run_chunk에 전달할 수 있다."""
-        cmd = [sys.executable, "-m", "sts2eval.policy_batch", "--ckpt", os.fspath(checkpoint),
+        cmd = [sys.executable, "-m", "sts2eval", "serve", "--ckpt", os.fspath(checkpoint),
                "--device", device, "--socket", self.socket_path, "--precision", precision,
                "--value-mode", value_mode, "--weights", weights]
         process = None

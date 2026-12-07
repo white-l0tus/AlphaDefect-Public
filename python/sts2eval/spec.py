@@ -20,6 +20,11 @@ route_summary = false
 expect = 0.83
 [canary]
 golden = "experiments/evalkit/golden/fool_v36500_canary.jsonl"
+[rust]                                  # backend = "rust-eval"에서만. greedy 외 arm은 run_eval 인자를 반드시 적는다
+binary = "/path/to/run_eval"            # 없으면 sts2env.runtime.find_rust_bin("run_eval")
+model = "fool_v36500.onnx"              # run_eval --model(없으면 체크포인트 경로). 추론은 remote:소켓(sts2eval serve)
+value_mode = "contract"
+arm_args = { ad_search = ["--mode", "mcts", "--ad", "on"] }
 ```
 """
 from __future__ import annotations
@@ -38,9 +43,11 @@ PRECISIONS = ("fp32_strict", "bf16_trunk")
 PROFILES = ("quiet-cpu", "gpu-shared", "search")
 PROFILE_NICE = {"quiet-cpu": 15, "gpu-shared": 10, "search": 15, None: 10}
 KEYS = {"name", "backend", "seeds", "ascension", "arms", "weights", "precision", "profile", "device", "envs", "workers", "chunk",
-        "hooks", "report", "limits", "override", "tripwire", "canary", "keep_actions", "ckpt"}
+        "hooks", "report", "limits", "override", "tripwire", "canary", "keep_actions", "ckpt", "rust"}
 TABLES = {"limits": {"reason", "preset", "run_steps", "combat_steps", "fight_steps", "time_s", "kill_grace_s"},
-          "override": None, "tripwire": {"expect", "margin", "min_runs", "arm"}, "canary": {"enabled", "golden"}}
+          "override": None, "tripwire": {"expect", "margin", "min_runs", "arm"}, "canary": {"enabled", "golden"},
+          "rust": {"binary", "model", "value_mode", "arm_args"}}
+RUST_GREEDY_ARGS = ("--mode", "greedy")
 
 
 class SpecError(ValueError):
@@ -69,11 +76,14 @@ class ExperimentSpec:
     canary: dict = field(default_factory=dict)
     keep_actions: bool = False
     ckpt: str | None = None
+    rust: dict | None = None            # rust-eval 전용 {"binary", "model", "value_mode", "arm_args": {arm: [인자...]}}
     source: str | None = None
 
     def as_dict(self) -> dict:
         d = dataclasses.asdict(self)
         d.pop("source")
+        if d["rust"] is None:           # rust-eval이 아닌 명세의 지문은 [rust] 도입 전과 같다
+            d.pop("rust")
         return d
 
     def fingerprint(self) -> str:
@@ -86,6 +96,11 @@ class ExperimentSpec:
     def tasks(self) -> list[dict]:
         """시드 우선·arm 안쪽 순서(같은 청크에 짝이 함께 들어가 CRN 짝비교가 일찍 쌓이고 인계철선 arm도 처음부터 돈다)."""
         return [{"arm": a, "seed": s, "asc": self.ascension} for s in self.seeds for a in self.arms]
+
+    def rust_arm_args(self, arm: str) -> tuple[str, ...]:
+        """rust-eval arm의 run_eval 인자. greedy는 기본 `--mode greedy`, 그 밖의 arm은 명세에 있어야 한다(parse_spec이 검사)."""
+        args = ((self.rust or {}).get("arm_args") or {}).get(arm)
+        return tuple(args) if args is not None else RUST_GREEDY_ARGS
 
     def limits_obj(self, base: Limits) -> Limits:
         if not self.limits:
@@ -149,7 +164,8 @@ def parse_spec(raw: dict, source: str | None = None) -> ExperimentSpec:
                        chunk=int(raw.get("chunk", 50 if raw["backend"] == "rust-eval" else 8)), hooks=tuple(raw.get("hooks", ())),
                        report=tuple(raw.get("report", ())), limits=raw.get("limits"), override=raw.get("override"),
                        tripwire=dict(raw.get("tripwire", {})), canary=dict(raw.get("canary", {})),
-                       keep_actions=bool(raw.get("keep_actions", False)), ckpt=raw.get("ckpt"), source=source)
+                       keep_actions=bool(raw.get("keep_actions", False)), ckpt=raw.get("ckpt"),
+                       rust=dict(raw["rust"]) if "rust" in raw else None, source=source)
     if s.backend not in BACKENDS:
         raise SpecError(f"backend는 {BACKENDS} 중 하나")
     if s.precision not in PRECISIONS:
@@ -160,6 +176,22 @@ def parse_spec(raw: dict, source: str | None = None) -> ExperimentSpec:
         raise SpecError("arms는 비어 있지 않고 중복이 없어야 한다")
     if s.backend != "rust-eval" and set(s.arms) - set(PY_ARMS):
         raise SpecError(f"{s.backend} 백엔드(PyDriver)의 arm은 {PY_ARMS}만 된다. 탐색 arm은 backend = \"rust-eval\"")
+    if s.rust is not None and s.backend != "rust-eval":
+        raise SpecError("[rust]는 backend = \"rust-eval\"에서만 쓴다")
+    if s.backend == "rust-eval":
+        arm_args = (s.rust or {}).get("arm_args") or {}
+        if not isinstance(arm_args, dict) or not all(isinstance(v, list) and all(isinstance(x, str) for x in v)
+                                                     for v in arm_args.values()):
+            raise SpecError("[rust].arm_args는 {arm = [\"인자\", ...]} 표")
+        if set(arm_args) - set(s.arms):
+            raise SpecError(f"[rust].arm_args에 arms 밖의 arm이 있다: {sorted(set(arm_args) - set(s.arms))}")
+        missing = [a for a in s.arms if a != "greedy" and a not in arm_args]
+        if missing:
+            raise SpecError(f"rust-eval의 탐색 arm {missing}은 [rust].arm_args에 run_eval 인자를 적는다(조용한 기본값 없음)")
+        if s.hooks:
+            raise SpecError("rust-eval은 스텝 훅을 돌리지 않는다(run_eval 기록의 diagnostics·search만 남는다)")
+        if s.ascension != 10:
+            raise SpecError("rust-eval(run_eval)은 승천 10만 돈다")
     if min(s.envs, s.workers, s.chunk) < 1:
         raise SpecError("envs·workers·chunk ≥ 1")
     if s.precision == "bf16_trunk" and not s.device.startswith("cuda"):

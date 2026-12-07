@@ -14,7 +14,6 @@ import subprocess
 import sys
 import threading
 import time
-from importlib.util import find_spec
 from pathlib import Path
 
 import pytest
@@ -325,7 +324,8 @@ def test_spec_tasks_seed_major_and_seed_formats():
                     "arms": ["greedy", "merged"], "ascension": 10})
     assert s.seeds == ("W09998", "W09999", "W10000")     # 집합 전체가 같은 자릿수
     assert [(t["seed"], t["arm"]) for t in s.tasks()][:3] == [("W09998", "greedy"), ("W09998", "merged"), ("W09999", "greedy")]
-    assert parse_spec({"name": "x", "backend": "rust-eval", "seeds": ["A"], "weights": "ema", "arms": ["greedy", "ad"]}).chunk == 50
+    assert parse_spec({"name": "x", "backend": "rust-eval", "seeds": ["A"], "weights": "ema", "arms": ["greedy", "ad"],
+                       "rust": {"arm_args": {"ad": ["--mode", "mcts"]}}}).chunk == 50
 
 
 def _contract(tmp_path):
@@ -490,10 +490,12 @@ def test_resolve_hooks_module_class():
     assert isinstance(cli.resolve_hooks(["test_sts2eval_queue_cli:Probe"])[0], Probe)
 
 
-@pytest.mark.skipif(find_spec("sts2eval.hooks") is not None, reason="2H 통합 뒤에는 내장 표가 있다")
-def test_resolve_builtin_hook_before_2h_is_explicit_error():
-    with pytest.raises(SpecError, match="BUILTIN"):
-        cli.resolve_hooks(["card_stats"])
+def test_resolve_builtin_hooks_from_2h_table():
+    from sts2eval.hooks import HOOKS
+    hooks = cli.resolve_hooks(["card_stats", "route"])
+    assert [type(h) for h in hooks] == [HOOKS["card_stats"], HOOKS["route"]]
+    with pytest.raises(SpecError, match="모르는 내장 훅"):
+        cli.resolve_hooks(["diagnostics_typo"])
 
 
 # ---------------------------------------------------------------- CLI 스모크
@@ -598,6 +600,29 @@ def test_cli_stop_terminates_verified_session_only(tmp_path, capsys):
                 p.wait()
 
 
+def test_cli_stop_reads_pod_pid_files_and_refuses_reused_pid(tmp_path, capsys):
+    """CLI가 쓰는 PID 파일은 pod 형식(PID + 시작 시각). 시작 시각이 다르면(PID 재사용) 신호를 보내지 않는다."""
+    from sts2eval import pod
+    out = tmp_path / "o"
+    (out / "workers").mkdir(parents=True)
+    w = _dummy(tmp_path, "sts2eval-worker", session=False)
+    try:
+        time.sleep(0.3)
+        pf = out / "workers" / "w000.pid"
+        pod.write_pid_file(pf, w.pid)
+        assert cli._pidof(pf) == w.pid and pod.read_pid_file(pf)[1] is not None
+        pf.write_text(f"{w.pid}\n{pod.read_pid_file(pf)[1] + 1}\n")         # 다른 프로세스가 물려받은 PID 흉내
+        assert "이미 없다" in cli.terminate(pf) and not pf.exists()    # 기록된 프로세스는 끝났다: 신호 없이 낡은 PID 파일만 정리
+        time.sleep(0.2)
+        assert w.poll() is None                                          # PID를 물려받은 프로세스는 건드리지 않는다
+        pod.write_pid_file(pf, w.pid)
+        assert "TERM으로 종료(PID" in cli.terminate(pf) and w.wait(10) is not None and not pf.exists()
+    finally:
+        if w.poll() is None:
+            w.kill()
+            w.wait()
+
+
 def test_cli_yield_terms_k_workers(tmp_path, capsys):
     out = tmp_path / "o"
     (out / "workers").mkdir(parents=True)
@@ -614,3 +639,174 @@ def test_cli_yield_terms_k_workers(tmp_path, capsys):
             if p.poll() is None:
                 p.kill()
                 p.wait()
+
+
+# ---------------------------------------------------------------- Wave 2 접합(통합 브랜치)
+
+def test_package_import_is_lazy_and_cli_pins_threads_before_numpy():
+    """`import sts2eval`은 torch·numpy를 불러오지 않는다(2E 보고 이슈 #2). `python -m sts2eval`은 그 전에 스레드를 1로 고정한다."""
+    env = {k: v for k, v in os.environ.items() if k not in cli.THREAD_ENV + ("RAYON_NUM_THREADS",)}
+    env["PYTHONPATH"] = str(PY)
+    code = ("import sys, sts2eval; assert 'torch' not in sys.modules and 'numpy' not in sys.modules, sorted(sys.modules)\n"
+            "assert sts2eval.PodGuard.__module__ == 'sts2eval.pod' and 'torch' not in sys.modules\n"
+            "import sts2eval.__main__; assert 'torch' not in sys.modules\nprint('ok')")
+    assert subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True).stdout.strip() == "ok"
+    probe = ("import runpy, sys, os\nsys.argv = ['sts2eval', '--help']\n"
+             "try:\n    runpy.run_module('sts2eval', run_name='__main__')\nexcept SystemExit:\n    pass\n"
+             "print([os.environ.get(k) for k in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'TORCH_NUM_THREADS', 'RAYON_NUM_THREADS')])")
+    out = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, check=True).stdout
+    assert out.strip().splitlines()[-1] == "['1', '1', '1', '1']"
+
+
+def test_package_exports_wave2_symbols():
+    import sts2eval
+    for name in ("PodGuard", "ResourcePlan", "JobBoard", "WorkQueue", "ExperimentSpec", "RustEvalDriver", "HOOKS", "AGGREGATORS",
+                 "KorNames", "lint_markdown", "Report", "md_table", "PolicyRunner", "ShardSink"):
+        assert getattr(sts2eval, name) is not None and name in sts2eval.__all__
+    with pytest.raises(AttributeError):
+        sts2eval.no_such_symbol
+
+
+def test_spec_rust_table():
+    base = {"name": "x", "backend": "rust-eval", "seeds": ["A"], "weights": "ema", "arms": ["greedy", "ad"]}
+    s = parse_spec({**base, "rust": {"arm_args": {"ad": ["--mode", "mcts", "--ad", "on"]}, "model": "m.onnx"}})
+    assert s.rust_arm_args("greedy") == ("--mode", "greedy") and s.rust_arm_args("ad") == ("--mode", "mcts", "--ad", "on")
+    for raw, msg in (({**base}, "arm_args"),                                                    # 탐색 arm에 조용한 기본값 없음
+                     ({**base, "rust": {"arm_args": {"zz": []}}}, "arms 밖"),
+                     ({**base, "rust": {"arm_args": {"ad": []}, "bogus": 1}}, "모르는 키"),
+                     ({**base, "rust": {"arm_args": {"ad": []}}, "hooks": ["card_stats"]}, "훅"),
+                     ({**base, "rust": {"arm_args": {"ad": []}}, "ascension": 9}, "승천 10"),
+                     ({"name": "x", "backend": "csharp", "seeds": ["A"], "weights": "ema", "rust": {}}, "에서만 쓴다")):
+        with pytest.raises(SpecError, match=msg):
+            parse_spec(raw)
+    # [rust]가 없는 명세의 지문은 [rust] 도입 전과 같다(이미 쓴 run.json과 재개 호환)
+    cs = parse_spec({"name": "x", "backend": "csharp", "seeds": ["A"], "weights": "ema"})
+    assert "rust" not in cs.as_dict() and cli._spec_of({"spec": cs.as_dict()}) == cs
+
+
+def test_rust_eval_unit_runs_chunks_through_driver(tmp_path, monkeypatch):
+    """backend = "rust-eval": 청크의 arm별 미기록 시드만 run_eval 한 번에 넘기고, 결과를 샤드에 중복 없이 쓴다."""
+    from sts2eval import driver_rust
+    from sts2eval.policy import load_policy
+
+    c0, blob, torch = _contract(tmp_path)
+    from sts2rl.catalog import Catalog
+    from sts2rl.model import ModelConfig, PolicyValueNet
+    net = PolicyValueNet(ModelConfig(**blob["config"]["model"]))
+    ck = tmp_path / "c.pt"
+    torch.save({**blob, "vocab_n": Catalog().vocab_size, "state": net.state_dict(), "content_names": list(net.content_names)}, ck)
+    binary = tmp_path / "run_eval"
+    binary.write_text("""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+a = sys.argv
+seeds = json.loads(Path(a[a.index('--seeds') + 1]).read_text())
+start, count = int(a[a.index('--start') + 1]), int(a[a.index('--count') + 1])
+mode = a[a.index('--mode') + 1]
+Path(a[a.index('--out') + 1]).write_text(''.join(json.dumps(dict(seed=s, win=int(mode == 'mcts'), stuck=0, floor=9, act=0))
+                                              + chr(10) for s in seeds[start:start + count]))
+""")
+    binary.chmod(0o755)
+    calls = []
+
+    class FakeServer:
+        def __init__(self, *a, **k):
+            calls.append(("server", k["device"], k["precision"]))
+
+        def __enter__(self):
+            return lambda: calls.append(("restart",))
+
+        def __exit__(self, *exc):
+            calls.append(("server_stop",))
+
+    monkeypatch.setattr(driver_rust.RustEvalDriver, "inference_server", lambda self, *a, **k: FakeServer(*a, **k))
+    spec = parse_spec({"name": "r", "backend": "rust-eval", "seeds": ["A", "B", "C"], "weights": "state", "arms": ["greedy", "ad"],
+                       "rust": {"binary": str(binary), "arm_args": {"ad": ["--mode", "mcts"]}}})
+    out = tmp_path / "o"
+    u = cli.Unit(spec, str(ck), out, "w000")
+    try:
+        assert u.contract.fingerprint() == spec.apply(load_policy(ck, weights="state").contract).fingerprint()
+        u.run_chunk(spec.tasks()[:4], threading.Event())         # A·B 두 시드 × 두 arm
+        u.run_chunk(spec.tasks(), threading.Event())             # 재임대: 이미 기록된 A·B는 건너뛴다
+    finally:
+        u.close()
+    recs, dups = read_runs(out)
+    assert dups == 0 and sorted((r["key"]["arm"], r["key"]["seed"]) for r in recs) == [
+        ("ad", "A"), ("ad", "B"), ("ad", "C"), ("greedy", "A"), ("greedy", "B"), ("greedy", "C")]
+    assert all(r["result"]["win"] == (r["key"]["arm"] == "ad") for r in recs)
+    assert {r["prov"]["backend"] for r in recs} == {"rust-eval"} and {r["key"]["character"] for r in recs} == {u.contract.character}
+    raws = sorted(p.name for p in (out / "rust_raw" / "w000").glob("*.jsonl"))
+    assert raws == ["ad_A_2.jsonl", "ad_C_1.jsonl", "greedy_A_2.jsonl", "greedy_C_1.jsonl"]     # arm별 한 번씩, 남은 시드만
+    assert calls == [("server", "cpu", "fp32_strict"), ("server_stop",)]
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert manifest["identity"]["engine"]["backend"] == "rust-eval" and manifest["identity"]["rust"]["arm_args"]["ad"] == ["--mode", "mcts"]
+
+
+def test_cli_lint_md(tmp_path, capsys):
+    good, bad = tmp_path / "good.md", tmp_path / "bad.md"
+    good.write_text("# 제목\n\n- **풀**의 승률 40.9%\n", encoding="utf-8")
+    bad.write_text("# 제목\n\n수식 $x^2$ 와 범위 1~2\n", encoding="utf-8")
+    assert cli.main(["lint-md", str(good)]) == 0
+    assert cli.main(["lint-md", str(good), str(bad)]) == cli.EXIT_ERR
+    txt = capsys.readouterr().out
+    assert "bad.md:" in txt and "latex" in txt and "good.md:" not in txt
+
+
+def test_cli_report_from_run_dir(tmp_path, capsys):
+    from sts2eval.report import KorNames
+    try:
+        KorNames()
+    except FileNotFoundError as e:
+        pytest.skip(str(e))
+    d = tmp_path / "run"
+    with ShardSink(d, IDENT, shard="w000") as sink:
+        for i, (win, counts) in enumerate(((True, {"HOBBLING_SHOT": [1, 0, 0, 1, 0, 0]}), (False, {"HOBBLING_SHOT": [1, 0, 0, 0, 0, 0]}))):
+            r = run_rec(f"R{i}", win, 10)
+            r["hooks"] = {"card_stats": counts}
+            sink.write(r)
+    assert cli.main(["report", str(d), "--agg", "card_stats"]) == 0
+    rdir = d / "report" / "greedy"
+    md = (rdir / "card_stats.md").read_text(encoding="utf-8")
+    assert "**발목 사격** (`HOBBLING_SHOT`)" in md and (rdir / "card_stats.csv").is_file()
+    assert json.loads((rdir / "card_stats.summary.json").read_text())["runs"] == 2
+    assert cli.main(["report", str(d)]) == cli.EXIT_USAGE                      # 집계기 없음(run.json도 없다)
+    assert cli.main(["report", str(d), "--agg", "nope"]) == cli.EXIT_USAGE
+
+
+def test_cli_serve_dispatches_after_pinning(monkeypatch):
+    import sts2eval.policy_batch as pb
+    seen = {}
+    monkeypatch.setattr(pb, "serve", lambda argv: seen.update(argv=argv, omp=os.environ.get("OMP_NUM_THREADS")))
+    monkeypatch.setattr(cli, "set_nice", lambda *a, **k: seen.update(nice=a))
+    assert cli.main(["serve", "--ckpt", "x.pt", "--socket", "/tmp/s.sock"]) == 0
+    assert seen == {"argv": ["--ckpt", "x.pt", "--socket", "/tmp/s.sock"], "omp": "1", "nice": (10,)}
+
+
+def test_pressure_gate_blocks_claims_and_rate_limits():
+    t = [0.0]
+    calls = []
+
+    def probe():
+        calls.append(t[0])
+        return ["cpu: 99 > 96코어"] if len(calls) == 1 else []
+
+    gate = cli.PressureGate(every_s=30.0, probe=probe, clock=lambda: t[0])
+    assert gate() and gate() and calls == [0.0]             # 30초 안에는 다시 재지 않는다
+    t[0] = 31.0
+    assert gate() == [] and calls == [0.0, 31.0]
+
+
+def test_work_loop_does_not_claim_under_pressure(tmp_path):
+    q = WorkQueue.create(tmp_path, tasks_of(2, arms=("greedy",)), 2)
+    stop = threading.Event()
+    n = [0]
+
+    def gate():
+        n[0] += 1
+        if n[0] >= 3:
+            stop.set()
+        return ["mem"]
+
+    with ShardSink(tmp_path, IDENT, shard="w000") as sink:
+        st = cli.work_loop(q, sink, fake_runner(sink), "w000+h+1", stop, idle_s=0.0, gate=gate)
+    assert st == {"done": 0, "released": 0, "lost": 0} and q.counts()["pending"] == 1
