@@ -54,6 +54,7 @@ from .actor_explore import (  # noqa: F401
     explore_choice, explore_logmu, explore_spec, swap_dist,
 )
 from .actor_rewards import boss_score, deck_potential, hp_potential, milestone_scale, ramp, rare_mask, settle_discards  # noqa: F401
+from .actor_rewards import boss3_first_reward, milestone_rewards, settle_terminal, shape_deck, shape_hp_relic
 from .actor_labels import co_labels, combat_aux_labels, future_labels  # noqa: F401
 
 # F0-d 자리표시자(설계서 4.7절): 다시 대입되는 전역은 쓰는 모듈(actor_rewards.py 의 rare_mask)에만 둔다. 기준선 이름공간 호환용이고 읽는 곳이 없다.
@@ -536,14 +537,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
             t.hp_last = hp_potential(cfg, o.hp, o.max_hp, t.max_hp)
             t.relic_phi = cfg.relic_coef * relics_held(o)
         elif t.mode == MODE_RUN:
-            phi = hp_potential(cfg, o.hp, o.max_hp, t.max_hp)
-            if phi != t.hp_last:                                          # 血量塑形：势能变化记在导致变化的那一步
-                reward_event(t, "hp_potential", phi - t.hp_last)
-                t.rewards[-1] += phi - t.hp_last; t.hp_shaped += phi - t.hp_last; t.hp_last = phi
-            phi = cfg.relic_coef * relics_held(o)
-            if phi != t.relic_phi:                                        # 遗物势能：记在拿到（失去）遗物的那一步
-                reward_event(t, "relic_potential", phi - t.relic_phi)
-                t.rewards[-1] += phi - t.relic_phi; t.relic_shaped += phi - t.relic_phi; t.relic_phi = phi
+            shape_hp_relic(cfg, t, o)
             if t.room is not None and (not o.in_combat or o.done):        # 战斗结束：非 Boss 战按净掉血扣分，记在最后一步
                 if t.co_pred is not None:       # 跳过稳赢战斗：够条件但真打了的战斗，打完更新校准偏差、平均步数与药水头的校准统计
                     key, pm, mx0, vids, pps, step0 = t.co_pred
@@ -568,18 +562,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
                 if t.room == "Boss" and not o.stuck:
                     act, _, enc = t.cb_key.split(":", 2)
                     t.bosses.append([f"{act}:{enc}", not o.done or o.victory])
-                    # 第三幕（A10 连打两个 Boss）打赢第一个、局还没结束：里程碑奖励（2026-10-26 起，默认 0）
-                    if act == "2" and not o.done and sum(1 for b in t.bosses if b[0].startswith("2:")) == 1:
-                        ms = milestone_scale(cfg, t.version); t.ms_full += cfg.act3_boss_reward
-                        t.rewards[-1] += ms * cfg.act3_boss_reward
-                        reward_event(t, "boss3_first", ms * cfg.act3_boss_reward)
-                        # 第三幕中途余血奖励（config.boss3_hp_coef，铁甲战士决策记录第 25 条）：按进第二个 Boss 时“不加血时还剩几成血”给
-                        if cfg.boss3_hp_coef:
-                            bh = int((getattr(t, "req", None) or {}).get("bonus_hp", 0))
-                            frac = min(1.0, max(0.0, (int(o.hp) - bh) / max(1, int(o.max_hp) - bh)))
-                            t.rewards[-1] += cfg.boss3_hp_coef * frac
-                            reward_event(t, "boss3_hp", cfg.boss3_hp_coef * frac)
-                            t.choices["BOSS3_HP:n"] += 1; t.choices["BOSS3_HP:hp"] += int(o.hp); t.choices["BOSS3_HP:frac"] += frac
+                    boss3_first_reward(cfg, t, o, act)
                 if t.room != "Boss":
                     r = cfg.combat_dmg_coef * max(0, t.cb_hp - o.hp) / max(1, t.cb_max)
                     t.rewards[-1] -= r; t.dmg_shaped -= r
@@ -589,24 +572,11 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
                     rec.update(hp1=int(o.hp), max1=int(o.max_hp), pots1=potions_held(o), win=bool(not o.done or o.victory), steps=len(t.obs) - rec.pop("step0"))
                     room_log.write(rec)
                 t.room = None
-            if o.floor > t.floor:
-                ms = milestone_scale(cfg, t.version); t.ms_full += cfg.floor_reward * (o.floor - t.floor)
-                t.rewards[-1] += ms * cfg.floor_reward * (o.floor - t.floor)   # 记在导致爬层的那一步
-                reward_event(t, "floor", ms * cfg.floor_reward * (o.floor - t.floor))
-                t.floor = o.floor
-            for a in range(t.act + 1, o.act + 1):                         # 进入下一幕 = 打过了上一幕的 Boss
-                r_ = {1: cfg.act1_boss_reward, 2: cfg.act2_boss_reward}.get(a, 0.0); ms = milestone_scale(cfg, t.version); t.ms_full += r_
-                t.rewards[-1] += ms * r_
-                reward_event(t, f"boss{a}", ms * r_)
+            milestone_rewards(cfg, t, o)
         t.act = o.act
         if t.mode == MODE_RUN:
             settle_discards(cfg, t, o, o.done or o.stuck or o.num_actions == 0 or o.decision == DecisionKind.MAP)
-            if not o.in_combat and not o.done and o.num_actions > 0:
-                phi = deck_potential(cfg, o)
-                if t.deck_phi is not None and t.rewards:
-                    reward_event(t, "deck_potential", phi - t.deck_phi)
-                    t.rewards[-1] += phi - t.deck_phi; t.deck_shaped += phi - t.deck_phi
-                t.deck_phi = phi
+            shape_deck(cfg, t, o)
         if o.done or o.stuck or o.num_actions == 0:
             if o.stuck:
                 log_stuck(t, "引擎判卡住")
@@ -1062,60 +1032,7 @@ def _finish(cfg, t: Trajectory, final, out_queue, rank: int) -> bool:
     if t.mode == MODE_RUN and cfg.skip_easy:     # 跳过稳赢战斗：按局的类别（完全真打 / 允许跳过）记局数与通关，看板对照
         kind = "real" if t.co_real else "skip"
         t.choices[f"SKIPRUN_N:{kind}"] += 1; t.choices[f"SKIPRUN_WIN:{kind}"] += int(win)
-    if t.mode == MODE_RUN:
-        if t.wp_last is not None:       # 胜率势能：对局结束时 Φ = 0
-            reward_event(t, "winprob_potential_terminal", -t.wp_last)
-            t.rewards[-1] -= t.wp_last; t.wp_shaped -= t.wp_last
-        if t.pg_last is not None:       # 进度势能：对局结束时（输赢都算）Φ = 0
-            reward_event(t, "progress_potential_terminal", -t.pg_last)
-            t.rewards[-1] -= t.pg_last; t.pg_shaped -= t.pg_last
-        if t.bv_last is not None:       # 构筑价值势能：对局结束时（输赢都算）Φ = 0
-            reward_event(t, "buildvalue_potential_terminal", -t.bv_last)
-            t.rewards[-1] -= t.bv_last; t.bv_shaped -= t.bv_last
-        if win:
-            # 打赢第三幕第二个 Boss 就是通关：通关奖励之外另加一笔里程碑（2026-10-26 起，用户决定单列；默认 0）
-            t.rewards[-1] += cfg.victory_reward + cfg.act3_boss2_reward
-            reward_event(t, "victory", cfg.victory_reward)
-            reward_event(t, "boss3_second", cfg.act3_boss2_reward)
-            # 通关余血奖励（config.victory_hp_bonus，铁甲战士决策记录第 24 条）：通关时余血大于门槛才给。
-            # 终局帧的血量恒为 0（胜利后剧情“击杀”玩家，见引擎 GameShim 记胜负处的注释；评测逐局 hp_delta 全是 −0.8），
-            # 所以取终局前最后一个血量大于 0 的决策帧（通关局是最后那场 Boss 战里打出致命一击之前的那一帧；之后的燃烧之血回血不算）
-            if cfg.victory_hp_bonus:
-                hp_end = next((int(o.hp) for o in reversed(t.obs) if int(o.hp) > 0), 0)
-                ok = hp_end > cfg.victory_hp_margin
-                t.choices["VICTORY_HP:ok" if ok else "VICTORY_HP:low"] += 1
-                t.choices["VICTORY_HP:sum"] += hp_end
-                if ok:
-                    t.rewards[-1] += cfg.victory_hp_bonus
-                    reward_event(t, "victory_hp", cfg.victory_hp_bonus)
-            back = (1.0 - milestone_scale(cfg, t.version)) * t.ms_full     # 撤掉的里程碑在通关时补回（决策记录 271），通关局的回报不变
-            if back:
-                t.rewards[-1] += back
-                reward_event(t, "milestone_back", back)
-    elif t.spec.get("next_encounter"):
-        # 连打练习（决策记录 187）：只按两场的总结果结算。两场都赢 = 这一幕打完（即通关），同 Boss 打赢；
-        # 输了按进度给部分分：（打过的场数 + 输的那场打掉的血量比例）/ 2 × boss_dmg_coef，死在第二场总比死在第一场高。
-        # 中途不扣血、不计药水：第一场省下的血和药水值多少，由第二场的胜负直接定价
-        if t.stage2 is None and int(getattr(final, "header", [0] * 24)[23]) >= 1:
-            t.stage2 = len(t.obs)       # 第二场一开打就死了（没有决策点）：算打到了第二场，部分分为 0
-        if win:
-            t.rewards[-1] += cfg.win_reward + cfg.boss_win_bonus
-        else:
-            done = 0.0 if t.stage2 is None else 1.0
-            part = boss_score(t, False, 1.0, first=t.stage2) if t.stage2 is not None and t.stage2 < len(t.obs) else \
-                (0.0 if t.stage2 is not None else boss_score(t, False, 1.0))
-            t.rewards[-1] += cfg.lose_reward + cfg.boss_dmg_coef * (done + part) / 2
-    else:
-        if win and t.spec.get("slot") == "boss":
-            t.rewards[-1] += cfg.boss_win_bonus
-        # Boss 战用药水不扣分（2026-10-25 起，用户决定：药水一般留到 Boss 战用）；Boss 名额、真实快照与按进度抽到的 Boss 遭遇都算
-        is_boss = t.spec.get("slot") == "boss" or t.spec.get("room") == "Boss" or str(t.spec.get("encounter", "")).lower() == "boss"
-        is_elite = t.spec.get("room") == "Elite" or str(t.spec.get("encounter", "")).lower() == "elite"
-        # 打输的 Boss 战按打掉的敌人血量比例给部分分（见 boss_score），让输局之间也分得出好坏
-        if is_boss and not win and cfg.boss_dmg_coef > 0:
-            t.rewards[-1] += cfg.boss_dmg_coef * boss_score(t, False, 1.0)
-        t.rewards[-1] += (cfg.win_reward if win else cfg.lose_reward) + cfg.hp_coef * (final.hp - t.hp_start) / t.max_hp \
-            - (0.0 if is_boss or (cfg.elite_potion_free and is_elite) else cfg.potion_coef * t.potions)
+    settle_terminal(cfg, t, final, win, t.mode == MODE_RUN)
     phi_label = None
     deck_n = None       # 真实快照的 Boss 练习：快照那一刻的牌组张数（含诅咒）
     if t.label_view is not None:

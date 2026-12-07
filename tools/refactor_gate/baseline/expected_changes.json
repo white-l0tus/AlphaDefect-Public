@@ -1,5 +1,245 @@
 {
  "_doc": "F0-e pinned intended edits (fingerprints.py expect). See README 'Wave 1 사용법'.",
+ "sts2rl.actor:_actor_loop": {
+  "reason": "설계서 4.4·5.3절 Wave 2B: receive() 의 보상 블록 넷(① 체력·유물 퍼텐셜, ② 3막 첫 보스 마일스톤과 남은 체력 보상, ③ 층·막 마일스톤, ④ 덱 퍼텐셜)을 문장 순서 그대로 actor_rewards.shape_hp_relic / boss3_first_reward / milestone_rewards / shape_deck 호출로 바꿨다. 호출 위치와 t.rewards[-1] 누적 순서는 그대로, 나머지 본문 불변. F6 비트 동일.",
+  "inventoried": true,
+  "fields": [
+   "code",
+   "ast",
+   "globals"
+  ],
+  "globals_diff": {
+   "_finish": [
+    "func:_finish:1714fb4749a5fc26",
+    "func:_finish:f0043c5b75ea2cae"
+   ],
+   "boss3_first_reward": [
+    null,
+    "func:boss3_first_reward:ee755f28688b9405"
+   ],
+   "deck_potential": [
+    "func:deck_potential:779ab6d396db3f3e",
+    null
+   ],
+   "milestone_rewards": [
+    null,
+    "func:milestone_rewards:37ab18fc4baa70d3"
+   ],
+   "milestone_scale": [
+    "func:milestone_scale:543d0dc6da6d97e5",
+    null
+   ],
+   "shape_deck": [
+    null,
+    "func:shape_deck:bbd521b2e4091123"
+   ],
+   "shape_hp_relic": [
+    null,
+    "func:shape_hp_relic:b0ff7a3257dee766"
+   ],
+   "sum": [
+    "builtin:builtins.sum",
+    null
+   ]
+  },
+  "record": {
+   "code": "092cf4276adb8f01d6725a6752a2d29098b69ed54634587b98030813072a4ffa",
+   "ast": "417b7edfe50674a9e8fb3204303962ac144b5d9f778ce8bfb2101f9ad2c28de7",
+   "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
+   "globals": {
+    "ActionKind": "class:ActionKind",
+    "ActorProbe": "class:ActorProbe",
+    "Catalog": "class:Catalog",
+    "CombatCurriculum": "class:CombatCurriculum",
+    "CombatOutcomeHeads": "class:CombatOutcomeHeads",
+    "Counter": "class:collections.Counter",
+    "CurriculumConfig": "class:CurriculumConfig",
+    "DecisionKind": "class:DecisionKind",
+    "EngineError": "class:EngineError",
+    "Exception": "class:builtins.Exception",
+    "MODE_COMBAT": "val:int:e4f60d0aa6d7f3d3",
+    "MODE_RUN": "val:int:e79e418e48623569",
+    "OSError": "class:builtins.OSError",
+    "PolicyValueNet": "class:PolicyValueNet",
+    "Ragged": "class:Ragged",
+    "RoomLog": "class:RoomLog",
+    "SimpleNamespace": "class:types.SimpleNamespace",
+    "SnapshotPools": "class:SnapshotPools",
+    "SolverPool": "class:SolverPool",
+    "Trajectory": "class:Trajectory",
+    "ValueError": "class:builtins.ValueError",
+    "VecEnv": "class:VecEnv",
+    "_CO_LABELS": "state:list",
+    "_DEDUP_MODE": "state:list",
+    "_FH_LABELS": "state:list",
+    "_cur_version": "state:list",
+    "_finish": "func:_finish:f0043c5b75ea2cae",
+    "all": "builtin:builtins.all",
+    "ancient_offer": "func:ancient_offer:5317475c37d3dce9",
+    "ancient_rows": "func:ancient_rows:dbbbef8a9a7c598f",
+    "any": "builtin:builtins.any",
+    "bool": "class:builtins.bool",
+    "boss3_first_reward": "func:boss3_first_reward:ee755f28688b9405",
+    "cand_name": "func:cand_name:6a71c1065a68d60c",
+    "card_offer": "func:card_offer:b30af00b462ef4de",
+    "choice_key": "func:choice_key:170e3c22c0911b94",
+    "collate_ragged": "func:collate_ragged:883047a86b66a328",
+    "combat_explore_choice": "func:combat_explore_choice:1d499382cc858e5d",
+    "combat_explore_logmu": "func:combat_explore_logmu:343b0c973834005e",
+    "combat_explore_spec": "func:combat_explore_spec:b4780382e777956a",
+    "combat_explore_valid": "func:combat_explore_valid:bd6b90a0302d14d5",
+    "deck_view": "func:deck_view:951ec2eb97d6b72e",
+    "dedup_mode": "func:dedup_mode:6b29249e88e5b562",
+    "dedup_rep": "func:dedup_rep:30352a5521487c2d",
+    "dedup_valid": "func:dedup_valid:19caeac5110609b4",
+    "deque": "class:collections.deque",
+    "describe": "func:describe:e8df7d8821044589",
+    "dict": "class:builtins.dict",
+    "enumerate": "class:builtins.enumerate",
+    "explore_choice": "func:explore_choice:98ba3543a8ee3302",
+    "explore_logmu": "func:explore_logmu:45366b2ccbe945e6",
+    "explore_spec": "func:explore_spec:1ca1f6af6a9b0fae",
+    "float": "class:builtins.float",
+    "frame_sig": "func:frame_sig:9af74ccccd5406a1",
+    "getattr": "builtin:builtins.getattr",
+    "held_potion_ids": "func:held_potion_ids:7597853fe4c991fd",
+    "hp_potential": "func:hp_potential:f50206ddf78a49cd",
+    "infer_autocast": "func:infer_autocast:a160e921ff9d4f07",
+    "infer_phi": "func:infer_phi:0a0259da384006af",
+    "int": "class:builtins.int",
+    "is_macro": "func:is_macro:4d614c885b23aa12",
+    "isinstance": "builtin:builtins.isinstance",
+    "json": "module:json",
+    "len": "builtin:builtins.len",
+    "list": "class:builtins.list",
+    "load_weights": "func:load_weights:ee75a77d57eec3f0",
+    "luck_ended": "func:luck_ended:568aaff8d1692f61",
+    "luck_room": "func:luck_room:b3e771f82490a474",
+    "max": "builtin:builtins.max",
+    "milestone_rewards": "func:milestone_rewards:37ab18fc4baa70d3",
+    "min": "builtin:builtins.min",
+    "next": "builtin:builtins.next",
+    "np": "module:numpy",
+    "open": "builtin:_io.open",
+    "os": "module:os",
+    "potions_held": "func:potions_held:92fdb0f8ee01ce54",
+    "print": "builtin:builtins.print",
+    "ramp": "func:ramp:cff619f5eb4a2ae3",
+    "range": "class:builtins.range",
+    "relic_offer": "func:relic_offer:cab3b18264f5cb65",
+    "relics_held": "func:relics_held:7963559e675033e1",
+    "reward_event": "func:reward_event:16e30d4ec5b31fe4",
+    "round": "builtin:builtins.round",
+    "save_run_replay": "func:save_run_replay:170d6175f74f9cbe",
+    "send_segment": "func:send_segment:5fdfd73707e434af",
+    "set": "class:builtins.set",
+    "set_dedup": "func:set_dedup:54c4701d3ac2da0c",
+    "settle_discards": "func:settle_discards:abe5b8a73990743e",
+    "shape_deck": "func:shape_deck:bbd521b2e4091123",
+    "shape_hp_relic": "func:shape_hp_relic:b0ff7a3257dee766",
+    "skipped_free": "func:skipped_free:f727b13e8c2fd800",
+    "str": "class:builtins.str",
+    "time": "module:time",
+    "torch": "module:torch",
+    "tuple": "class:builtins.tuple",
+    "unified_packed_meta": "func:unified_packed_meta:97651929ce5d3fb3",
+    "use_tf32": "func:use_tf32:fe282f281d14e6a4",
+    "winprob_online": "module:sts2rl.winprob_online",
+    "zip": "class:builtins.zip"
+   }
+  }
+ },
+ "sts2rl.actor:_finish": {
+  "reason": "설계서 4.4·5.3절 Wave 2B: _finish() 의 종국 정산(⑤ 퍼텐셜 종국 정산, 승리 보상, 마일스톤 환급, 연속 보스 연습·단판 전투 정산)을 문장 순서 그대로 actor_rewards.settle_terminal(cfg, t, final, win, t.mode == MODE_RUN) 한 줄로 바꿨다. 나머지 본문(생존 프레임 추출의 전역 np.random.choice 포함) 불변. F6 비트 동일.",
+  "inventoried": true,
+  "fields": [
+   "code",
+   "ast",
+   "globals"
+  ],
+  "globals_diff": {
+   "milestone_scale": [
+    "func:milestone_scale:543d0dc6da6d97e5",
+    null
+   ],
+   "next": [
+    "builtin:builtins.next",
+    null
+   ],
+   "reversed": [
+    "class:builtins.reversed",
+    null
+   ],
+   "reward_event": [
+    "func:reward_event:16e30d4ec5b31fe4",
+    null
+   ],
+   "settle_terminal": [
+    null,
+    "func:settle_terminal:034a71de13a09ec6"
+   ],
+   "str": [
+    "class:builtins.str",
+    null
+   ]
+  },
+  "record": {
+   "code": "f0043c5b75ea2cae02eb3bd521742ee64c122a0746a6856e2c5bab3d6f49b6b9",
+   "ast": "e8cb3e02c789e734707628fb2de672b2d43377c4aec6715397163a16dc180329",
+   "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
+   "globals": {
+    "MODE_RUN": "val:int:e79e418e48623569",
+    "Ragged": "class:Ragged",
+    "TokenKind": "class:TokenKind",
+    "Zone": "class:Zone",
+    "_put": "func:_put:90e1a4aaf0a8be06",
+    "_steps": "func:_steps:10652844fb6aa03a",
+    "bool": "class:builtins.bool",
+    "boss_score": "func:boss_score:6cad11b6185a8093",
+    "dict": "class:builtins.dict",
+    "float": "class:builtins.float",
+    "getattr": "builtin:builtins.getattr",
+    "int": "class:builtins.int",
+    "len": "builtin:builtins.len",
+    "min": "builtin:builtins.min",
+    "np": "module:numpy",
+    "offer_counts": "func:offer_counts:463100037099c3ea",
+    "settle_terminal": "func:settle_terminal:034a71de13a09ec6",
+    "sum": "builtin:builtins.sum",
+    "time": "module:time"
+   }
+  }
+ },
+ "sts2rl.actor:run_actor": {
+  "reason": "설계서 4.4·5.3절 Wave 2B: 본문 불변. 읽는 전역 _actor_loop 의 지문만 바뀐다(receive() 의 보상 블록 추출).",
+  "inventoried": true,
+  "fields": [
+   "globals"
+  ],
+  "globals_diff": {
+   "_actor_loop": [
+    "func:_actor_loop:1ddc35b3d397150a",
+    "func:_actor_loop:092cf4276adb8f01"
+   ]
+  },
+  "record": {
+   "code": "5e8972b703eb2e827c553f5c78c774a70728d004b8af12ece95bdcb6c6d515e8",
+   "ast": "c16d971b15c3c9c18c2847ed21f0ee02f32ee02599821962ababefe686242fad",
+   "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
+   "globals": {
+    "Exception": "class:builtins.Exception",
+    "OSError": "class:builtins.OSError",
+    "SystemExit": "class:builtins.SystemExit",
+    "_STOP": "state:NoneType",
+    "_actor_loop": "func:_actor_loop:092cf4276adb8f01",
+    "contextlib": "module:contextlib",
+    "open": "builtin:_io.open",
+    "os": "module:os",
+    "signal": "module:signal",
+    "traceback": "module:traceback"
+   }
+  }
+ },
  "sts2rl.ddp:read_fields": {
   "reason": "설계서 4.1·5.2·7절: ddp.py 의 공유 메모리 도우미 임포트 위치만 바뀐다. 함수 안의 'from .train import _shm_restore / pack_fields' 를 모듈 맨 위 'from .shm_batch import _shm_restore, pack_fields' 로 옮겼다(같은 함수 객체, 본문의 나머지 불변).",
   "fields": [
