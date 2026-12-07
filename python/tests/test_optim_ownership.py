@@ -399,12 +399,49 @@ def test_negative_surv_rule_removed_reproduces_d1(monkeypatch):
     mc, net = _small()
     cfg = _va_cfg(mc)
     monkeypatch.setattr(O, "STEPPER_RULES", tuple(r for r in O.STEPPER_RULES if r.owner != O.SURV))
+    with pytest.raises(O.OwnershipError, match=r"전용 소유자 누락: \['surv_head"):     # 1차: 규칙표와 독립된 DEDICATED 교차 확인
+        O.plan_ownership(net, cfg, 0)
+    monkeypatch.setattr(O, "DEDICATED", ())                 # 그 교차 확인까지 없을 때(기존 기전): 기준선 식의 opt_surv 와 이중 소유
     plan = O.plan_ownership(net, cfg, 0)
     assert plan.no_step_names() == () and plan.names(O.SURV) == ()
     b = _build(net, cfg, plan)
     b["opt_surv"] = torch.optim.AdamW(net.surv_head.parameters(), lr=3e-4, weight_decay=0.0)
     with pytest.raises(O.OwnershipError, match=r"이중 소유 main ∩ opt_surv.*surv_head"):
         _verify(plan, net, b, scan=False)
+
+
+def test_negative_surv_rule_removed_builders_only(monkeypatch):
+    """② (1C 리뷰) surv_head 규칙을 지운 채 생성 함수만 그대로 부르면 opt_surv 가 안 만들어지고(None) surv_head 는 MAIN 으로 빠진다.
+    survival_head · survival_coef > 0 · rank 0 이면 전용 소유자(SURV) 누락으로 계획 단계에서 멈춘다. 계획이 어긋난 채 만들어져도
+    (stepper 를 MAIN 으로 바꾼 계획 → 생성 → 시작 단언) 시작 단언이 따로 잡는다."""
+    mc, net = _small()
+    cfg = _va_cfg(mc)
+    assert cfg.model.survival_head and cfg.survival_coef > 0
+    good = O.plan_ownership(net, cfg, 0)
+    monkeypatch.setattr(O, "STEPPER_RULES", tuple(r for r in O.STEPPER_RULES if r.owner != O.SURV))
+    with pytest.raises(O.OwnershipError, match=r"전용 소유자 누락: \['surv_head\.0\.weight'.*opt_surv"):
+        O.plan_ownership(net, cfg, 0)
+    drifted = dataclasses.replace(good, stepper={n: (O.MAIN if w == O.SURV else w) for n, w in good.stepper.items()})
+    b = _build(net, cfg, drifted)
+    assert b["opt_surv"] is None and drifted.no_step_names() == ()
+    with pytest.raises(O.OwnershipError, match=r"전용 소유자 opt_surv: 옵티마이저 없음.*surv_head"):
+        _verify(drifted, net, b, scan=False)
+    # rank 1 이나 survival_coef = 0 이면 전용 소유자가 없어도 된다(소유자 NONE)
+    monkeypatch.undo()
+    for c, r in ((cfg, 1), (_va_cfg(mc, survival_coef=0.0), 0)):
+        pl = O.plan_ownership(net, c, r)
+        assert pl.dedicated == () and set(pl.names(O.NONE)) == {n for n in pl.order if n.startswith("surv_head.")}
+
+
+def test_frozen_param_excluded_from_effective_sets():
+    """(1C 리뷰) 동결 파라미터(requires_grad=False)는 그룹 배열에 그대로 두되(체크포인트 위치 번호) 실효 스텝 집합에서는 빠진다 → 정상 통과."""
+    mc, net = _small()
+    cfg = _va_cfg(mc)
+    net.value_mlp[0].bias.requires_grad = False
+    plan = O.plan_ownership(net, cfg, 0)
+    assert "value_mlp.0.bias" in plan.layout[0][1] and "value_mlp.0.bias" not in plan.stepper
+    rep = _verify(plan, net, _build(net, cfg, plan), scan=False)
+    assert rep["steppers"][O.MAIN] == len(plan.names(O.MAIN))
 
 
 def test_negative_optimizer_outside_table():

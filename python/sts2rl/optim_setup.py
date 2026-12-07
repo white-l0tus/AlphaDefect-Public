@@ -136,6 +136,14 @@ LEGACY_DUAL = (
 )
 
 
+# 전용 소유자 요구(STEPPER_RULES 와 독립된 교차 확인): (접두사, 소유자, 조건(cfg, rank)). 조건이 참이면 그 접두사의 requires_grad
+# 파라미터는 반드시 이 소유자(전용 옵티마이저)가 밟아야 한다. 규칙이 지워지거나 바뀌어 MAIN·MUON 으로 빠지면(부록 D.1 재현)
+# plan_ownership 이, 전용 옵티마이저가 없거나 그 파라미터를 갖지 않으면 verify_ownership 이 OwnershipError 를 낸다.
+DEDICATED = (
+    ("surv_head.", SURV, lambda cfg, rank: bool(cfg.model.survival_head and cfg.survival_coef > 0 and rank == 0)),
+)
+
+
 def muon_deny() -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Muon 제외 규칙(Linear 모듈 경로의 접두사, 접미사): 주 옵티마이저 밖 소유 규칙의 접두사 + MUON_DENY_PREFIX, MUON_DENY_SUFFIX.
     Wave 1 절편 1C 시점의 muon.select 는 같은 집합을 본문에 갖고 있고(테스트가 대조한다), 1Z 가 select 의 기본값을 이 함수로 바꾼다."""
@@ -244,6 +252,7 @@ class OwnershipPlan:
     outside: tuple           # 주 그룹 어디에도 넣지 않는 파라미터(in_layout=False 규칙, 현재 FH), named_parameters() 순서
     switch_layout: tuple     # 배열에 실제로 든 스위치 그룹(SWITCH_GROUPS + pub_hl) 이름
     switch_config: tuple     # switch_groups_of(cfg.model.__dict__) — align_opt_groups 가 쓰는 이름. switch_layout 과 같아야 한다
+    dedicated: tuple = ()    # ((소유자, (이름, …)), …) — DEDICATED 에서 이 설정·랭크로 켜진 것(전용 옵티마이저가 반드시 밟을 것)
 
     def names(self, who: str) -> tuple:
         """소유자별 파라미터 이름. MUON 은 muon_items 순서, 나머지는 named_parameters() 순서. PHI 등 추가 소유자는 dual 에서."""
@@ -365,6 +374,16 @@ def plan_ownership(net, cfg, rank: int = 0) -> OwnershipPlan:
             continue
         r = claimed.get(n)
         stepper[n] = (r.owner if r.steps(cfg, rank) else NONE) if r is not None else MUON if n in muon_names else MAIN
+    # ④' 전용 소유자 요구(규칙표와 독립): 켜진 조건의 파라미터가 그 소유자에게 배정되었는가
+    dedicated = []
+    for prefix, who, on in DEDICATED:
+        if on(cfg, rank):
+            ns = tuple(n for n, p in named if n.startswith(prefix) and p.requires_grad)
+            bad = [n for n in ns if stepper.get(n) != who]
+            if bad:
+                errors.append(f"전용 소유자 누락: {bad[:8]} 은(는) {who} 가 밟아야 하는데 계획의 소유자는 "
+                              f"{sorted({stepper.get(n) for n in bad})}(STEPPER_RULES 의 {prefix!r} 규칙이 없거나 바뀌었다, 부록 D.1)")
+            dedicated.append((who, ns))
     # ⑤ 알려진 이중 소유
     dual = []
     for prefix, who, on in LEGACY_DUAL:
@@ -394,7 +413,7 @@ def plan_ownership(net, cfg, rank: int = 0) -> OwnershipPlan:
     return OwnershipPlan(layout=tuple(groups), stepper=stepper, muon_items=muon_items, own_clip=tuple(clip) if any_on else None,
                          dual=tuple(dual), order=tuple(n for n, _ in named), use_muon=use_muon, rank=rank,
                          outside=tuple(n for n, _ in named if n in outside),
-                         switch_layout=switch_layout, switch_config=tuple(switch_groups_of(mc.__dict__)))
+                         switch_layout=switch_layout, switch_config=tuple(switch_groups_of(mc.__dict__)), dedicated=tuple(dedicated))
 
 
 # =============================================================================================== 생성(계획에서만)
@@ -474,7 +493,9 @@ def verify_ownership(plan: OwnershipPlan, net, opt, *, muon=None, fh_opt=None, o
     - 주 그룹: opt 의 그룹 수·순서·그룹 안 파라미터가 계획의 배열과 같다. 주 그룹 안 중복 0, 주 그룹에 없는 것은 in_layout=False 규칙(FH)뿐.
       스위치 그룹 이름이 switch_groups_of(cfg.model) 과 같다(align_opt_groups 의 전제).
     - 실효 스텝 집합: 주 옵티마이저 = 그룹 전체 − opt.no_step_params − opt.muon.params(guarded_step 이 grad 를 None 으로 만든다),
-      Muon = muon.params, 나머지 = 각 옵티마이저의 그룹. 각각이 계획과 같다(계획과 실물의 일치). 옵티마이저 유무도 계획과 같다.
+      Muon = muon.params, 나머지 = 각 옵티마이저의 그룹. 동결 파라미터(requires_grad=False)는 기울기를 받지 않으므로 실효 집합에서 뺀다
+      (그룹 배열 검사에는 그대로 둔다: 체크포인트의 위치 번호). 각각이 계획과 같다(계획과 실물의 일치). 옵티마이저 유무도 계획과 같다.
+    - 전용 소유자(plan.dedicated, DEDICATED 표): 그 옵티마이저가 있고 해당 파라미터를 전부 밟는다.
     - 스텝 집합끼리 겹침 0(LEGACY_DUAL 만 경고), 합집합 = requires_grad 전체 − NONE(누락 0).
     - opt.no_step_params, opt.muon, Muon 대상·순서가 계획과 같다. own_clip 그룹끼리 겹치지 않고, 주면 계획과 같다.
     - scan: 살아 있는 옵티마이저 가운데 net 의 파라미터를 가진 것이 위의 것뿐이다(표 밖 옵티마이저 금지).
@@ -516,10 +537,15 @@ def verify_ownership(plan: OwnershipPlan, net, opt, *, muon=None, fh_opt=None, o
         errors.append("Muon 항목의 이름과 파라미터 객체가 어긋난다")
     # 실효 스텝 집합
     skip = {id(p) for p in no_step} | ({id(p) for p in attached.params} if attached is not None else set())
-    actual = {MAIN: [nm(p) for p in _opt_params(opt) if id(p) not in skip],
-              MUON: [nm(p) for p in muon.params] if muon is not None else [],
-              FH: [nm(p) for p in _opt_params(fh_opt)], SURV: [nm(p) for p in _opt_params(opt_surv)], PHI: [nm(p) for p in _opt_params(opt_phi)]}
+    live = lambda ps: [nm(p) for p in ps if p.requires_grad]          # 실효 집합: 동결 파라미터는 아무도 밟지 않는다
+    actual = {MAIN: live(p for p in _opt_params(opt) if id(p) not in skip),
+              MUON: live(muon.params) if muon is not None else [],
+              FH: live(_opt_params(fh_opt)), SURV: live(_opt_params(opt_surv)), PHI: live(_opt_params(opt_phi))}
     objs = {MAIN: opt, MUON: muon, FH: fh_opt, SURV: opt_surv, PHI: opt_phi}
+    for who, ns in plan.dedicated:
+        if objs[who] is None or not set(ns) <= set(actual[who]):
+            errors.append(f"전용 소유자 {who}: 옵티마이저 {'없음' if objs[who] is None else '있음'} · 밟지 않는 것 "
+                          f"{sorted(set(ns) - set(actual[who]))[:8]}(부록 D.1)")
     for who in OWNERS:
         want = plan.names(who)
         if who != MAIN and (objs[who] is not None) != bool(want):
