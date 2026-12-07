@@ -108,9 +108,16 @@ class Learner:
             kl.div_(scale)
         return kl.item()
 
-    def advance(self, distributed):
-        bad = guarded_step(self.net, self.ad, 0.5, [self.fh], distributed=distributed)
+    def advance(self, distributed, sync=None, zero_step=False):
+        """sync：分布式路径（L1-c）——免调度 Adam 不按 bad.item() 跳过，非有限步改为梯度 0 的一步。
+        zero_step：单卡对照照这个新语义补走那一步（跳过后把有梯度的参数的梯度清 0 再 step）。"""
+        bad = guarded_step(self.net, self.ad, 0.5, [self.fh], distributed=distributed, sync=sync)
         skip_step(self.fa, bad, guarded_step.last_bad_host)
+        if zero_step and bool(bad):
+            for p in self.main:
+                if p.grad is not None:
+                    p.grad = torch.zeros_like(p)
+            self.ad.step()
         if not bool(bad):
             for name, p in self.net.named_parameters():
                 self.ema[name].lerp_(p.detach(), 0.01)
@@ -140,14 +147,15 @@ def worker(rank, path, ws):
                         grad = max(grad, (p.grad - q.grad).abs().max().item())
             if ref and step == 1:
                 next(p.grad for p in ref.main if p.grad is not None).flatten()[0] = float("nan")
-            ok = a.advance(True)
+            ok = a.advance(True, sync)
             assert ok == (step != 1)
             h = digest(a.state())
             hashes = [None] * ws
             dist.all_gather_object(hashes, h)
             assert len(set(hashes)) == 1
             if ref:
-                assert ref.advance(False) == ok
+                # 2026-12-07 L1-c：分布式的免调度 Adam 在非有限步走“梯度为 0 的一步”（不再整步跳过），单卡对照补同一步
+                assert ref.advance(False, zero_step=True) == ok
                 dy = max(
                     (p - q).detach().abs().max().item()
                     for p, q in zip(a.net.parameters(), ref.net.parameters())

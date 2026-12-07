@@ -30,13 +30,19 @@ class FlatGradSync:
         self.flat = torch.empty(sum(sizes), device=device, dtype=grad_dtype)
         self.flags = torch.empty(len(sizes), device=device, dtype=torch.int32)
         self.slots = [slot.view_as(p) for slot, p in zip(self.flat.split(sizes), self.params)]
+        self.n_tolist = 0       # flags.tolist()（等显卡）发动的次数：L1-d 之后应接近 0（ppo_profile 记录用）
+        self._scratch = None    # neutralize 用的缓冲（梯度精度与 flat 不同时才另建）
 
     @torch.no_grad()
-    def sync(self):
-        active_slots, local_grads, unused_slots = [], [], []
+    def sync(self, host_counts=None):
+        """host_counts（L1-d，2026-12-07）：{参数: 这一步有梯度的进程数}，由主机按输入数据算好（如 gain_gate：分片里有没有遗物交换选项记录）。
+        本进程梯度为 None 的参数全部在 host_counts 里时不再 flags.tolist()（等显卡），按主机的数决定要不要接收别的进程的梯度，结果相同；
+        有一个不在里面的就照原来读 flags（保证正确）。两次 all_reduce 总是都做（各进程对称）。"""
+        active_slots, local_grads, unused_slots, unused = [], [], [], []
         for slot, p in zip(self.slots, self.params):
             if p.grad is None:
                 unused_slots.append(slot)
+                unused.append((p, slot))
             else:
                 active_slots.append(slot)
                 local_grads.append(p.grad)
@@ -52,11 +58,43 @@ class FlatGradSync:
         self.flat.mul_(1 / dist.get_world_size())
         if active_slots:
             torch._foreach_copy_(local_grads, active_slots)
-        if unused_slots:
+        if unused:
+            if host_counts is not None and all(p in host_counts for p, _ in unused):
+                for p, slot in unused:
+                    if host_counts[p] > 0:
+                        p.grad = torch.empty_like(p)
+                        p.grad.copy_(slot)
+                return
+            self.n_tolist += 1
             for p, slot, count in zip(self.params, self.slots, self.flags.tolist()):
                 if p.grad is None and count:
                     p.grad = torch.empty_like(p)
                     p.grad.copy_(slot)
+
+    @torch.no_grad()
+    def neutralize(self, grads, bad):
+        """L1-c（2026-12-07）：免调度 Adam 不再按 bad.item() 跳过整步，改为 bad > 0 时把它的梯度置 0 再照常走一步（主机不等显卡）。
+        grads 为这一步要交给免调度 Adam 的梯度（已裁剪）：拷进一张平铺缓冲，masked_fill_ 置 0（NaN 也能清掉，乘 0 不行），再拷回。
+        bad 为 0 时拷出拷回不改任何一位。缓冲优先借 flat（sync 之后已用完，精度相同时），否则另建一张同精度的。"""
+        if not grads:
+            return
+        dtype, device = grads[0].dtype, grads[0].device
+        if any(g.dtype != dtype or g.device != device for g in grads):
+            for g in grads:
+                g.masked_fill_(bad > 0, 0.0)
+            return
+        sizes = [g.numel() for g in grads]
+        total = sum(sizes)
+        if self.flat.dtype == dtype and self.flat.device == device and self.flat.numel() >= total:
+            buf = self.flat[:total]
+        else:
+            if self._scratch is None or self._scratch.dtype != dtype or self._scratch.numel() < total:
+                self._scratch = torch.empty(total, dtype=dtype, device=device)
+            buf = self._scratch[:total]
+        views = [v.view_as(g) for v, g in zip(buf.split(sizes), grads)]
+        torch._foreach_copy_(views, grads)
+        buf.masked_fill_(bad > 0, 0.0)
+        torch._foreach_copy_(grads, views)
 
 
 def learner_devices(spec):
@@ -304,11 +342,63 @@ def batch_counts(b, device):
             b["macro"].sum(),
             (b["decision"] == int(DecisionKind.MAP)).sum(),
             b["aux_m"].sum() if "aux_m" in b else weight.new_zeros(()),
-            weight.new_tensor(len(weight)),
+            # L1-b：new_tensor(Python 数) 要从主机拷一次（等显卡），torch.full 只发一个填充内核，值相同
+            torch.full((), float(len(weight)), dtype=weight.dtype, device=weight.device),
         )
     )
     dist.all_reduce(counts)
     return BatchCounts(*counts.unbind())
+
+
+def host_count_columns(data, per_step):
+    """L1-e（2026-12-07）：batch_counts 的前五项（ppo_w、ppo_klw、局外、地图、aux_m 之和）按步的 [N, 5] 列，主机上按小批的全局下标求和，
+    省掉小批开头的一次 all_reduce。只在这几列都是整数值时用（0/1 权重：macro_pi_coef = 1.0 等）：整数之和（小于 2^24）在 fp32 里
+    与原来按分片求和再 all_reduce 的结果逐位相同；有非整数值（求和次序会影响舍入）时返回 None，照原来在显卡上算。"""
+    from .features import _pad_header, macro_rows
+
+    header = _pad_header(data.header)
+    n = len(header)
+    cols = [per_step["ppo_w"], per_step["ppo_klw"], macro_rows(header, data.modes()),
+            header[:, 1] == int(DecisionKind.MAP), per_step["aux_m"] if "aux_m" in per_step else np.zeros(n, np.float32)]
+    out = np.empty((n, len(cols)), np.float64)
+    for j, c in enumerate(cols):
+        c = np.asarray(c)
+        if len(c) != n:
+            return None
+        out[:, j] = c
+    if not np.array_equal(out, np.rint(out)) or n and float(np.abs(out).max(initial=0.0)) * n >= 2 ** 24:
+        return None
+    return out
+
+
+def host_batch_counts(cols, global_idx):
+    """host_count_columns 的列按这一小批的全局下标求和，加上行数：[6] float32（numpy），顺序同 BatchCounts。"""
+    out = np.empty(len(BatchCounts._fields), np.float32)
+    out[:5] = cols[global_idx].sum(0)
+    out[5] = len(global_idx)
+    return out
+
+
+def gain_any_steps(data):
+    """L1-d（2026-12-07）：每步有没有遗物交换选项记录（类型 OPTION、特征 15 > 0；即 collate_ragged 的 gain_tok）。[N] bool，没有记录的步为 False。
+    model 只在 gain_tok 非空时用到 gain_gate，所以一个分片有没有它的梯度就是这一列在分片上的 any()。"""
+    from sts2env.protocol import TokenKind
+
+    n = len(data.tok_off) - 1
+    hit = np.flatnonzero((data.tok_ints[:, 0] == TokenKind.OPTION) & (data.tok_feats[:, 15] > 0))
+    out = np.zeros(n, bool)
+    if len(hit):
+        out[np.searchsorted(data.tok_off, hit, side="right") - 1] = True
+    return out
+
+
+def gain_rank_mask(gain_any, global_idx, world_size):
+    """这一小批里各进程分片有没有遗物交换选项记录：第 r 位为进程 r。"""
+    mask = 0
+    for r in range(world_size):
+        if gain_any[shard_indices(global_idx, r, world_size)].any():
+            mask |= 1 << r
+    return mask
 
 
 def check_layout(net, own_clip):

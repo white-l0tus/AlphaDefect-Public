@@ -24,6 +24,8 @@ import torch
 import torch.nn.functional as F
 from sts2env.protocol import FORMAT_VERSION, DecisionKind, TokenKind, Zone, format_for
 
+import gc
+import gc as _gc_mod
 import threading
 
 from .actor import DECK_BINS, MODE_COMBAT, MODE_RUN, deck_bin, merge_counts, run_actor
@@ -167,12 +169,64 @@ def ppg_aux_phase(net, fwd, opt, buf: list[dict], cfg, device, own_clip, hl_coef
             "ppg_seconds": round(time.time() - t0, 1)}
 
 
-def hl_target(r: torch.Tensor, edges: torch.Tensor, sigma: float) -> torch.Tensor:
-    """HL-Gauss 软标签（决策记录 261）：以回报为中心、标准差 sigma × 桶宽的正态分布落在各桶里的概率，范围外的回报先截到两端，再按桶内总概率归一。"""
-    s = sigma * float(edges[1] - edges[0]) * 2 ** 0.5
-    cdf = torch.special.erf((edges[None, :] - r.clamp(float(edges[0]), float(edges[-1]))[:, None]) / s)
+def hl_consts(edges: torch.Tensor) -> tuple[float, float, float]:
+    """hl_target 要的三个主机常数 (下端, 上端, 桶宽)。edges 是建网时定好、训练中不变的缓冲（model.hl_edges）：
+    学习端开训前读一次（只在这里等一次显卡），之后每小批把它们传给 hl_target，不再每次 float(edges[…]) 同步（L1-a，2026-12-07）。"""
+    e = edges.detach().cpu()
+    return float(e[0]), float(e[-1]), float(e[1] - e[0])
+
+
+def hl_target(r: torch.Tensor, edges: torch.Tensor, sigma: float, consts: tuple[float, float, float] | None = None) -> torch.Tensor:
+    """HL-Gauss 软标签（决策记录 261）：以回报为中心、标准差 sigma × 桶宽的正态分布落在各桶里的概率，范围外的回报先截到两端，再按桶内总概率归一。
+    consts：hl_consts(edges) 的结果（主机上的 Python 数）；不给时照原来从 edges 现读（等显卡），数值完全相同。"""
+    lo, hi, width = consts if consts is not None else (float(edges[0]), float(edges[-1]), float(edges[1] - edges[0]))
+    s = sigma * width * 2 ** 0.5
+    cdf = torch.special.erf((edges[None, :] - r.clamp(lo, hi)[:, None]) / s)
     p = cdf[:, 1:] - cdf[:, :-1]
     return p / p.sum(-1, keepdim=True).clamp(min=1e-12)
+
+
+class _Releaser:
+    """L2-b（2026-12-07，Fable 5.2 训练提速报告 4.2 节）：上一批大数组的最后引用交给这个后台线程放。
+    组批进程送来的批是 /dev/shm 上的视图，最后一个引用放掉时 munmap 约 160 万页（6.5 GB）；在主线程里这一下就卡在版本之间。
+    mmap 对象释放时 munmap 不占 GIL，放在这里与下一批的准备、PPO 重叠。drop(bag)：bag 是一个列表，调用方先把自己的名字都清掉再交来，
+    这里 clear() 时就是最后的引用。只影响内存什么时候还回去，不影响任何数值。守护线程；close() 把剩下的放完再退出。"""
+
+    def __init__(self):
+        self.q = queue.SimpleQueue()
+        self.thread = threading.Thread(target=self._run, daemon=True, name="releaser")
+        self.thread.start()
+
+    def _run(self) -> None:
+        while True:
+            bag = self.q.get()
+            if bag is None:
+                return
+            bag.clear()
+            del bag
+
+    def drop(self, bag: list) -> None:
+        self.q.put(bag)
+
+    def close(self, timeout: float = 30.0) -> None:
+        if self.thread.is_alive():
+            self.q.put(None)
+            self.thread.join(timeout)
+
+
+_GC2 = [0, 0.0]         # gen-2 回收的次数与累计秒数（L2-c / P-4，只记录）
+_gc2_start = [0.0]
+
+
+def _gc_watch(phase: str, info: dict) -> None:
+    if info.get("generation") == 2:
+        if phase == "start":
+            _gc2_start[0] = time.perf_counter()
+        else:
+            _GC2[0] += 1; _GC2[1] += time.perf_counter() - _gc2_start[0]
+
+
+gc.callbacks.append(_gc_watch)
 
 
 LAG_BINS = 11
@@ -579,12 +633,14 @@ def build_teacher(tb: dict, student_mcfg: ModelConfig, device) -> PolicyValueNet
     return teacher.to(device).eval()
 
 
-def guarded_step(net, opt, max_norm: float, own: list | None = None, *, distributed=False) -> torch.Tensor:
+def guarded_step(net, opt, max_norm: float, own: list | None = None, *, distributed=False, sync=None) -> torch.Tensor:
     """裁剪梯度后更新一步；梯度范数不是有限值（NaN、inf）时跳过，参数和 Adam 状态都不变（决策记录 173）。
     融合的 Adam 靠 found_inf 跳过（与混合精度 GradScaler 同一机制），主机不用等显卡；不融合的（CPU 上调试）同步判断。
     own：各自单独裁剪的几组参数（分类价值头、战斗辅助头，决策记录 261 补记二），不算进全局范数：它们自身的梯度大，
     算进去会让全局裁剪几乎每个小批都把策略的梯度一起缩小。返回显卡上的 1.0（跳过）或 0.0。
-    opt.muon（储君决策记录第 25 条）：有时先由 Muon 更新它管的二维权重（同样按 bad 跳过），再清掉这些参数的梯度，融合 Adam 跳过它们。"""
+    opt.muon（储君决策记录第 25 条）：有时先由 Muon 更新它管的二维权重（同样按 bad 跳过），再清掉这些参数的梯度，融合 Adam 跳过它们。
+    sync（分布式、免调度 Adam，L1-c，2026-12-07）：不再 bad.item() 等显卡决定跳不跳，改为 sync.neutralize 把梯度在 bad 时置 0、
+    这一步照走（正常步与原来逐位相同；非有限步变成“梯度为 0 的一步”：y 向 z 插值一次、二阶矩衰减、计数前进；Muon 与读数头照旧跳过）。"""
     sep = {id(p) for g in (own or []) for p in g}
     gn = clip_groups_([[p for p in net.parameters() if id(p) not in sep] if sep else list(net.parameters()), *(own or [])], max_norm)
     guarded_step.last_gn = gn.detach()      # 裁剪前的梯度范数（训练健康统计用，决策记录 220）
@@ -596,6 +652,11 @@ def guarded_step(net, opt, max_norm: float, own: list | None = None, *, distribu
         muon.step(1.0 - bad)
         for p in muon.params:
             p.grad = None
+    if distributed and sync is not None and isinstance(opt, AdamScheduleFree):
+        sync.neutralize([p.grad for g in opt.param_groups for p in g["params"] if p.grad is not None], bad)
+        opt.step()
+        guarded_step.last_bad_host = None
+        return bad
     guarded_step.last_bad_host = skip_step(opt, bad)
     return bad
 
@@ -736,9 +797,12 @@ def batch_needs(mcfg: ModelConfig, teacher_cfg: ModelConfig | None = None) -> di
             "cand_attn_cross": any(c.cand_attn and c.cand_attn_cross for c in cfgs)}
 
 
+HOST_ONLY_KEYS = ("gain_any",)     # per_step 里只在主机上用的列（L1-d）：不切进小批、不拷到显卡
+
+
 def minibatches(data: Ragged, perm: np.ndarray, size: int, device, timing: dict | None = None, per_step: dict | None = None, packed: bool = False,
                 workers: int = 1, cand_attn: bool = False, unified_cand: bool = False, need_pk: bool | None = None, need_upk: bool | None = None,
-                cand_attn_cross: bool = True, shard_rank=None, world_size=2):
+                cand_attn_cross: bool = True, shard_rank=None, world_size=2, host_cols=None, gain_any=None):
     """后台线程组批并拷到显卡，与当前小批的计算重叠（组批约占学习时间的 12%）。
     timing["wait"] 累计主线程等组批的时间：明显大于 0 说明组批跟不上显卡。
     per_step：逐步的数组（动作、旧对数概率、优势等），按同样的下标切好随整批一起送；packed：附上打包注意力的偏移（model.packed_meta）；
@@ -748,7 +812,10 @@ def minibatches(data: Ragged, perm: np.ndarray, size: int, device, timing: dict 
     pk_* 总附上、upk_* 跟 unified_cand。没人读的那份不算、不拷（B = 4096 时 pk_* ≈ 1.9 MB、≈ 1.7 ms CPU）。
     cand_attn_cross：cand_attn_meta 的 cross（False 时只按候选数分桶、不带 core_idx / core_mask）。
     显卡上（2026-10-28，决策记录 158）：先拷进锁页内存，在单独的拷贝流上异步拷，主线程用事件等它拷完，不占计算流、不让主机等显卡。
-    workers > 1 时几个线程轮流组批（第 j 个小批归第 j % workers 个线程），主线程按原顺序取：去同步之后学习快了，单线程组批跟不上。"""
+    workers > 1 时几个线程轮流组批（第 j 个小批归第 j % workers 个线程），主线程按原顺序取：去同步之后学习快了，单线程组批跟不上。
+    分片时（shard_rank，2026-12-07 L1-d / L1-e）：host_cols（ddp.host_count_columns）给出时按整个小批的全局下标在组批线程里算好 batch_counts，
+    作为 "_counts" 随批拷上去；gain_any（ddp.gain_any_steps）给出时 "_gain_mask" 为各进程分片有没有遗物交换选项记录的位掩码（Python 整数）。
+    主线程在前向之前把这两项 pop 掉。per_step 里 HOST_ONLY_KEYS 的列（如 gain_any）只在主机上用，不切进批。"""
     starts = list(range(0, len(perm), size))
     workers = max(1, min(workers, len(starts)))
     qs = [queue.Queue(maxsize=2) for _ in range(workers)]
@@ -780,8 +847,13 @@ def minibatches(data: Ragged, perm: np.ndarray, size: int, device, timing: dict 
                 if cancelled.is_set():
                     break
                 idx = perm[s:s + size]
+                extra = {}
                 if shard_rank is not None:
-                    from .ddp import shard_indices
+                    from .ddp import gain_rank_mask, host_batch_counts, shard_indices
+                    if host_cols is not None:
+                        extra["_counts"] = host_batch_counts(host_cols, idx)
+                    if gain_any is not None:
+                        extra["_gain_mask"] = gain_rank_mask(gain_any, idx, world_size)
                     idx = shard_indices(idx, shard_rank, world_size)
                     if len(idx) == 0:
                         enqueue(q, (idx, None, None))
@@ -798,7 +870,9 @@ def minibatches(data: Ragged, perm: np.ndarray, size: int, device, timing: dict 
                 if packed and cuda:
                     packed_learner_layout(d, cand_attn_cross)
                 for k, v in (per_step or {}).items():
-                    d[k] = v[idx]
+                    if k not in HOST_ONLY_KEYS:
+                        d[k] = v[idx]
+                d.update(extra)
                 with torch.cuda.stream(stream) if cuda else contextlib.nullcontext():
                     out = {k: batch_to(k, v, to_dev) for k, v in d.items()}
                     ev = None
@@ -1160,6 +1234,9 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
                       np.where(macro, DIAG_SINGLE, np.where(forced, DIAG_COMBAT_F, DIAG_COMBAT))).astype(np.int64)
     per_step = {"ppo_a": actions, "ppo_olp": beh_logp, "ppo_adv": adv_n, "ppo_ret": ret, "ppo_w": w_pi,
                 "ppo_klp": old_logp, "ppo_klw": (~forced).astype(np.float32), "ppo_g": diag_g}
+    if cfg.model.obs_v16:        # L1-d（2026-12-07）：每步有没有遗物交换选项记录，学习端按它在主机上判定 gain_gate 有没有梯度（不切进小批）
+        from .ddp import gain_any_steps
+        per_step["gain_any"] = gain_any_steps(data)
     if cfg.model.combat_aux:     # 战斗辅助头的标签（决策记录 261）：旧采集端、跨段的局外轨迹没有，按没有标签算
         aux_get = lambda t, k, dt: t[k] if t.get(k) is not None and len(t[k]) == t["len"] else np.zeros(t["len"], dt)
         per_step["aux_m"] = np.concatenate([aux_get(t, "aux_m", bool) for t in trajs]).astype(np.float32) * (~macro)
@@ -1728,7 +1805,13 @@ class PrepProcessPipeline:
         raw, self.profile, arrival = received
         self.last_payload_bytes = len(raw)
         start = time.perf_counter()
-        msg = pickle.loads(raw)
+        gc_on = gc.isenabled()
+        gc.disable()        # L2-a：几千条轨迹摘要的反序列化途中不触发 gen-2 回收（原来每 4 版一次、约 1 秒）
+        try:
+            msg = pickle.loads(raw)
+        finally:
+            if gc_on:
+                gc.enable()
         if msg[0] == "ok":
             self.profile["unpickle"] = time.perf_counter() - start
             self.profile["delivery"] = arrival - self.submitted - self.profile["submit_to_ready"]
@@ -2330,6 +2413,16 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
             prep_pipe = None
     if rank:
         prep_pipe = value_probe = None
+    # 2026-12-07 Fable 5.2 训练提速报告 Wave 1：L1-a 的 HL 常数（只在这里等一次显卡）、
+    # L1-d 的 gain_gate（有没有它的梯度由输入数据在主机上判定）、L2-b 的后台释放线程、L2-a 的 gc.freeze（初始化留下的对象不再参与回收）
+    hl_c = hl_consts(net.hl_edges) if cfg.model.value_hl else None
+    gain_gate = getattr(net, "gain_gate", None)
+    if distributed and (gain_gate is None or not any(q is gain_gate for q in sync.params)):
+        gain_gate = None
+    releaser = _Releaser()
+    _gc_mod.collect()       # main 里另有局部变量 gc（梯度裁剪统计），这里用模块别名
+    _gc_mod.freeze()
+    parent_prof, gc2_seen = {}, list(_GC2)
     B = None
     perm_owner = None
     try:
@@ -2350,6 +2443,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                     t_prep_wait = time.time() - t_prep_wait
                     if B.version_ref != version:
                         raise RuntimeError(f"组批流水线版本错位：这一批按第 {B.version_ref} 版组的，当前第 {version} 版")
+                parent_t0 = time.perf_counter()
                 # 共享缓冲只在主线程改（组批线程把新样本放在 PreparedBatch 里交回），顺序与原来逐条追加相同
                 recent.extend(B.ended)
                 if wp_net is not None:
@@ -2398,6 +2492,8 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                 data, per_step, use = fields["data"], fields["per_step"], fields["use"]
                 perm = np.memmap(Path("/dev/shm") / perm_name, mode="r", dtype=np.int64, shape=(len(use),)) if len(use) else use
             complete_version = False
+            if rank == 0:
+                parent_prof["setup"] = time.perf_counter() - parent_t0
             # ---- PPO 更新
             if warmup_left > 0 or cfg.lr_decay_until or lr_now != cfg.lr:
                 for g in opt.param_groups:
@@ -2449,6 +2545,14 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
             n_mb_ep = -(-len(use) // cfg.minibatch)    # 每遍的小批数（最后一组可能不满 acc_n 个）
             # 这一版小批的读者：学生，锚定系数 > 0 时还有冻结的老师（内部 version ≥ combat_anchor_until 后老师不再前向，旧架构老师要的 pk_* 也就不附）
             mb_needs = batch_needs(cfg.model, teacher.cfg if teacher_on else None)
+            # L1-e：batch_counts 的计数在主机上按全局下标求和（各进程用同一份数据，判定一致：要么都走主机、要么都 all_reduce）
+            host_cols = ddp.host_count_columns(data, per_step) if distributed else None
+            # L1-d：只训价值、搜索 KL（另一批也过 gain_gate）、梯度累积时不用主机判定，照原来读 flags
+            gain_any = (per_step.get("gain_any") if distributed and gain_gate is not None and not value_only and skl is None and acc_n == 1
+                        else None)
+            mb_host = {"gain": None}
+            prof = {"fwd": 0.0, "loss_head": 0.0, "backward": 0.0, "sync": 0.0, "step": 0.0, "stats": 0.0}     # L2-c / P-1：小批各段的主机时间（只记录）
+            n_tolist0 = sync.n_tolist if distributed else 0
             def finish_minibatch(k_mb):
                 nonlocal skipped, gn_acc
                 if k_mb % acc_n == 0 or k_mb >= n_mb_ep:
@@ -2456,8 +2560,12 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                         for q in nonvalue_params:
                             q.grad = None
                     if distributed:
-                        sync.sync()
-                    bad = guarded_step(net, opt, cfg.max_grad_norm, own_clip, distributed=distributed); skipped += bad
+                        t0 = time.perf_counter()
+                        gm = mb_host["gain"]
+                        sync.sync(host_counts={gain_gate: bin(gm).count("1")} if gm is not None else None)
+                        prof["sync"] += time.perf_counter() - t0
+                    t0 = time.perf_counter()
+                    bad = guarded_step(net, opt, cfg.max_grad_norm, own_clip, distributed=distributed, sync=sync if distributed else None); skipped += bad
                     if fh_opt is not None:      # 读数头：梯度已在 guarded_step 里单独裁剪；非有限时跳过（主机已同步过就用那个值，不再同步）
                         skip_step(fh_opt, bad, guarded_step.last_bad_host)
                     if cfg.weight_decay > 0:    # 解耦权重衰减（决策记录 287）：只训价值时只衰减价值一侧
@@ -2467,6 +2575,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                         gn_ok = 1.0 - bad      # bad 就是 ~isfinite(last_gn)：原来的 (1 − bad)·isfinite(last_gn) 与它逐位相同，省一次扫描
                         gn_acc += torch.stack([torch.nan_to_num(guarded_step.last_gn.float(), nan=0.0, posinf=0.0) * gn_ok,
                                                (guarded_step.last_gn > cfg.max_grad_norm).float() * gn_ok, gn_ok])
+                    prof["step"] += time.perf_counter() - t0
                 else:
                     bad = torch.zeros((), device=device)
                 return bad
@@ -2481,7 +2590,8 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                 else:
                     perm = np.random.permutation(use)
                 for idx, b in minibatches(data, perm, cfg.minibatch, device, timing, per_step, packed=net.fast,
-                                workers=cfg.collate_workers, cand_attn=cfg.model.cand_attn, unified_cand=cfg.model.unified_cand, shard_rank=rank if distributed else None, world_size=world_size, **mb_needs):
+                                workers=cfg.collate_workers, cand_attn=cfg.model.cand_attn, unified_cand=cfg.model.unified_cand, shard_rank=rank if distributed else None, world_size=world_size,
+                                host_cols=host_cols, gain_any=gain_any, **mb_needs):
                     # 梯度累积（决策记录 225）：一组 acc_n 个小批的损失按组内小批数平均后累积，组末走一步；acc_n 为 1 时与原来逐小批更新相同
                     if k_mb % acc_n == 0:
                         opt.zero_grad(set_to_none=True)
@@ -2493,7 +2603,11 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                         global_idx = perm[k_mb * cfg.minibatch:(k_mb + 1) * cfg.minibatch]
                         sample_count = world_size / min(world_size, len(global_idx))
                         row_scale = world_size * len(idx) / len(global_idx)
-                        counts = ddp.batch_counts(b, device)
+                        if host_cols is not None:       # L1-e：主机算好、随批拷上来的计数（空分片不需要：下面直接跳过）
+                            counts = ddp.BatchCounts(*b.pop("_counts").unbind()) if b is not None else None
+                        else:
+                            counts = ddp.batch_counts(b, device)
+                        mb_host["gain"] = b.pop("_gain_mask", None) if b is not None else None
                     if b is None:
                         if fh_sd is not None:
                             update_future_scale(fh_sd, fh_sd.new_empty((0, len(fh_sd))), fh_sd.new_empty(0), True)
@@ -2504,8 +2618,10 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                         continue
                     a, olp, A, R, W = b["ppo_a"], b["ppo_olp"], b["ppo_adv"], b["ppo_ret"], b["ppo_w"]
                     klp, keep = b["ppo_klp"], b["ppo_klw"]
+                    t0 = time.perf_counter()
                     with torch.autocast(device.type, dtype=torch.bfloat16, enabled=cfg.learner_bf16 and device.type == "cuda"):
                         logits, v, _phi, ex = fwd(b)
+                    t1 = time.perf_counter(); prof["fwd"] += t1 - t0
                     logits, v = logits.float(), v.float()
                     dist = torch.distributions.Categorical(logits=logits, validate_args=False)     # 参数校验会同步
                     lp = dist.log_prob(a); ratio = torch.exp(lp - olp)
@@ -2515,7 +2631,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                     if cfg.model.value_hl:
                         z = ex["hl_logits"].float(); vs = ex["v_scalar"].float()
                         logq = F.log_softmax(z, -1)
-                        target_hl = hl_target(R, net.hl_edges, cfg.hl_sigma)
+                        target_hl = hl_target(R, net.hl_edges, cfg.hl_sigma, hl_c)
                         l_hl = -(target_hl * logq).sum(-1).mean()
                         l_vs = F.mse_loss(vs, R)
                         # 只读主干时数值头一直按全权重训练主干（交叉熵传不回主干，再按 1 − β 降数值头，主干就没有价值方面的梯度了）
@@ -2530,6 +2646,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                     if cfg.model.public_value_head:
                         public = ex["v_pub"].float()
                         loss = loss + cfg.pub_val_coef * F.mse_loss(public, R) * row_scale
+                    prof["loss_head"] += time.perf_counter() - t1
                     if "v_pub_hl_logits" in ex:
                         pub_ce = public_hl_loss(ex["v_pub_hl_logits"], target_hl)
                         loss = loss + cfg.pub_val_hl_coef * pub_ce.mean() * row_scale
@@ -2624,9 +2741,12 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                             raise SystemExit(0)
                         k_mb += 1; nb += 1
                         continue
+                    t0 = time.perf_counter()
                     (loss / g_size).backward()
+                    prof["backward"] += time.perf_counter() - t0
                     k_mb += 1
                     bad = finish_minibatch(k_mb)
+                    t_stats = time.perf_counter()
                     with torch.no_grad():
                         r_pi = torch.exp(lp - klp)
                         kl = (((r_pi - 1) - (lp - klp)) * keep).sum() / ((counts.keep.clamp_min(1) * inv) if distributed else keep.sum().clamp(min=1))
@@ -2641,7 +2761,8 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                                            (ent_all * mb).sum() / macro_den, ((v - R) ** 2 * mb).sum() / macro_den, (n_mb > 0).float() * sample_count,
                                            (ent_all * mm).sum() / map_den, (n_mm > 0).float() * sample_count])
                         if cfg.model.public_value_head:
-                            sums = torch.stack(((public - R).square().sum(), (public - v).abs().sum(), public.new_tensor(public.numel())))
+                            sums = torch.stack(((public - R).square().sum(), (public - v).abs().sum(),
+                                                torch.full((), float(public.numel()), dtype=public.dtype, device=public.device)))     # L1-b
                             if "v_pub_hl" in ex:
                                 sums = torch.cat((sums, torch.stack((pub_ce.sum(), (ex["v_pub_hl"] - v).abs().sum()))))
                             pub_metrics += torch.where(bad > 0, 0.0, sums)
@@ -2651,7 +2772,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                             if cfg.model.value_hl:
                                 v_hl = logq.exp() @ net.hl_centers
                                 r2[0] = row_scale * l_hl.detach(); r2[1] = row_scale * ((v_hl - R) ** 2).mean(); r2[2] = row_scale * l_vs.detach()
-                                hm = -(hl_target(R, net.hl_edges, cfg.hl_sigma) * logq).sum(-1)
+                                hm = -(target_hl * logq).sum(-1)       # L1-a：与上面损失里的软标签相同，不再重算
                                 r2[3] = (hm * mb).sum() / macro_den; r2[4] = ((v_hl - R) ** 2 * mb).sum() / macro_den
                                 r2[5] = ((vs - R) ** 2 * mb).sum() / macro_den
                             if cfg.model.combat_aux:
@@ -2671,6 +2792,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                                             ((ratio < 0.5) | (ratio > 2.0)).float(), lpd, lpd * pos, pos, lpd * neg, neg,
                                             pos * (ratio > 1 + cfg.clip).float(), neg * (ratio < 1 - cfg.clip).float()], 1)
                         diag[epochs_done].index_add_(0, b["ppo_g"], cols * (1.0 - bad))
+                    prof["stats"] += time.perf_counter() - t_stats
                     nb += 1
                 epochs_done += 1
                 if distributed:
@@ -2696,7 +2818,11 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                         ca_group = next(g for g in opt.param_groups if any(p is ca_params[0] for p in g["params"]))
                     total_steps += N
                     version += 1
-                    del fields, data, per_step, use, perm
+                    # L2-b：这一批共享内存视图的最后引用交给后台线程放（munmap 不占主线程）
+                    bag = [fields, data, per_step, use, perm, host_cols, gain_any]
+                    fields = data = per_step = use = perm = host_cols = gain_any = None
+                    releaser.drop(bag)
+                    del bag
                     continue
                 _shm_release(perm_owner)
                 perm_owner = None
@@ -2767,6 +2893,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                                  for k, ps in hgroups.items()}
             del h_before
             t_ppo = time.time() - t_learn
+            post_t0 = time.perf_counter()
             # ---- 阶段式策略梯度（决策记录 266）：存下这一版抽样的局面，每 ppg_every 版做一次辅助阶段
             ppg_stats = {}
             if cfg.ppg_every > 0:
@@ -2859,6 +2986,8 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
             publish_seconds = time.perf_counter() - publish_start
             if bridge is not None:
                 bridge.set_version(version)
+            parent_prof["post"] = time.perf_counter() - post_t0
+            record_t0 = time.perf_counter()
 
             # ---- 记录
             now = time.time(); sps = steps_since / (now - t_last); t_last, steps_since = now, 0
@@ -2972,6 +3101,12 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                    **({"prep_profile": {k: round(v, 4) for k, v in prep_pipe.profile.items()},
                        "t_side_sync": round(sync_seconds, 4), "t_publish": round(publish_seconds, 4)} if isinstance(prep_pipe, PrepProcessPipeline) else {}),
                    **({"t_prep_wait": round(t_prep_wait, 2)} if t_prep_wait is not None else {}), "epochs": epochs_done, **{k: round(v, 4) for k, v in stats.items()}}
+            # L2-c / P-1（只记录）：小批各段的主机时间合计（fwd 为编译前向的发起、loss_head 含 HL 标签、step 含 Muon 与免调度 Adam），
+            # flags.tolist() 发动次数；父路径：结果取回后的准备、PPO 后的统计·EMA·发布，以及上一版的记录、存档、释放；gen-2 回收的次数与秒数
+            rec["ppo_profile"] = {**{k: round(v, 4) for k, v in prof.items()}, "mb_wait": round(timing.get("wait", 0.0), 4),
+                                  "n_tolist": (sync.n_tolist - n_tolist0) if distributed else 0}
+            rec["parent_profile"] = {**{k: round(v, 4) for k, v in parent_prof.items()}, "gc2_n": _GC2[0] - gc2_seen[0], "gc2_s": round(_GC2[1] - gc2_seen[1], 4)}
+            gc2_seen = list(_GC2)
             if flush_cards:
                 card_acc = {"cards": [], "ancient": []}
             log.write(json.dumps(rec, ensure_ascii=False) + "\n"); log.flush()
@@ -2982,14 +3117,31 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
             if version % cfg.log_every == 0:
                 print(" ".join(f"{k}={v}" for k, v in rec.items() if k not in ("run_floors", "run_choices", "run_deaths", "run_bosses", "phi_fresh", "run_ancient", "run_cards", "run_fresh_kind",
                                                                             "explore_td", "explore_runs", "lag_split", "rank_lag", "cur", "macro_eff", "macro_diag", "boss_deck", "health")), flush=True)
+            save_t0 = time.perf_counter()
+            parent_prof = {"record_prev": save_t0 - record_t0}
             if version % cfg.save_every == 0:
                 save_checkpoint(ckpt, net, opt, cfg, version, progress, total_steps, phi_steps, vocab_n, ck_extra())
+            release_t0 = time.perf_counter()
+            parent_prof["save_prev"] = release_t0 - save_t0
             # 这一批用完（PPO 的组批线程在小批循环结束时已全部取完）：组批进程的批解除共享内存块，换下一批之前
             B.release()
+            # L2-b（2026-12-07）：这一批大数组（共享内存视图）的最后引用交给后台线程放，munmap 160 万页不再卡主线程。
+            # 先把这里的名字全部清掉再交出去（后台线程 clear() 时它们就是最后的引用）；下一轮开头这些名字都会重新赋值
+            bag = [B, data, per_step, use, perm, host_cols, gain_any, trajs, ended, run_items, actions, beh_logp, adv, ret, macro, fresh, forced,
+                   legacy, adv_n, w_pi]
+            B = data = per_step = use = perm = host_cols = gain_any = trajs = ended = run_items = None
+            actions = beh_logp = adv = ret = macro = fresh = forced = legacy = adv_n = w_pi = None
+            if distributed:
+                bag += [mapped, manifest]
+                mapped = manifest = None
+            releaser.drop(bag)
+            del bag
+            parent_prof["release_prev"] = time.perf_counter() - release_t0
             complete_version = True
             if terminate_pending:
                 break
     finally:
+        releaser.close()
         if rank == 0:
             if distributed and complete_version:
                 with contextlib.suppress(BrokenPipeError, OSError):
