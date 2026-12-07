@@ -94,7 +94,6 @@ class Runner:
         import torch
         from sts2env.env import _Process
         import sim_pimc as X
-        from sts2rl.model import ModelConfig, PolicyValueNet, load_state
         self.a, self.torch, self.X = a, torch, X
         blob = torch.load(a.ckpt, map_location="cpu", weights_only=False)
         self.version = int(blob.get("version", 0))
@@ -103,17 +102,13 @@ class Runner:
             raise SystemExit("--residual 挂在本地网络上，共用推理进程（--infer unix:…）里没有；要用就给 pimc_infer.py serve 加同样的挂法")
         net = None
         if not remote:      # 共用推理进程时本分片不载网络、不建显卡上下文（reports/PIMC推理侧提速.md 第九节）
-            net = PolicyValueNet(ModelConfig(**blob["config"]["model"])).eval().to(a.device)
-            state = blob.get("ema_state") if a.ema and blob.get("ema_state") else blob["state"]
-            # 换游戏版本的旧检查点（2026-11-21，论文补充实验：故障机器人 v0.111.0 的网络在 v0.113.1 上搜索）：同 tools/ability_test.load_net，
-            # 内容先验按特征名对齐、检查点之后追加的词表行清零。在当前版本练的检查点（content_names 相同、vocab_n 等于词表大小）上两步都不起作用
-            load_state(net, state, blob.get("content_names"))
-            from sts2rl.catalog import Catalog
-            from sts2rl.model import zero_new_vocab
-            old_n, vocab_n = blob.get("vocab_n") or 1873, Catalog().vocab_size
+            # 가중치 적재는 sts2eval 단일 로더(평가·브리지 리팩토링 W3-4)에 맡긴다. 내용 사전 정렬과 신규 어휘 0화는 로더가 한다.
+            # --ema는 ema_state를 명시 요청한다: 파일에 없으면 LoadError이고 state로 넘어가지 않는다
+            from sts2eval.policy import load_policy
+            lp = load_policy(a.ckpt, weights="ema_state" if a.ema else "state", device=a.device)
+            net = lp.net
+            old_n, vocab_n, n_unk = (lp.provenance[k] for k in ("vocab_n_ckpt", "vocab_n_catalog", "vocab_unk_rows"))
             if old_n < vocab_n:
-                with torch.no_grad():
-                    n_unk = zero_new_vocab(net, old_n, vocab_n)
                 print(f"词表 {old_n} → {vocab_n} 项：新增 ID 的嵌入行已清零（其中 {n_unk} 个旧版记 <unk> 的取 <unk> 那一行）", flush=True)
         self.net = net
         self.residual = None
@@ -127,6 +122,8 @@ class Runner:
         self.dedup = set_dedup(resolve_dedup(a, blob.get("config")))
         if self.dedup != "off":
             print(f"动作去重：{self.dedup}（重复候选不打分、概率为 0）", flush=True)
+        if net is not None:     # 로더는 체크포인트 설정값을 붙인다. 명령줄 재정의를 따르도록 전방 대조(W1-7)의 기준을 맞춘다
+            net.action_dedup = self.dedup
         self.ev = X.make_evaluator(a.infer or None, net, a.device, policy_mode=MODE_COMBAT, value_mode=MODE_COMBAT, strip_priv=True, dedup=self.dedup)
         self.P = X.PimcParams(tau=a.tau, k=a.k, sims0=a.sims0, rounds=a.rounds, leaf=a.leaf, z=a.z)
         log = open(os.path.join(a.out, f"engine_s{a.k_shard}.log"), "ab")
