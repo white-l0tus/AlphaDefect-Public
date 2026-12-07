@@ -16,21 +16,25 @@
 
 opt_surv, opt_phi, wp_opt 의 상태, PrepState 의 보류분, hl_ratio 는 저장하지 않는다.
 발행 파일 sts2rl_<pid>.pt: version, progress, shaping, state 와 조건부 winprob, wp_coef, ema_state, co_state.
+
+재개 수술(`load_resume`, 설계서 4.2절 M4, Wave 2A): train.main() 의 체크포인트 적재 덩이를 본문 순서 그대로 옮긴 것이다.
 """
 from __future__ import annotations
 
 import dataclasses
 import os
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 import torch
-from sts2env.protocol import format_for
+from sts2env.protocol import TokenKind, Zone, format_for
 
 from . import features as _features
-from .content import CATALOG_VERSION
+from .content import CATALOG_VERSION, remap_columns
 from .model import ModelConfig, PolicyValueNet
-from .model_state import load_state
-from .optim_setup import switch_groups_of
+from .model_state import checkpoint_content_names, load_state, zero_new_vocab
+from .optim_setup import align_opt_groups, switch_groups_of
 
 # 检查点开始记录词表大小（vocab_n）之前，词表都是 v0.107.1 的 1,873 项
 VOCAB_N_LEGACY = 1873
@@ -108,3 +112,105 @@ def build_teacher(tb: dict, student_mcfg: ModelConfig, device) -> PolicyValueNet
     t_state = {**tb["state"], **ema} if ema else tb["state"]
     load_state(teacher, t_state, tb.get("content_names"))
     return teacher.to(device).eval()
+
+
+@dataclass
+class ResumeState:
+    """load_resume 의 결과. 체크포인트가 없으면 기본값(새 학습)이고 blob 은 None 이다.
+    blob 은 이후 단계(SF-Adam·Muon·승률 망·결과 헤드·fh_opt 의 상태, sf_restart 표지)가 읽는다. 옵티마이저는 담지 않는다
+    (SF-Adam 전환 전의 Adam 이 남으면 verify_ownership 의 표 밖 옵티마이저 검사에 걸린다)."""
+    progress: float
+    version: int = 0
+    total_steps: int = 0
+    phi_steps: int = 0
+    warmup_left: int = 0        # 重新建立优化器后逐步升学习率还剩几次更新
+    blob: dict | None = None
+    cn_remap: Callable | None = None        # 换了内容目录时内容先验各列的对齐函数
+    ema_loaded: dict | None = None
+
+
+def load_resume(net, opt, groups: list, cfg, ckpt: Path, device, vocab_n: int) -> ResumeState:
+    """재개 수술(설계서 4.2절 M4). ckpt 가 있으면: 가중치 적재 → EMA 정렬 → 어휘·관측 형식 행 0 처리 → align_opt_groups →
+    opt.load_state_dict → Adam 모멘트 모양 보정 → 학습률을 설정값으로 재설정 → 진행 스칼라. 없으면 기본값(새 학습).
+    opt 는 1단계 주 Adam(build_adam), groups 는 plan.param_groups(net). 본문은 옛 train.main() 그대로다."""
+    rs = ResumeState(progress=cfg.progress_init)
+    if not ckpt.exists():
+        return rs
+    blob = torch.load(ckpt, map_location=device, weights_only=False)
+    # 换了游戏版本（内容目录）时，内容先验的列按特征名对齐（content.remap_columns）；权重、Adam 的矩、Muon 的动量、滑动平均都要对齐
+    cn_old = checkpoint_content_names(net, blob["state"].get("content_proj.weight"), blob.get("content_names"))
+    cn_remap = (lambda t: remap_columns(t, cn_old, net.content_names)[0]) if cn_old is not None and cn_old != net.content_names else None
+    load_resume_weights(net, blob)
+    ema_loaded = blob.get("ema")
+    if cn_remap is not None and ema_loaded is not None and "content_proj.weight" in ema_loaded:
+        ema_loaded = {**ema_loaded, "content_proj.weight": cn_remap(ema_loaded["content_proj.weight"])}
+        print("滑动平均权重：内容先验的列按特征名对齐", flush=True)
+    old_n = blob.get("vocab_n") or VOCAB_N_LEGACY
+    if old_n < vocab_n:
+        n_unk = zero_new_vocab(net, old_n, vocab_n)
+        # 滑动平均权重同样处理（2026-11-13 补：原来只清了当前参数，滑动平均里这些行还是建网时的随机值，要约 1/(1−衰减) 版才衰减掉）
+        if ema_loaded is not None:
+            zero_new_vocab(ema_loaded, old_n, vocab_n)
+        print(f"词表 {old_n} → {vocab_n} 项：新增 ID 的嵌入行已清零（滑动平均同样处理）"
+              + (f"，其中旧版就有、当时记 <unk> 的 {n_unk} 个改取 <unk> 那一行（涅奥开局的遗物选项等，model.WAS_UNK_PREFIXES）" if n_unk else ""), flush=True)
+    if cfg.route_summary and not (blob.get("config") or {}).get("route_summary"):
+        # 刚打开路线摘要：这种记录类型以前没出现过，类型嵌入那一行清零，减小上线时的扰动
+        with torch.no_grad():
+            net.kind_emb.weight[int(TokenKind.ROUTE_SUMMARY)].zero_()
+        print("打开路线摘要：记录类型 14 的嵌入行已清零", flush=True)
+    if blob.get("obs_format", 8) < 9:
+        # 观测格式版本 9 新增“升级预览”区域（12），以前没出现过：区域嵌入那一行清零，减小上线时的扰动
+        with torch.no_grad():
+            net.zone_emb.weight[int(Zone.UPGRADE_PREVIEW)].zero_()
+        print("观测格式升到版本 9：区域 12 的嵌入行已清零", flush=True)
+    if blob.get("obs_format", 8) < 14:
+        # 观测格式升到版本 14：打出牌堆（区域 9）里正在结算的牌以前不输出，区域嵌入那一行从没练过，清零减小上线时的扰动
+        with torch.no_grad():
+            net.zone_emb.weight[int(Zone.PLAY)].zero_()
+        print("观测格式升到版本 14：区域 9（打出牌堆）的嵌入行已清零", flush=True)
+    if blob.get("obs_format", 8) < 18:
+        # 观测格式升到版本 18（决策记录 210）：奖励分组的区域 13–15 以前没出现过，区域嵌入那几行清零，减小上线时的扰动
+        with torch.no_grad():
+            for z in (Zone.REWARD_GROUP1, Zone.REWARD_GROUP2, Zone.REWARD_GROUP3):
+                net.zone_emb.weight[int(z)].zero_()
+        print("观测格式升到版本 18：区域 13–15（奖励分组）的嵌入行已清零", flush=True)
+    if blob.get("obs_format", 8) < 11:
+        # 观测格式升到版本 11：新记录类型 15（战斗计数）以前没出现过，类型嵌入那一行清零，上线时输出与版本 10 相同
+        with torch.no_grad():
+            net.kind_emb.weight[int(TokenKind.COMBAT_STAT)].zero_()
+        print("观测格式升到版本 11：记录类型 15 的嵌入行已清零", flush=True)
+    if "opt" in blob:
+        om = (blob.get("config") or {}).get("model") or {}
+        old_x = switch_groups_of(om)
+        new_x = switch_groups_of(cfg.model.__dict__)
+        sd = align_opt_groups(blob["opt"], old_x, new_x, [len(g) for g in groups])
+        opt.load_state_dict(sd)
+        # 参数比检查点里的宽（内容先验追加了特征列，决策记录 180）：Adam 的一、二阶矩按新形状补 0；
+        # 换了游戏版本时内容先验的列按特征名对齐（cn_remap，v0.113.0 起）
+        for p in net.parameters():
+            st = opt.state.get(p)
+            for k in ("exp_avg", "exp_avg_sq"):
+                if st and k in st and st[k].shape != p.shape and st[k].dim() == p.dim() and st[k].shape[0] == p.shape[0]:
+                    if cn_remap is not None and p is net.content_proj.weight:
+                        st[k] = cn_remap(st[k]).contiguous()
+                        print(f"优化器状态 {tuple(st[k].shape)}：{k} 按特征名对齐", flush=True)
+                    elif st[k].shape[1] < p.shape[1]:
+                        st[k] = torch.cat([st[k], st[k].new_zeros(p.shape[0], p.shape[1] - st[k].shape[1])], 1)
+                        print(f"优化器状态 {tuple(st[k].shape)}：{k} 按新形状补 0", flush=True)
+                    else:       # 关掉后来追加的内容先验列（决策记录 264）：截掉最后几列
+                        st[k] = st[k][:, :p.shape[1]].contiguous()
+                        print(f"优化器状态 {tuple(st[k].shape)}：{k} 截掉多出的列", flush=True)
+    else:
+        # 模型扩容后的检查点（tools/grow_model.py）不带优化器状态：全新的 Adam 头几步步子偏大，先从一成学习率逐步升上去
+        rs.warmup_left = cfg.opt_warmup
+        print(f"检查点不带优化器状态（模型扩容）：重新建立优化器，前 {rs.warmup_left} 次更新学习率从一成逐步升到 {cfg.lr}", flush=True)
+    # 优化器状态里带着上次的学习率，载入后会盖掉配置：按配置重设，改 lr 的分叉才真正生效（2026-10-26 降学习率前发现）
+    for g in opt.param_groups:
+        if g["lr"] != cfg.lr:
+            print(f"学习率 {g['lr']} → {cfg.lr}（按配置）", flush=True)
+        g["lr"] = cfg.lr
+    rs.version, rs.progress, rs.total_steps = blob["version"], blob["progress"], blob["total_steps"]
+    rs.phi_steps = blob.get("phi_steps", 0)
+    print(f"从检查点继续：版本 {rs.version}，进度 {rs.progress:.2f}，已用 {rs.total_steps} 步，打分头已训练 {rs.phi_steps} 步", flush=True)
+    rs.blob, rs.cn_remap, rs.ema_loaded = blob, cn_remap, ema_loaded
+    return rs
