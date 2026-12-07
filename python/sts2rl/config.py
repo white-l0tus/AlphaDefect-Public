@@ -615,6 +615,10 @@ class TrainConfig:
     actor_compile: bool = False
     actor_fast: bool = False
     pub_val_hl_coef: float = 0.1
+    # 어려운 사례 재시작(sts2rl/hard_case.py): 전체 런 reset 중 이 비율을 은행(tools/hard_case_scout.py 산출)의 패배 런 중간 지도 결정에서 다시 시작한다.
+    # 상한 0.5(전체 런의 절반 이상은 항상 새 시드). 0이면 요청·큐 항목·난수 소비가 이전과 같다. rust 백엔드 전용
+    hard_case_frac: float = 0.0
+    hard_case_bank: str = ""        # 은행 .jsonl 경로(상대 경로는 run_dir 기준). hard_case_frac > 0이면 필수
 
     @staticmethod
     def from_args(argv: list[str] | None = None) -> "TrainConfig":
@@ -658,6 +662,13 @@ class TrainConfig:
             p.error("--game-mode must be standard or dread")
         if cfg.game_mode == "dread" and cfg.env_backend not in ("csharp", "rust"):
             p.error("--game-mode dread requires --env-backend csharp or rust")
+        if not 0.0 <= cfg.hard_case_frac <= 0.5:
+            p.error("--hard-case-frac must be in [0.0, 0.5]")
+        if cfg.hard_case_frac > 0:
+            if not cfg.hard_case_bank:
+                p.error("--hard-case-frac > 0 requires --hard-case-bank")
+            if cfg.env_backend != "rust":
+                p.error("--hard-case-frac > 0 requires --env-backend rust")
         if cfg.ddp_grad_dtype not in ("auto", "fp32", "bf16"):
             p.error("--ddp-grad-dtype must be auto, fp32 or bf16")
         if cfg.lr_decay_from and (cfg.lr_decay_until is None or cfg.lr_decay_until <= cfg.lr_decay_from):
