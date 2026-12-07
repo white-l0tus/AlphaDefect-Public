@@ -496,5 +496,15 @@ def test_scout_real_engine_bank_replays_and_loads(tmp_path):
                 env.send_step(0, a)
                 (_, o), = env.recv_ready(1)
             assert (o.decision, o.floor, o.act, o.done) == (DecisionKind.MAP, e["floor"], e["act"], False)
+        if H.engine_hello(str(envd))["features"].get("hard_case"):       # 재생을 지원하는 빌드: reset 한 번의 계약
+            reset = {"op": "reset", "mode": "run", "character": "FOOL", "ascension": 10, "route_summary": True,
+                     "snapshots": True, "fallback_seed": "R0_1", "reseed_ooc": 7, **head["cut_flags"]}
+            e = entries[-1]
+            env.send(0, {**reset, "seed": e["seed"], "replay": e["actions"]})
+            (_, o), = env.recv_ready(1)
+            assert H.replay_ok(o.extra) and (o.decision, o.floor, o.act) == (DecisionKind.MAP, e["floor"], e["act"])
+            env.send(0, {**reset, "seed": e["seed"], "replay": e["actions"] + [10_000]})
+            (_, o), = env.recv_ready(1)
+            assert not H.replay_ok(o.extra) and o.floor <= 1 and not o.done
     finally:
         env.close()
