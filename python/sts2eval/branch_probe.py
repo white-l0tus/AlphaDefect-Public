@@ -94,7 +94,7 @@ class OocRegretHook(Hook):
                 tag = {"probe": self.name, "step": step, "rank": rank, "cand": cand, "world": world, "margin": round(margin, 6),
                        "kind": obs.decision.name, "played": cand == played, "stride": self.stride}
                 run.spawn(ResetSpec(EpisodeKind.RUN, seed=seed, ascension=run.spec.ascension, replay=replay,
-                                    branch=world + 1, first=cand, tag=tag), tag)
+                                    branch=world + 1, first=cand, tag=tag, game_mode=run.spec.game_mode), tag)
         run.state[self.name].append({"step": step, "kind": obs.decision.name, "cands": list(cands), "played": played,
                                      "margin": round(margin, 6), "act": int(obs.act), "floor": int(obs.floor)})
 

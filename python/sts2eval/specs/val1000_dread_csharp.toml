@@ -1,0 +1,34 @@
+# 공포 모드(Dread) val1000 명세. val1000_csharp.toml과 시드·한도·reset 조건이 같고 game_mode만 다르다.
+#
+#   python -m sts2eval run python/sts2eval/specs/val1000_dread_csharp.toml --ckpt <체크포인트> --out <새 디렉터리>
+#
+# 공포 모드는 C# 백엔드만 돈다. 인계철선은 [tripwire].expect를 적을 때만 켜진다(체크포인트 사이드카의 표준 승률은 쓰지 않는다).
+# --ckpt: weights = "state"는 v<버전>_ema.pt(state = sf_x 또는 EMA)와 tools/prep_dread_init.py의 출력용이다.
+# 학습 중의 latest.pt를 넣으면 raw state를 평가하게 된다.
+
+name      = "val1000_dread"
+backend   = "csharp"
+seeds     = { file = "../../../seeds/RV1.json", start = 700, count = 1000 }   # RV1 700–1699
+ascension = 10
+game_mode = "dread"
+arms      = ["greedy"]
+weights   = "state"                 # v<버전>_ema.pt(state = sf_x 또는 EMA) 전용. latest.pt를 넣으면 raw state를 평가하게 된다
+precision = "fp32_strict"
+profile   = "quiet-cpu"
+device    = "cpu"
+envs      = 4
+workers   = 12
+# ability_test 기록의 cards·ancient·route에 대응한다. combats·choices·relic을 만드는 내장 훅은 아직 없다
+hooks     = ["card_stats", "ancient_stats", "route"]
+
+[limits]
+reason = "표준 val1000과 같은 한도: 6,000스텝, 600초"
+preset = "ability_test_compat"
+
+# ability_test가 reset에 고정하거나 보내지 않는 값. 계약(체크포인트 config) 기준으로 통일하는 것은 결정 D6의 이중 평가 뒤다
+[override]
+reason        = "표준 val1000(val1000_csharp.toml)과 같은 reset 조건으로 비교"
+route_summary = true
+loop_cut      = false
+stall_turns   = 0
+auto_gold     = true

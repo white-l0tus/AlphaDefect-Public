@@ -5,6 +5,7 @@ name      = "val200"
 backend   = "csharp"                    # "csharp" / "rust-envd" / "rust-eval"(2G RustEvalDriver)
 seeds     = { prefix = "VAL", count = 200 }   # 또는 ["VAL0000", ...], {file = "시드.json", count = N[, start = I]}(명세 파일 기준 경로)
 weights  = "ema"                       # 필수(I-6)
+game_mode = "standard"                 # "standard"(기본) / "dread"(backend = "csharp", ascension = 10에서만)
 precision = "fp32_strict"
 arms      = ["greedy"]
 envs      = 4                           # 워커당 엔진 수
@@ -35,7 +36,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .contract import EvalContract, Limits
+from .contract import GAME_MODES, EvalContract, Limits
 from .sink import fingerprint
 
 BACKENDS = ("csharp", "rust-envd", "rust-eval")
@@ -44,7 +45,7 @@ PRECISIONS = ("fp32_strict", "bf16_trunk")
 PROFILES = ("quiet-cpu", "gpu-shared", "search")
 PROFILE_NICE = {"quiet-cpu": 15, "gpu-shared": 10, "search": 15, None: 10}
 KEYS = {"name", "backend", "seeds", "ascension", "arms", "weights", "precision", "profile", "device", "envs", "workers", "chunk",
-        "hooks", "report", "limits", "override", "tripwire", "canary", "keep_actions", "ckpt", "rust"}
+        "hooks", "report", "limits", "override", "tripwire", "canary", "keep_actions", "ckpt", "rust", "game_mode"}
 TABLES = {"limits": {"reason", "preset", "run_steps", "combat_steps", "fight_steps", "time_s", "kill_grace_s"},
           "override": None, "tripwire": {"expect", "margin", "min_runs", "arm"}, "canary": {"enabled", "golden"},
           "rust": {"binary", "model", "value_mode", "arm_args"}}
@@ -79,12 +80,15 @@ class ExperimentSpec:
     ckpt: str | None = None
     rust: dict | None = None            # rust-eval 전용 {"binary", "model", "value_mode", "arm_args": {arm: [인자...]}}
     source: str | None = None
+    game_mode: str = "standard"
 
     def as_dict(self) -> dict:
         d = dataclasses.asdict(self)
         d.pop("source")
         if d["rust"] is None:           # rust-eval이 아닌 명세의 지문은 [rust] 도입 전과 같다
             d.pop("rust")
+        if d["game_mode"] == "standard":    # 표준 모드 명세의 지문은 game_mode 도입 전과 같다
+            d.pop("game_mode")
         return d
 
     def fingerprint(self) -> str:
@@ -186,7 +190,8 @@ def parse_spec(raw: dict, source: str | None = None) -> ExperimentSpec:
                        report=tuple(raw.get("report", ())), limits=raw.get("limits"), override=raw.get("override"),
                        tripwire=dict(raw.get("tripwire", {})), canary=dict(raw.get("canary", {})),
                        keep_actions=bool(raw.get("keep_actions", False)), ckpt=raw.get("ckpt"),
-                       rust=dict(raw["rust"]) if "rust" in raw else None, source=source)
+                       rust=dict(raw["rust"]) if "rust" in raw else None, source=source,
+                       game_mode=raw.get("game_mode", "standard"))
     if s.backend not in BACKENDS:
         raise SpecError(f"backend는 {BACKENDS} 중 하나")
     if s.precision not in PRECISIONS:
@@ -197,6 +202,10 @@ def parse_spec(raw: dict, source: str | None = None) -> ExperimentSpec:
         raise SpecError("arms는 비어 있지 않고 중복이 없어야 한다")
     if s.backend != "rust-eval" and set(s.arms) - set(PY_ARMS):
         raise SpecError(f"{s.backend} 백엔드(PyDriver)의 arm은 {PY_ARMS}만 된다. 탐색 arm은 backend = \"rust-eval\"")
+    if s.game_mode not in GAME_MODES:
+        raise SpecError(f"game_mode는 {GAME_MODES} 중 하나")
+    if s.game_mode == "dread" and (s.backend != "csharp" or s.ascension != 10):
+        raise SpecError("game_mode = \"dread\"는 backend = \"csharp\", ascension = 10에서만 쓴다")
     if s.rust is not None and s.backend != "rust-eval":
         raise SpecError("[rust]는 backend = \"rust-eval\"에서만 쓴다")
     if s.backend == "rust-eval":

@@ -134,6 +134,8 @@ def tripwire(records: list[dict], arm: str, expect: float, *, margin: float = TR
 def resolve_expect(spec: ExperimentSpec, ckpt: str) -> tuple[float | None, str]:
     if "expect" in spec.tripwire:
         return float(spec.tripwire["expect"]), "spec"
+    if spec.game_mode != "standard":     # 사이드카의 승률은 표준 모드 값이라 쓰지 않는다
+        return None, "기대 승률 없음: 인계철선 꺼짐(공포 모드는 명세 [tripwire].expect만 쓴다)"
     for suf in (".val1000.json", ".eval.json"):      # 체크포인트 사이드카(직전 val1000 결과)
         p = Path(str(ckpt) + suf)
         if p.is_file() and isinstance((v := _jload(p)), dict) and v.get("win_rate") is not None:
@@ -188,6 +190,8 @@ class Unit:
         self.pool = open_pool(spec.backend, spec.envs, self.contract, log_dir=out / "logs")
         try:
             ident = run_identity(self.runner, self.pool, self.contract.limits, hooks, arm="+".join(spec.arms))
+            if spec.game_mode != "standard":    # 표준 모드 샤드에 이어 쓰지 못하게 한다(키에는 모드가 없다)
+                ident["game_mode"] = spec.game_mode
             self.sink = ShardSink(out, ident, shard=shard, manifest={"spec": spec.as_dict(), "contract": self.contract.as_dict(),
                                                                        "contract_fp": self.contract.fingerprint()})
         except BaseException:
@@ -268,7 +272,8 @@ class Unit:
         for arm, grp in groupby(tasks, key=lambda t: t["arm"]):
             if stop.is_set():
                 return
-            self.drivers[arm].run([ResetSpec(EpisodeKind.RUN, t["seed"], ascension=int(t["asc"])) for t in grp], stop=stop)
+            self.drivers[arm].run([ResetSpec(EpisodeKind.RUN, t["seed"], ascension=int(t["asc"]), game_mode=self.spec.game_mode)
+                                   for t in grp], stop=stop)
 
     def close(self) -> None:
         if self.rust is not None:
@@ -444,8 +449,8 @@ def reference_play(ckpt: str, spec: ExperimentSpec, contract, seeds) -> list[dic
 
     def next_task():
         s = next(it, None)
-        return None if s is None else (contract.reset_request(ResetSpec(EpisodeKind.RUN, s, ascension=spec.ascension, tag=s),
-                                                              CAPS_CSHARP), MODE_RUN, "run")
+        return None if s is None else (contract.reset_request(ResetSpec(EpisodeKind.RUN, s, ascension=spec.ascension, tag=s,
+                                                                        game_mode=spec.game_mode), CAPS_CSHARP), MODE_RUN, "run")
     lim = contract.limits
     caps = {k: v for k, v in (("run", lim.run_steps), ("fight", lim.fight_steps)) if v}
     old = F.ATTEND, F.XMEM

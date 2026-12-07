@@ -20,6 +20,7 @@ from enum import IntEnum
 from sts2env.protocol import format_for
 
 VOCAB_N_LEGACY = 1873       # train.py·ability_test.py와 같은 규칙: vocab_n을 기록하기 전 체크포인트의 어휘 크기
+GAME_MODES = ("standard", "dread")
 
 
 class ContractError(ValueError):
@@ -49,6 +50,7 @@ class Cap:
     REPLAY = "replay"
     BRANCH = "branch"
     FIRST = "first"
+    DREAD = "dread"                         # game_mode="dread"
 
     @staticmethod
     def character(name: str) -> str:
@@ -56,7 +58,7 @@ class Cap:
 
 
 CAPS_CSHARP = frozenset({Cap.RUN, Cap.COMBAT, Cap.ANY_CHARACTER, Cap.OBS_FORMAT, Cap.ROUTE_SUMMARY, Cap.LOOP_CUT, Cap.STALL_TURNS,
-                         Cap.SNAPSHOTS, Cap.AUTO_GOLD_OFF, Cap.REPLAY, Cap.BRANCH, Cap.FIRST})
+                         Cap.SNAPSHOTS, Cap.AUTO_GOLD_OFF, Cap.REPLAY, Cap.BRANCH, Cap.FIRST, Cap.DREAD})
 CAPS_RUST_ENVD = frozenset({Cap.RUN, Cap.COMBAT, Cap.character("FOOL"), Cap.ROUTE_SUMMARY, Cap.LOOP_CUT, Cap.STALL_TURNS, Cap.SNAPSHOTS})
 
 
@@ -91,6 +93,7 @@ class ResetSpec:
     first: int | None = None            # 능력 "first"
     snapshots: bool | None = None       # None: 런은 True(evaluator와 같음), 전투는 보내지 않음(C#이 전투에서 무시)
     tag: object = field(default=None, hash=False)                  # 기록에 그대로 실린다
+    game_mode: str = "standard"         # 능력 "dread": 승천처럼 과제의 내용이다(체크포인트에서 유도하지 않는다)
 
     def __post_init__(self):
         if not isinstance(self.kind, EpisodeKind):
@@ -99,6 +102,10 @@ class ResetSpec:
             raise ContractError("RUN 과제에는 seed(문자열)가 필요하고 combat_spec은 없어야 한다")
         if self.kind == EpisodeKind.COMBAT and (not isinstance(self.combat_spec, dict) or self.seed is not None):
             raise ContractError("COMBAT 과제에는 combat_spec(딕셔너리)이 필요하고 seed는 없어야 한다")
+        if self.game_mode not in GAME_MODES:
+            raise ContractError(f"game_mode는 {GAME_MODES} 중 하나")
+        if self.game_mode == "dread" and self.ascension != 10:
+            raise ContractError("공포 모드는 승천 10만 있다(엔진이 10으로 고정한다)")
 
 
 _FIELDS = ("character", "game_version", "obs_format", "route_summary", "loop_cut", "stall_turns", "auto_gold",
@@ -248,6 +255,8 @@ class EvalContract:
             if spec.snapshots:
                 need(Cap.SNAPSHOTS, "snapshots"); req["snapshots"] = True
         req.update(cuts)
+        if spec.game_mode != "standard":
+            need(Cap.DREAD, f"game_mode={spec.game_mode}"); req["game_mode"] = spec.game_mode
         if spec.replay:
             need(Cap.REPLAY, "replay"); req["replay"] = [int(a) for a in spec.replay]
         if spec.branch is not None:
