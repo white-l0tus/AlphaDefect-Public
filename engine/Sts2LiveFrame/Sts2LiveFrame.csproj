@@ -39,6 +39,8 @@
     <Compile Include="../Sts2Headless/Engine/Observation.cs" Link="Shared/Observation.cs" />
     <Compile Include="../Sts2Headless/Engine/Decision.cs" Link="Shared/Decision.cs" />
     <Compile Include="../Sts2Headless/Engine/Vocab.cs" Link="Shared/Vocab.cs" />
+    <!-- 후보 열거 규칙(설계서 4.2.3): 헤드리스 RunSession 과 같은 규칙 본문. 이 키트는 실행 대신 핸들을 붙인다 -->
+    <Compile Include="../Sts2Headless/Engine/DecisionRules.cs" Link="Shared/DecisionRules.cs" />
   </ItemGroup>
 
   <!--

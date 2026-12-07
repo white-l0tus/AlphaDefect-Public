@@ -41,39 +41,6 @@ public sealed class RunSession
 
     /// <summary>선택 화면에서 이미 고른 카드의 <see cref="PendingCardChoice.Options"/> 인덱스.</summary>
     internal IReadOnlyList<int> SelectedIndices { get; set; } = Array.Empty<int>();
-
-    /// <summary>
-    /// 휴식 회복 예측(헤드리스 RunSession.RestHealInfo 와 같은 본문). 게임 API 만 읽는 순수 함수다.
-    /// Wave 2 의 DecisionRules 추출 때 헤드리스와 한 벌로 합친다(지금은 RunSession.cs 안에 있어 링크할 수 없다).
-    /// </summary>
-    internal static (int actual, int nominal, int extra) RestHealInfo(Player p)
-    {
-        var cr = p.Creature;
-        int nominal = (int)HealRestSiteOption.GetHealAmount(p);
-        int actual = Math.Clamp(nominal, 0, Math.Max(0, cr.MaxHp - cr.CurrentHp));
-        int extra = 0;
-        foreach (var m in p.RunState.IterateHookListeners(null))
-        {
-            int n = m.ModifyExtraRestSiteHealText(p, Array.Empty<MegaCrit.Sts2.Core.Localization.LocString>()).Count;
-            if (n > 0 && m.ModifyRestSiteHealAmount(cr, 100m) == 100m) extra += n;
-        }
-        return (actual, nominal, extra);
-    }
-}
-
-/// <summary>헤드리스 <c>RunSessionMap</c> 과 같은 본문(NMapScreen.RecalculateTravelability 규칙). 순수 함수.</summary>
-public static class RunSessionMap
-{
-    public static IEnumerable<MapPoint> Travelable(RunState s)
-    {
-        var map = s.Map;
-        if (s.VisitedMapCoords.Count == 0) return new[] { map.StartingMapPoint };
-        MapCoord last = s.VisitedMapCoords[^1];
-        if (map.SecondBossMapPoint != null && last == map.BossMapPoint.coord) return new[] { map.SecondBossMapPoint };
-        if (last.row == map.GetRowCount() - 1) return new[] { map.BossMapPoint };
-        var point = map.GetPoint(last);
-        return point == null ? new[] { map.StartingMapPoint } : MapTravel.GetTravelablePointsFrom(s, point);
-    }
 }
 
 /// <summary>
@@ -133,9 +100,8 @@ public static class RewardsFlow
     public static Reward? ActiveChoice { get; internal set; }
     public static IReadOnlySet<Reward>? ActiveAttempted { get; internal set; }
 
-    /// <summary>헤드리스와 같은 본문.</summary>
-    public static IEnumerable<Reward> Unclaimed(RewardsSet set, IReadOnlySet<Reward>? attempted, Reward? except) =>
-        set.Rewards.Where(r => !r.SuccessfullySelected && r != except && (attempted == null || !attempted.Contains(r)));
+    /// <summary>헤드리스와 같은 본문(DecisionRules.Unclaimed).</summary>
+    public static IEnumerable<Reward> Unclaimed(RewardsSet set, IReadOnlySet<Reward>? attempted, Reward? except) => DecisionRules.Unclaimed(set, attempted, except);
 
     internal static void Reset() { Pending = null; ActiveSet = null; ActiveChoice = null; ActiveAttempted = null; }
 }

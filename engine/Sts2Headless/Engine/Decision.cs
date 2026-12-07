@@ -57,6 +57,13 @@ public sealed record Choice(string Label, Func<Task> Run)
     public float F0 { get; init; }
     public float F1 { get; init; }
     public float F2 { get; init; }
+    /// <summary>
+    /// 执行用的位置参数（观测不读）：选牌界面里的选项下标、卡牌奖励的 Resolve 下标（替代项为 牌数 + i）、卡包序号、事件选项下标、
+    /// 休息处选项下标、宝箱遗物下标、丢药水的药水栏下标；没有时为 -1。DecisionRules 填，宿主（RunSession / 实机套件）据此执行。
+    /// </summary>
+    public int Slot { get; init; } = -1;
+    /// <summary>执行用的对象（观测不读）：商品条目（MerchantEntry，A 是条目里的卡牌、遗物、药水）、占卜格子（CrystalSphereCell）。</summary>
+    public object? Ref { get; init; }
 }
 
 /// <summary>
@@ -74,14 +81,16 @@ public sealed class Decision(DecisionKind kind)
     /// <summary>版本 19（决策记录 227）：商店里买不起的商品（卡牌、遗物、药水本身，删牌为条目）与价格；观测按能力类记录挂在全局记录上。</summary>
     public List<(object Obj, float Price)> Locked { get; } = new();
 
-    public Decision Add(ActionKind kind, string label, Func<Task> run, object? a = null, object? b = null, string? key = null, float f0 = 0, float f1 = 0, float f2 = 0)
+    public Decision Add(ActionKind kind, string label, Func<Task> run, object? a = null, object? b = null, string? key = null, float f0 = 0, float f1 = 0, float f2 = 0,
+                        int slot = -1, object? @ref = null)
     {
-        Choices.Add(new Choice(label, run) { Kind = kind, A = a, B = b, Key = key, F0 = f0, F1 = f1, F2 = f2 });
+        Choices.Add(new Choice(label, run) { Kind = kind, A = a, B = b, Key = key, F0 = f0, F1 = f1, F2 = f2, Slot = slot, Ref = @ref });
         return this;
     }
 
-    public Decision Add(ActionKind kind, string label, Action run, object? a = null, object? b = null, string? key = null, float f0 = 0, float f1 = 0, float f2 = 0) =>
-        Add(kind, label, () => { run(); return Task.CompletedTask; }, a, b, key, f0, f1, f2);
+    public Decision Add(ActionKind kind, string label, Action run, object? a = null, object? b = null, string? key = null, float f0 = 0, float f1 = 0, float f2 = 0,
+                        int slot = -1, object? @ref = null) =>
+        Add(kind, label, () => { run(); return Task.CompletedTask; }, a, b, key, f0, f1, f2, slot, @ref);
 
     public override string ToString() => $"{Kind}{(Context.Length > 0 ? " " + Context : "")}：{Choices.Count} 项";
 }

@@ -8,12 +8,14 @@ namespace Sts2Headless;
 public sealed class PendingRewards(RewardsSet set, IReadOnlySet<Reward> attempted)
 {
     public RewardsSet Set { get; } = set;
+    /// <summary>这一组里已领、或打开过又放弃的奖励（实机套件核对时照样传给 LiveContext）。</summary>
+    public IReadOnlySet<Reward> Attempted { get; } = attempted;
     /// <summary>
     /// 当前可领的奖励（已领、已放弃过的卡牌奖励、药水栏满时的药水不在其中）。每次按当前状态计算：
     /// 界面挂起期间可以丢药水腾出空位，之后药水奖励就能领了（NRewardButton 一直可点）。
     /// </summary>
     public List<Reward> Available => Set.Rewards
-        .Where(r => !r.SuccessfullySelected && !attempted.Contains(r))
+        .Where(r => !r.SuccessfullySelected && !Attempted.Contains(r))
         .Where(r => r is not PotionReward || Set.Player.HasOpenPotionSlots)
         .ToList();
     /// <summary>战斗房间结束时的奖励是“终结”的：离开后进入地图或下一幕；其他（事件、遗物给的）离开后回到原处。</summary>
@@ -41,8 +43,7 @@ public static class RewardsFlow
     public static IReadOnlySet<Reward>? ActiveAttempted { get; private set; }
 
     /// <summary>这一组里还没领、也还能领的奖励（不含 except）：已领的、打开过又放弃的卡牌奖励不算。</summary>
-    public static IEnumerable<Reward> Unclaimed(RewardsSet set, IReadOnlySet<Reward>? attempted, Reward? except) =>
-        set.Rewards.Where(r => !r.SuccessfullySelected && r != except && (attempted == null || !attempted.Contains(r)));
+    public static IEnumerable<Reward> Unclaimed(RewardsSet set, IReadOnlySet<Reward>? attempted, Reward? except) => DecisionRules.Unclaimed(set, attempted, except);
     /// <summary>金币奖励是否自动领（决策记录 68 起默认自动）。整局 reset 带 "auto_gold":false 时改为作为“领奖励”候选交给策略（决策记录 160）。</summary>
     public static bool AutoGold = true;
     /// <summary>
@@ -91,18 +92,13 @@ public static class RewardsFlow
             bool terminal = set.Room is CombatRoom;
             if (!terminal && sync.IsRewardsSetCompleted(set)) return;   // 非终结界面领完自动关闭
             // 金币奖励自动领取，不作为决策交给策略（2026-10-25 起）：领金币没有坏处，可策略几乎从不领（评测每局不到 0.05 次），
-            // 局外探索又很少，学不到它的用处；没钱就买不了东西、删不了卡
-            if (AutoGold && PendingGold(set, attempted) is { } gold)
+            // 局外探索又很少，学不到它的用处；没钱就买不了东西、删不了卡。
+            // 无负面遗物自动拿（决策记录 162）：拿了不会比不拿差；“多选一”联动组里的不算（拿哪件仍是决策）。
+            // 先金币后遗物，规则本体与实机套件共用（DecisionRules.AutoReward）
+            if (DecisionRules.AutoReward(set, attempted, AutoGold, AutoRelics ? IsNoDownside : null) is { } auto)
             {
-                attempted.Add(gold);
-                await sync.SelectLocalReward(gold);
-                continue;
-            }
-            // 无负面遗物自动拿（决策记录 162）：拿了不会比不拿差；“多选一”联动组里的不算（拿哪件仍是决策）
-            if (AutoRelics && PendingFreeRelic(set, attempted) is { } relic)
-            {
-                attempted.Add(relic);
-                await sync.SelectLocalReward(relic);
+                attempted.Add(auto);
+                await sync.SelectLocalReward(auto);
                 continue;
             }
             var p = new PendingRewards(set, attempted);
@@ -124,9 +120,4 @@ public static class RewardsFlow
         }
     }
 
-    static Reward? PendingFreeRelic(RewardsSet set, HashSet<Reward> attempted) =>
-        set.Rewards.FirstOrDefault(r => r is RelicReward rr && rr.ParentRewardSet == null && IsNoDownside(rr.Relic) && !r.SuccessfullySelected && !attempted.Contains(r));
-
-    static Reward? PendingGold(RewardsSet set, HashSet<Reward> attempted) =>
-        set.Rewards.FirstOrDefault(r => r is GoldReward && !r.SuccessfullySelected && !attempted.Contains(r));
 }
