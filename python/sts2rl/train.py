@@ -55,6 +55,7 @@ from .shm_batch import (  # noqa: F401
     _ShmRef, _write_columns, pack_fields,
 )
 from .minibatch import HOST_ONLY_KEYS, batch_needs, minibatches  # noqa: F401
+from .stats_fuse import make_stats_fns
 from .prep import (  # noqa: F401
     DIAG_ANCIENT, DIAG_COLS, DIAG_COMBAT, DIAG_COMBAT_F, DIAG_N, DIAG_SINGLE, LAG_BINS, REMOTE_RANK0, Feeder, PrepCancelled, PrepPipeline,
     PreparedBatch, PrepState, _get_item, collect_and_prep, cur_key, dedup_fix_actions, intake_stats,
@@ -411,6 +412,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
         (run_dir / "config.json").write_text(json.dumps(cfg.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
     torch.manual_seed(cfg.seed); torch.set_num_threads(cfg.learner_threads); use_tf32()
     net, fwd = build_net(cfg, device)                                           # M2 (torch 난수 ①)
+    core_stats_fn, pub_stats_fn, aux_hl_stats_fn = make_stats_fns(cfg.learner_compile and device.type == "cuda")
     teacher = load_teacher(cfg, net, run_dir, device, rank, distributed)       # M2 (torch 난수 ②, DDP barrier)
     skl, skl_compiled = build_search_kl(cfg, net, device)
     # 后来新增的头各自一个参数组，按新增顺序排在后面：旧检查点的优化器状态只有前几组，缺的组从零开始
@@ -838,56 +840,48 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                     bad = finish_minibatch(k_mb)
                     t_stats = time.perf_counter()
                     with torch.no_grad():
-                        r_pi = torch.exp(lp - klp)
-                        kl = (((r_pi - 1) - (lp - klp)) * keep).sum() / ((counts.keep.clamp_min(1) * inv) if distributed else keep.sum().clamp(min=1))
-                        mb = b["macro"].float(); mm = is_map.float()
-                        n_mb, n_mm = mb.sum(), mm.sum()
-                        if distributed:
-                            n_mb, n_mm = counts.macro, counts.map_rows
-                        macro_den = n_mb.clamp_min(1) * inv
-                        map_den = n_mm.clamp_min(1) * inv
-                        # 局外决策单独看熵与价值误差（熵在 entropy 里与战斗步混在一起）；按小批平均后再按“有这类决策的小批”平均，与原来相同
-                        row = torch.stack([l_pi.detach(), row_scale * l_v.detach(), row_scale * ent.detach(), kl, ((ratio - 1).abs() > cfg.clip).float().mean() * row_scale,
-                                           (ent_all * mb).sum() / macro_den, ((v - R) ** 2 * mb).sum() / macro_den, (n_mb > 0).float() * sample_count,
-                                           (ent_all * mm).sum() / map_den, (n_mm > 0).float() * sample_count])
+                        keep_den = (counts.keep.clamp_min(1) * inv) if distributed else keep.sum().clamp(min=1)
+                        n_mb = counts.macro if distributed else b["macro"].float().sum()
+                        n_mm = counts.map_rows if distributed else is_map.float().sum()
+                        kl, kl_buf_val, row_masked, ep_masked, cols_masked, macro_den = core_stats_fn(
+                            lp.detach(), klp, keep, ratio, A, R, v, l_pi.detach(), l_v.detach(), ent.detach(), ent_all,
+                            b["macro"], is_map, bad, keep_den, n_mb, n_mm, inv, float(row_scale), float(sample_count), cfg.clip)
                         if cfg.model.public_value_head:
-                            sums = torch.stack(((public - R).square().sum(), (public - v).abs().sum(),
-                                                torch.full((), float(public.numel()), dtype=public.dtype, device=public.device)))     # L1-b
-                            if "v_pub_hl" in ex:
-                                sums = torch.cat((sums, torch.stack((pub_ce.sum(), (ex["v_pub_hl"] - v).abs().sum()))))
-                            pub_metrics += torch.where(bad > 0, 0.0, sums)
+                            pub_metrics += pub_stats_fn(
+                                public, R, v, bad,
+                                pub_ce if "v_pub_hl" in ex else None,
+                                ex["v_pub_hl"] if "v_pub_hl" in ex else None)
                             if hc_pub_metrics is not None:
                                 hc_m = b["is_hc"]
                                 reg_m = 1.0 - hc_m
                                 sq = (public - R).square()
                                 hc_pub_metrics += torch.where(bad > 0, 0.0, torch.stack(((sq * reg_m).sum(), reg_m.sum(), (sq * hc_m).sum(), hc_m.sum())))
-                        mb_kl_buf.append(torch.where(bad > 0, torch.full_like(kl, -1.0), kl))
-                        acc += torch.where(bad > 0, 0.0, row)
+                        mb_kl_buf.append(kl_buf_val)
+                        acc += row_masked
                         if cfg.model.value_hl or cfg.model.combat_aux:
-                            r2 = torch.zeros(11, device=device)
-                            if cfg.model.value_hl:
-                                v_hl = logq.exp() @ net.hl_centers
-                                r2[0] = row_scale * l_hl.detach(); r2[1] = row_scale * ((v_hl - R) ** 2).mean(); r2[2] = row_scale * l_vs.detach()
-                                hm = -(target_hl * logq).sum(-1)       # L1-a：与上面损失里的软标签相同，不再重算
-                                r2[3] = (hm * mb).sum() / macro_den; r2[4] = ((v_hl - R) ** 2 * mb).sum() / macro_den
-                                r2[5] = ((vs - R) ** 2 * mb).sum() / macro_den
-                            if cfg.model.combat_aux:
-                                has = (aux_n > 0).float()
-                                r2[6] = l_aw.detach() * has; r2[7] = l_ah.detach() * has
-                                r2[8] = (b["aux_win"] * am).sum() / na * has; r2[9] = (torch.sigmoid(ao[:, 0]) * am).sum() / na * has; r2[10] = has * sample_count
-                            acc2 += torch.where(bad > 0, 0.0, r2)
+                            acc2 += aux_hl_stats_fn(
+                                bad, R, b["macro"].float(), macro_den, float(row_scale), float(sample_count),
+                                logq if cfg.model.value_hl else None,
+                                net.hl_centers if cfg.model.value_hl else None,
+                                target_hl if cfg.model.value_hl else None,
+                                vs if cfg.model.value_hl else None,
+                                l_hl.detach() if cfg.model.value_hl else None,
+                                l_vs.detach() if cfg.model.value_hl else None,
+                                aux_n if cfg.model.combat_aux else None,
+                                l_aw.detach() if cfg.model.combat_aux else None,
+                                l_ah.detach() if cfg.model.combat_aux else None,
+                                b["aux_win"] if cfg.model.combat_aux else None,
+                                ao[:, 0] if cfg.model.combat_aux else None,
+                                am if cfg.model.combat_aux else None,
+                                na if cfg.model.combat_aux else None)
                         if teacher_on:
                             agree = ((t_lg.argmax(-1) == logits.argmax(-1)).float() * cm).sum() / ncm
                             acc3 += torch.where(bad > 0, 0.0, torch.stack([l_anc.detach(), agree, (anchor_n > 0).float() * sample_count]))
                         if skl_on:
                             acc_skl += torch.where(bad > 0, 0.0, torch.stack([l_skl.detach(), agree_s, torch.ones((), device=device),
                                                                               torch.full((), age_s, device=device)]))
-                        ep += torch.where(bad > 0, 0.0, torch.stack([kl, torch.full_like(kl, sample_count)]))
-                        pos, neg = (A > 0).float(), (A < 0).float(); lpd = lp.detach()
-                        cols = torch.stack([torch.ones_like(ratio), ratio, ratio * ratio, ((ratio - 1).abs() > cfg.clip).float(),
-                                            ((ratio < 0.5) | (ratio > 2.0)).float(), lpd, lpd * pos, pos, lpd * neg, neg,
-                                            pos * (ratio > 1 + cfg.clip).float(), neg * (ratio < 1 - cfg.clip).float()], 1)
-                        diag[epochs_done].index_add_(0, b["ppo_g"], cols * (1.0 - bad))
+                        ep += ep_masked
+                        diag[epochs_done].index_add_(0, b["ppo_g"], cols_masked)
                     prof["stats"] += time.perf_counter() - t_stats
                     nb += 1
                 epochs_done += 1
