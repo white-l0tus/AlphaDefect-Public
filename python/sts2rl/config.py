@@ -619,6 +619,13 @@ class TrainConfig:
     # 상한 0.5(전체 런의 절반 이상은 항상 새 시드). 0이면 요청·큐 항목·난수 소비가 이전과 같다. rust 백엔드 전용
     hard_case_frac: float = 0.0
     hard_case_bank: str = ""        # 은행 .jsonl 경로(상대 경로는 run_dir 기준). hard_case_frac > 0이면 필수
+    # 전투 표본화 온도(제안 2): 1.0이 아니면 비매크로(런 내 전투·전투 연습) 로짓에 1/T를 곱해 표본화하고 학습기 PPO 비율도 같은 1/T로 계산한다.
+    # 매크로(OOC)는 항상 1.0. combat_temp_ramp > 0이면 combat_temp_from(None이면 재개 시작 버전)부터 선형 램프. 1.0이면 기존과 비트 동일
+    combat_temperature: float = 1.0
+    combat_temp_ramp: int = 0
+    combat_temp_from: int | None = None
+    # 액터 행동 가중치 선택: "y"(기본, 현재 온라인 파라미터 state) | "sf_x"(ema_state / Schedule-Free 평균점 x)
+    acting_weights: str = "y"
 
     @staticmethod
     def from_args(argv: list[str] | None = None) -> "TrainConfig":
@@ -628,7 +635,7 @@ class TrainConfig:
         for f in dataclasses.fields(TrainConfig):
             if f.name == "model":
                 continue
-            arg_type = int if f.name == "lr_decay_until" else _parse_bool if f.name in ("action_dedup", "async_prep", "async_prep_proc", "actor_bf16", "actor_compile", "actor_fast", "learner_compile") else type(getattr(cfg, f.name))
+            arg_type = int if f.name in ("lr_decay_until", "combat_temp_from") else _parse_bool if f.name in ("action_dedup", "async_prep", "async_prep_proc", "actor_bf16", "actor_compile", "actor_fast", "learner_compile") else type(getattr(cfg, f.name))
             p.add_argument("--" + f.name.replace("_", "-"), type=arg_type, default=None)
         for f in dataclasses.fields(ModelConfig):
             arg_type = (_parse_bool if f.name in ("public_value_head", "pub_val_stop_grad", "public_value_hl") or isinstance(getattr(cfg.model, f.name), bool)
@@ -669,6 +676,23 @@ class TrainConfig:
                 p.error("--hard-case-frac > 0 requires --hard-case-bank")
             if cfg.env_backend != "rust":
                 p.error("--hard-case-frac > 0 requires --env-backend rust")
+            if any(float(x) > 0 for x in cfg.run_start_probs[1:]):
+                p.error("--hard-case-frac > 0 cannot be combined with non-default --run-start-probs")
+        if not (0.0 < cfg.combat_temperature <= 10.0):
+            p.error("--combat-temperature must be in (0.0, 10.0]")
+        if cfg.combat_temp_ramp < 0:
+            p.error("--combat-temp-ramp must be >= 0")
+        if cfg.combat_temperature != 1.0:
+            if cfg.combat_explore:
+                p.error("--combat-temperature != 1.0 cannot be combined with --combat-explore")
+            if cfg.search_collect_rooms:
+                p.error("--combat-temperature != 1.0 cannot be combined with --search-collect-rooms")
+            if cfg.det_greedy_rooms:
+                p.error("--combat-temperature != 1.0 cannot be combined with --det-greedy-rooms")
+            if cfg.value_probe:
+                p.error("--combat-temperature != 1.0 cannot be combined with --value-probe")
+        if cfg.acting_weights not in ("y", "sf_x"):
+            p.error("--acting-weights must be y or sf_x")
         if cfg.ddp_grad_dtype not in ("auto", "fp32", "bf16"):
             p.error("--ddp-grad-dtype must be auto, fp32 or bf16")
         if cfg.lr_decay_from and (cfg.lr_decay_until is None or cfg.lr_decay_until <= cfg.lr_decay_from):
@@ -686,6 +710,16 @@ class TrainConfig:
         if self.lr_decay_from:
             progress = max(0.0, progress)
         return self.lr * (1.0 - (1.0 - self.lr_final_frac) * min(1.0, progress))
+
+    def current_combat_temp(self, version: int, start_version: int = 0) -> float:
+        """현재 버전의 전투 표본화 온도. 1.0이면 비활성, combat_temp_ramp > 0이면 1.0→combat_temperature 선형 램프."""
+        if self.combat_temperature == 1.0:
+            return 1.0
+        if self.combat_temp_ramp <= 0:
+            return float(self.combat_temperature)
+        v0 = start_version if self.combat_temp_from is None else self.combat_temp_from
+        frac = min(1.0, max(0.0, (version - v0) / self.combat_temp_ramp))
+        return 1.0 + frac * (float(self.combat_temperature) - 1.0)
 
     def to_dict(self) -> dict:
         return dataclasses.asdict(self)

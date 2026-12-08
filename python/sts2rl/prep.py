@@ -407,6 +407,12 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
                       np.where(macro, DIAG_SINGLE, np.where(forced, DIAG_COMBAT_F, DIAG_COMBAT))).astype(np.int64)
     per_step = {"ppo_a": actions, "ppo_olp": beh_logp, "ppo_adv": adv_n, "ppo_ret": ret, "ppo_w": w_pi,
                 "ppo_klp": old_logp, "ppo_klw": (~forced).astype(np.float32), "ppo_g": diag_g}
+    if any(t.get("temp") is not None for t in trajs):
+        temp_arr = np.concatenate([t["temp"] if t.get("temp") is not None and len(t["temp"]) == t["len"]
+                                   else np.ones(t["len"], np.float32) for t in trajs]).astype(np.float32)
+        per_step["ppo_it"] = (1.0 / temp_arr).astype(np.float32)
+    if any(t.get("hard_case") for t in trajs):
+        per_step["is_hc"] = np.concatenate([np.full(t["len"], 1.0 if t.get("hard_case") else 0.0, np.float32) for t in trajs])
     if cfg.model.obs_v16:        # L1-d（2026-12-07）：每步有没有遗物交换选项记录，学习端按它在主机上判定 gain_gate 有没有梯度（不切进小批）
         from .ddp import gain_any_steps
         per_step["gain_any"] = gain_any_steps(data)

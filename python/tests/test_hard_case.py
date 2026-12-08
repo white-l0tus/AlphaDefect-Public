@@ -74,6 +74,13 @@ def test_config_rejected(argv):
         TrainConfig.from_args(argv)
 
 
+def test_config_rejects_run_start_probs_with_hard_case(tmp_path):
+    p = tmp_path / "cfg.json"
+    p.write_text(json.dumps({"env_backend": "rust", "hard_case_frac": 0.2, "hard_case_bank": "b.jsonl", "run_start_probs": [0.5, 0.5, 0.0]}))
+    with pytest.raises(SystemExit):
+        TrainConfig.from_args(["--config", str(p)])
+
+
 # ---------------------------------------------------------------- 은행
 
 def test_bank_matching_header_loads_and_samples(tmp_path):
@@ -180,9 +187,10 @@ def _frame(decision, *, floor, act=0, extra=None, in_combat=False, done=False, v
 class _RunEnv:
     """런 하나 = 지도(스냅숏) → 전투 → 지도(스냅숏) → 패배. `runs`번 끝나면 멈춘다. hc_ok: None이면 hard_case 표지를 보내지 않는다."""
 
-    def __init__(self, stop, runs: int, hc_ok=True):
-        self.stop, self.runs, self.hc_ok = stop, runs, hc_ok
+    def __init__(self, stop, runs: int, hc_ok=True, hc_mismatch: bool = False):
+        self.stop, self.runs, self.hc_ok, self.hc_mismatch = stop, runs, hc_ok, hc_mismatch
         self.resets, self.stage, self.waiting = [], {}, {}
+        self.by_seed = {"HC0000001": (0, 9), "HC0000002": (1, 22)}
 
     @property
     def pending(self):
@@ -195,9 +203,15 @@ class _RunEnv:
         self.resets.append(req)
         self.stage[i] = 0
         extra = {"snapshot": "{}"}
-        if "replay" in req and self.hc_ok is not None:
-            extra["hard_case"] = {"ok": self.hc_ok, **({} if self.hc_ok else {"reason": "not_map_choice"})}
-        self.waiting[i] = _frame(DecisionKind.MAP, floor=10, extra=extra)
+        act, floor = 0, 10
+        if "replay" in req:
+            if self.hc_ok is not None:
+                extra["hard_case"] = {"ok": self.hc_ok, **({} if self.hc_ok else {"reason": "not_map_choice"})}
+            if self.hc_ok and req["seed"] in self.by_seed:
+                act, floor = self.by_seed[req["seed"]]
+                if self.hc_mismatch:
+                    floor += 1
+        self.waiting[i] = _frame(DecisionKind.MAP, act=act, floor=floor, extra=extra)
 
     def send_step(self, i, a):
         self.stage[i] += 1
@@ -223,7 +237,7 @@ class _Queue:
         self.items.append(item)
 
 
-def _run_actor(tmp_path, monkeypatch, frac: float, *, runs=16, hc_ok=True):
+def _run_actor(tmp_path, monkeypatch, frac: float, *, runs=16, hc_ok=True, hc_mismatch: bool = False):
     cfg = TrainConfig(run_dir=str(tmp_path), character="FOOL", envs_per_actor=1, run_fraction=1.0, env_backend="rust",
                       route_summary=True, solver_share=0.0, probe_prob=1.0, run_segment_steps=2, survival_coef=0.1,
                       hard_case_frac=frac, hard_case_bank="bank.jsonl" if frac else "",
@@ -245,7 +259,7 @@ def _run_actor(tmp_path, monkeypatch, frac: float, *, runs=16, hc_ok=True):
 
     monkeypatch.setattr(A, "SnapshotPools", Pools)
     stop = threading.Event()
-    env, q = _RunEnv(stop, runs, hc_ok), _Queue()
+    env, q = _RunEnv(stop, runs, hc_ok, hc_mismatch=hc_mismatch), _Queue()
     torch.manual_seed(0)
     A._actor_loop(0, cfg, str(tmp_path / "w.pt"), q, stop, env)
     assert all(it[0] == "traj" for it in q.items)
@@ -255,7 +269,7 @@ def _run_actor(tmp_path, monkeypatch, frac: float, *, runs=16, hc_ok=True):
 
 
 HC_REQ_KEYS = {"replay", "reseed_ooc", "fallback_seed"}
-HC_ITEM_KEYS = {"hard_case", "hc_fallback"}
+HC_ITEM_KEYS = {"hard_case", "hc_fallback", "hc_mismatch"}
 
 
 def test_actor_frac_zero_adds_nothing(tmp_path, monkeypatch):
@@ -304,6 +318,19 @@ def test_actor_fallback_counts_as_normal_run(tmp_path, monkeypatch, capsys):
     assert "hard-case 재생 실패" in capsys.readouterr().out
 
 
+def test_actor_mismatch_counts_as_normal_run(tmp_path, monkeypatch, capsys):
+    r = _run_actor(tmp_path, monkeypatch, 0.5, runs=16, hc_ok=True, hc_mismatch=True)
+    n_hc = sum("replay" in q for q in r.reqs)
+    assert n_hc > 0
+    assert not any("hard_case" in t for t in r.items)
+    assert sum(bool(t.get("hc_mismatch")) for t in r.ended) == n_hc
+    assert all(t["start_act"] == 0 and t["surv_ragged"] is not None for t in r.ended)
+    assert "hard-case 첫 프레임 불일치" in capsys.readouterr().out
+    ended = [slim_summary(t) for t in r.ended]
+    rec = _record(r.cfg, ended)
+    assert rec["hc_mismatch"] == n_hc and rec["hc_n"] == 0
+
+
 def test_actor_reply_without_marker_is_an_error(tmp_path, monkeypatch):
     with pytest.raises(H.HardCaseError, match="hard_case.ok"):
         _run_actor(tmp_path, monkeypatch, 0.5, hc_ok=None)
@@ -343,7 +370,7 @@ def test_record_separates_hard_case_win_rate(tmp_path, monkeypatch):
         t["win"] = k % 2 == 0
     n_hc = sum(bool(t.get("hard_case")) for t in ended)
     rec = _record(r.cfg, ended)
-    assert (rec["hc_n"], rec["hc_win"], rec["hc_fallback"]) == (n_hc, (n_hc + 1) // 2, 0)
+    assert (rec["hc_n"], rec["hc_win"], rec["hc_fallback"], rec["hc_mismatch"]) == (n_hc, (n_hc + 1) // 2, 0, 0)
     assert rec["run_episodes"] == 24 - n_hc and rec["run_win_rate"] == 0.0 and "mid_runs" not in rec
     ended[0] = {**ended[0], "hc_fallback": True}
     assert _record(r.cfg, ended)["hc_fallback"] == 1
@@ -374,7 +401,7 @@ def test_scout_cli_rejects_eval_prefix_before_loading(tmp_path):
 def test_scout_defaults():
     a = SCOUT.parse_args(["--ckpt", "c", "--out", "o"])
     assert (a.seeds_prefix, a.start_seed, a.num_runs, a.workers, a.envs_per_worker) == ("HC", 0, 5000, 8, 16)
-    assert (a.floor_min, a.floor_max, a.max_per_run, a.route_summary, a.game_mode, a.device) == (6, 30, 3, True, "standard", "cpu")
+    assert (a.floor_min, a.floor_max, a.max_per_run, a.route_summary, a.game_mode, a.device) == (12, 46, 3, True, "standard", "cpu")
 
 
 def test_scout_select_snapshots():

@@ -98,6 +98,7 @@ def build_record(cfg, *,
     # 어려운 사례 재시작 런(start_act ≠ 0이라 runs에는 없다)은 중간 시작 통계(mid_runs)에서도 빼고 따로 센다
     hc_runs = [t for t in ended if t.get("hard_case")]
     hc_fallback = sum(1 for t in ended if t.get("hc_fallback"))
+    hc_mismatch = sum(1 for t in ended if t.get("hc_mismatch"))
     mids = [t for t in mids if not t.get("hard_case")]
     run_floors = [t["floor"] for t in runs]
     boss_deck = [[[0, 0] for _ in range(len(DECK_BINS) + 1)] for _ in range(3)]
@@ -153,9 +154,9 @@ def build_record(cfg, *,
            # 中途开局：按开局的幕 {"1": [局数, 步数, 层数合计, 通关数], "2": [...]}
            **({"mid_runs": {str(a): [len(g), int(sum(t.get("run_len", t["len"]) for t in g)), int(sum(t["floor"] for t in g)), int(sum(t["win"] for t in g))]
                             for a in (1, 2) if (g := [t for t in mids if t["start_act"] == a])}} if mids else {}),
-           # hard-case 런: 끝난 수, 이긴 수, 재생 실패로 새 런이 된 수(대체 런은 정규 런 통계에 들어간다). 끄면 키가 없다
-           **({"hc_n": len(hc_runs), "hc_win": int(sum(t["win"] for t in hc_runs)), "hc_fallback": hc_fallback}
-              if cfg.hard_case_frac > 0 or hc_runs or hc_fallback else {}),
+           # hard-case 런: 끝난 수, 이긴 수, 재생 실패로 새 런이 된 수, 첫 프레임 불일치 수(대체 런은 정규 런 통계에 들어간다). 끄면 키가 없다
+           **({"hc_n": len(hc_runs), "hc_win": int(sum(t["win"] for t in hc_runs)), "hc_fallback": hc_fallback, "hc_mismatch": hc_mismatch}
+              if cfg.hard_case_frac > 0 or hc_runs or hc_fallback or hc_mismatch else {}),
            "run_floor_mean": round(float(np.mean(run_floors)), 2) if runs else None,
            "run_floor_max": int(max(run_floors)) if runs else None,
            "run_reach_act2": round(float(np.mean([t["final_act"] >= 1 or t["win"] for t in runs])), 4) if runs else None,

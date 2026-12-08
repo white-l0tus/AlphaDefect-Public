@@ -461,8 +461,10 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
     # 候选未来读数头（愚者决策记录第 25 条）：单独的 Adam；读数各维的滑动标准差（归一化损失用）随检查点保存
     fh_opt, fh_sd = restore_fh_opt(net, cfg, plan, blob, device)
     # 免调度（sf_adam / sf_muon）时发给评测的“ema_state”换成平均点 x：常规评测带 --ema 就评 x（采集端仍用 state，即 y）
+    start_version = version
+    temp_extra = lambda: ({"combat_temp": cfg.current_combat_temp(version, start_version)} if cfg.combat_temperature != 1.0 else {})
     pub_extra = lambda: {**wp_extra(), **({"ema_state": sf_x_state()} if cfg.sf_adam or cfg.sf_muon else {"ema_state": ema_state()} if ema is not None else {}),
-                         **co_extra()}
+                         **co_extra(), **temp_extra()}
     ck_extra = lambda: {**({"winprob": wp_state()} if wp_net is not None else {}), **({"ema": {k: v.detach().cpu() for k, v in ema.items()}} if ema is not None else {}),
                         **({"muon": muon.state_dict()} if muon is not None else {}),
                         **({"opt_sf": opt.state_dict()} if cfg.sf_adam else {}),     # 免调度 Adam 自己的状态（Muon 的在 muon 里）
@@ -603,6 +605,8 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
             # 统计量留在显卡上累加，每遍末尾才取回一次（KL 提前停要用）；原来每个小批约 10 次 .item() / .any()，每次都让主机等显卡
             if cfg.model.public_value_head:
                 pub_metrics = torch.zeros(5 if hasattr(net, "value_pub_hl") else 3, device=device)
+            hc_pub_metrics = torch.zeros(4, device=device) if (cfg.model.public_value_head and "is_hc" in per_step) else None
+            mb_kl_buf: list[torch.Tensor] = []
             acc = torch.zeros(10, device=device)      # loss_pi, loss_v, entropy, kl, clip_frac, ent_macro, v_macro, n_macro, ent_map, n_map
             # 决策记录 261：交叉熵、分类头期望的均方误差、数值头的均方误差（全部与局外各一份）；辅助头输赢交叉熵、掉血均方误差、平均标签、平均预测、有标签的小批数
             acc2 = torch.zeros(11, device=device)
@@ -695,7 +699,8 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                         if cfg.co_heads:
                             ddp.co_inputs(None, per_step, global_idx, rank)
                         k_mb += 1
-                        finish_minibatch(k_mb)
+                        bad = finish_minibatch(k_mb)
+                        mb_kl_buf.append(torch.where(bad > 0, torch.full((), -1.0, device=device), torch.zeros((), device=device)))
                         continue
                     a, olp, A, R, W = b["ppo_a"], b["ppo_olp"], b["ppo_adv"], b["ppo_ret"], b["ppo_w"]
                     klp, keep = b["ppo_klp"], b["ppo_klw"]
@@ -705,7 +710,11 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                     t1 = time.perf_counter(); prof["fwd"] += t1 - t0
                     logits, v = logits.float(), v.float()
                     dist = torch.distributions.Categorical(logits=logits, validate_args=False)     # 参数校验会同步
-                    lp = dist.log_prob(a); ratio = torch.exp(lp - olp)
+                    if "ppo_it" in b:
+                        lp = F.log_softmax(logits * b["ppo_it"][:, None], -1).gather(1, a[:, None]).squeeze(1)
+                    else:
+                        lp = dist.log_prob(a)
+                    ratio = torch.exp(lp - olp)
                     l_pi = -(W * torch.min(ratio * A, ratio.clamp(1 - cfg.clip, 1 + cfg.clip) * A)).sum() / ((counts.weight.clamp_min(1e-8) * inv) if distributed else W.sum().clamp_min(1e-8))
                     l_v = F.mse_loss(v, R)
                     l_vt = l_v      # 进损失的价值项；分类价值头打开时换成 (1 − β) × 数值头均方误差 + hl_coef × 交叉熵
@@ -847,6 +856,12 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                             if "v_pub_hl" in ex:
                                 sums = torch.cat((sums, torch.stack((pub_ce.sum(), (ex["v_pub_hl"] - v).abs().sum()))))
                             pub_metrics += torch.where(bad > 0, 0.0, sums)
+                            if hc_pub_metrics is not None:
+                                hc_m = b["is_hc"]
+                                reg_m = 1.0 - hc_m
+                                sq = (public - R).square()
+                                hc_pub_metrics += torch.where(bad > 0, 0.0, torch.stack(((sq * reg_m).sum(), reg_m.sum(), (sq * hc_m).sum(), hc_m.sum())))
+                        mb_kl_buf.append(torch.where(bad > 0, torch.full_like(kl, -1.0), kl))
                         acc += torch.where(bad > 0, 0.0, row)
                         if cfg.model.value_hl or cfg.model.combat_aux:
                             r2 = torch.zeros(11, device=device)
@@ -881,12 +896,18 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                 epoch_kl, epoch_nb = ep.tolist()
                 if epoch_kl / max(epoch_nb, 1) > 1.5 * cfg.target_kl:
                     break
+            mb_kls = torch.stack(mb_kl_buf) if mb_kl_buf else None
             if distributed:
                 for metric in (acc, acc2, acc3, fh_acc, rcy_acc):
                     ddp.dist.all_reduce(metric)
                     metric.mul_(inv)
                 if cfg.model.public_value_head:
                     ddp.dist.all_reduce(pub_metrics)
+                if hc_pub_metrics is not None:
+                    ddp.dist.all_reduce(hc_pub_metrics)
+                if mb_kls is not None:
+                    ddp.dist.all_reduce(mb_kls)
+                    mb_kls.mul_(inv)
                 ddp.dist.all_reduce(diag)
                 ddp.dist.barrier()
                 if rank:
@@ -927,6 +948,19 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                 if hl_metrics:
                     stats.update(loss_v_pub_hl=hl_metrics[0] / max(rows, 1), v_pub_hl_gap=hl_metrics[1] / max(rows, 1))
                 stats.update(loss_v_pub=mse / max(rows, 1), v_pub_gap=gap / max(rows, 1))
+                if hc_pub_metrics is not None:
+                    r_mse, r_n, h_mse, h_n = hc_pub_metrics.tolist()
+                    if r_n > 0:
+                        stats["loss_v_pub_reg"] = r_mse / r_n
+                    if h_n > 0:
+                        stats["loss_v_pub_hc"] = h_mse / h_n
+            if mb_kls is not None:
+                valid_kls = mb_kls[mb_kls >= 0]
+                if valid_kls.numel() > 0:
+                    stats["kl_mb_max"] = round(float(valid_kls.max()), 6)
+                    stats["kl_mb_p95"] = round(float(torch.quantile(valid_kls, 0.95)), 6)
+            if cfg.combat_temperature != 1.0:
+                stats["combat_temp"] = round(cfg.current_combat_temp(version, start_version), 4)
             stats["ent_coef_map"] = map_coef
             a2 = acc2.tolist()
             if cfg.model.value_hl:      # 分类价值头（决策记录 261）：全部步与局外步各自的交叉熵、分类头期望与数值头的均方误差（loss_v 是实际用的价值的）

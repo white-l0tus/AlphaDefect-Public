@@ -71,7 +71,7 @@ class Trajectory:
                  "wp_last", "wp_shaped", "wp_rows", "wp_deck", "wp_up", "wp_key",
                  "pg_last", "pg_shaped", "bv_last", "bv_shaped", "pq_v", "pq_entry", "tape", "cx_key", "probe", "gid", "sig", "ms_full",
                  "co_real", "cb_first", "co_pred", "seg_fill", "det", "srch_ctx", "srch_b3", "fight0", "nv",
-                 "is_hard_case", "hc_fell_back")
+                 "is_hard_case", "hc_fell_back", "hc_entry", "hc_mismatch", "temp")
 
     def __init__(self, mode: int, version: int, spec: dict):
         self.mode, self.version, self.spec = mode, version, spec
@@ -79,6 +79,7 @@ class Trajectory:
         self.cb_log = None  # 整局：当前战斗抽中要记房间结果时，开打时的那一半记录（room_log.py）
         self.obs, self.actions, self.logp, self.values, self.rewards = [], [], [], [], []
         self.logp_mu = []   # 每一步实际出手的概率（含强制探索，explore_logmu）的对数；logp 为策略自己的概率，只用来算 KL
+        self.temp = []      # 每一步采样温度（combat_temperature；局外始终 1.0，全为 1.0 时队列不附键）
         self.forced = []    # 每一步是否被强制探索改过（explore_probs）：这些步是离策略的，学习端特殊处理
         self.nv = []        # 运气校正（config.luck_cv）：这一步之后“平均运气下”的下一步价值 V̄，没算的为 nan；学习端算 δ 时代替真实下一步的价值
         self.det = []       # 每一步是不是照部署方式确定性出手的（search_collect_rooms 的战斗：不犹豫取最大、犹豫时搜索；学习端不进策略梯度）
@@ -147,6 +148,8 @@ class Trajectory:
         self.seg_fill = 0         # 整局分段：这一段里跳过的战斗折合的步数（按这类战斗的平均步数补上，分段长度与原来一样）
         self.is_hard_case = False   # 어려운 사례 재시작 런(hard_case.py): 정규 런 통계·생존 라벨·전투 연습 풀에서 뺀다
         self.hc_fell_back = False   # 은행 재생을 요청했지만 엔진이 새 런으로 대체했다
+        self.hc_entry = None        # 첫 프레임 (MAP, floor, act) 일치 검증용 은행 항목
+        self.hc_mismatch = False    # 엔진 ok=True였으나 첫 프레임 (MAP, floor, act)이 은행 항목과 불일치
 
     @property
     def start_act(self) -> int:
@@ -243,7 +246,7 @@ def infer_phi(net, batch: dict, cfg, device: torch.device) -> tuple[torch.Tensor
 
 
 def load_weights(net: PolicyValueNet, path: str, current: int, wp: dict | None = None, use_ema: bool = False,
-                 co: dict | None = None) -> tuple[int, float, float]:
+                 co: dict | None = None, extra_out: dict | None = None) -> tuple[int, float, float]:
     """权重文件 = {"version", "progress", "shaping", "state"}；版本没变就不加载。shaping 为牌组打分奖励的系数（打分头还没训练好时为 0）。
     采集进程每秒查一次：文件修改时间没变就直接返回，不再每次整个读进来（原来这一项占采集进程约 13% 的 CPU）。"""
     try:
@@ -266,6 +269,11 @@ def load_weights(net: PolicyValueNet, path: str, current: int, wp: dict | None =
         # 跳过稳赢战斗的结果头（model.CombatOutcomeHeads）：co 为 {"mod", "ok"}，随权重一起换；文件里没有时 ok 为假，不跳过
         if co is not None and blob.get("co_state"):
             co["mod"].load_state_dict(blob["co_state"]); co["ok"] = True
+        if extra_out is not None:
+            if "combat_temp" in blob:
+                extra_out["combat_temp"] = float(blob["combat_temp"])
+            else:
+                extra_out.pop("combat_temp", None)
     return blob["version"], blob["progress"], blob.get("shaping", 0.0)
 
 
@@ -344,11 +352,16 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
     _CO_LABELS[0] = bool(cfg.co_heads)
     _FH_LABELS[0] = int(cfg.fh_h) if cfg.model.future_head else 0
     version, progress, shaping = -1, cfg.progress_init, 0.0
+    use_ema_act = getattr(cfg, "acting_weights", "y") == "sf_x"
+    w_extra: dict = {}
+    combat_temp = float(getattr(cfg, "combat_temperature", 1.0)) if getattr(cfg, "combat_temp_ramp", 0) <= 0 else 1.0
     while version < 0 and not stop_event.is_set():
-        version, p, sh = load_weights(net, weights_path, version, wp, co=co)
+        version, p, sh = load_weights(net, weights_path, version, wp, use_ema=use_ema_act, co=co, extra_out=w_extra)
         _cur_version[0] = version
         if p >= 0:
             progress, shaping = p, sh
+        if "combat_temp" in w_extra:
+            combat_temp = float(w_extra["combat_temp"])
         if version < 0:
             time.sleep(0.2)
     net.to(device)
@@ -397,6 +410,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
     # 어려운 사례 재시작(config.hard_case_frac): 전용 난수를 쓴다. 0이면 임포트도 난수 소비도 없다
     hc_bank = hc_rng = None
     hc_fallbacks = Counter()
+    hc_mismatches = Counter()
     if cfg.hard_case_frac > 0:
         from . import hard_case
         if cfg.env_backend != "rust":
@@ -442,6 +456,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
             if hc is not None:
                 trajs[i].start_act = int(entry["act"]) + 1     # 0이 아니어야 정규 런 통계·생존 라벨과 분리된다
                 trajs[i].is_hard_case = True
+                trajs[i].hc_entry = entry
             if cfg.skip_easy and skip_rng.random() < cfg.skip_real_runs:
                 trajs[i].co_real = True; trajs[i].choices["SKIP_REAL_RUN"] += 1    # 完全真打的局：不跳过任何战斗（对照与校准）
             if value_probe and hc is None:
@@ -525,12 +540,21 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
             end(t, SimpleNamespace(victory=False, stuck=True, hp=hp, floor=t.floor, act=t.act))
             start(i)
             return
-        if t.is_hard_case and t.hp_start is None and not hard_case.replay_ok(o.extra):      # 첫 프레임: 새 런으로 대체됐으면 정규 런으로 센다
-            t.is_hard_case, t.hc_fell_back, t.start_act = False, True, 0
-            t.spec["seed"] = t.req["fallback_seed"]
-            hc_fallbacks["n"] += 1
-            if hc_fallbacks["n"] == 1 or hc_fallbacks["n"] % 100 == 0:
-                print(f"采集进程 {rank}：hard-case 재생 실패 {hc_fallbacks['n']}회(새 런으로 대체), 사유 {(o.extra or {}).get('hard_case')}", flush=True)
+        if t.is_hard_case and t.hp_start is None:      # 첫 프레임: 재생 결과 및 (MAP, floor, act) 일치 검증
+            ent = t.hc_entry
+            t.hc_entry = None
+            if not hard_case.replay_ok(o.extra):
+                t.is_hard_case, t.hc_fell_back, t.start_act = False, True, 0
+                t.spec["seed"] = t.req["fallback_seed"]
+                hc_fallbacks["n"] += 1
+                if hc_fallbacks["n"] == 1 or hc_fallbacks["n"] % 100 == 0:
+                    print(f"采集进程 {rank}：hard-case 재생 실패 {hc_fallbacks['n']}회(새 런으로 대체), 사유 {(o.extra or {}).get('hard_case')}", flush=True)
+            elif ent is not None and (o.decision != DecisionKind.MAP or int(o.floor) != int(ent["floor"]) or int(o.act) != int(ent["act"])):
+                t.is_hard_case, t.hc_mismatch, t.start_act = False, True, 0
+                hc_mismatches["n"] += 1
+                if hc_mismatches["n"] == 1 or hc_mismatches["n"] % 100 == 0:
+                    print(f"采集进程 {rank}：hard-case 첫 프레임 불일치 {hc_mismatches['n']}회: "
+                          f"기대 (MAP, f={ent['floor']}, a={ent['act']}) ≠ 실제 ({o.decision.name}, f={int(o.floor)}, a={int(o.act)})", flush=True)
         if t.mode == MODE_RUN and o.extra and "combat" in o.extra:
             c = o.extra["combat"]
             t.room, t.cb_hp, t.cb_max = c["room"], o.hp, o.max_hp
@@ -552,7 +576,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
                     kind = "real" if t.co_real else "skip"
                     t.choices[f"B3_N:{kind}"] += 1; t.choices[f"B3_HP:{kind}"] += o.hp / max(1, o.max_hp)
                     t.choices[f"B3_POT:{kind}"] += potions_held(o)
-            t.cb_log = ({"src": "run", "v": t.version, "act": int(c["act"]), "floor": int(o.floor), "room": c["room"], "enc": c["encounter"],
+            t.cb_log = ({"src": "hard_case" if t.is_hard_case else "run", "v": t.version, "act": int(c["act"]), "floor": int(o.floor), "room": c["room"], "enc": c["encounter"],
                          "snap": t.snap, "hp0": int(o.hp), "max0": int(o.max_hp), "pots0": potions_held(o), "step0": len(t.obs)}
                         if t.snap and room_log.sample() else None)
         if o.extra and "act_start" in o.extra:
@@ -707,7 +731,14 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
                     logits, values, z = infer_phi(net, batch, cfg, device)     # actor_bf16：前向 bf16，输出转回 fp32
                     values_cv = values[len(ids) + len(views):].float().cpu().numpy() if cvo else None
                     logits, values = logits[:len(ids)], values[:len(ids)]
-                    dist = torch.distributions.Categorical(logits=logits)
+                    if combat_temp != 1.0:
+                        row_temp_np = np.array([1.0 if (trajs[i].mode == MODE_RUN and is_macro(o)) else combat_temp for i, o in zip(ids, obs)], dtype=np.float32)
+                        inv_t = torch.from_numpy((1.0 / row_temp_np).astype(np.float32)).to(logits.device)
+                        sample_logits = logits * inv_t[:, None]
+                    else:
+                        row_temp_np = None
+                        sample_logits = logits
+                    dist = torch.distributions.Categorical(logits=sample_logits)
                     acts = dist.sample()
                     if cfg.combat_greedy:       # 只训局外（决策记录 267）：整局里的战斗取概率最大的动作，局外照常采样
                         gm = torch.tensor([trajs[i].mode == MODE_RUN and not is_macro(o) for i, o in zip(ids, obs)], device=logits.device)
@@ -913,6 +944,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
                     if t.stage2 is None and t.spec.get("next_encounter") and int(o.header[23]) >= 1:
                         t.stage2 = len(t.obs)
                     t.obs.append(o); t.actions.append(a); t.logp.append(float(logp[k])); t.logp_mu.append(float(logp_mu[k])); t.values.append(float(values[k])); t.rewards.append(0.0); t.vers.append(version); t.nv.append(float("nan"))
+                    t.temp.append(float(row_temp_np[k]) if row_temp_np is not None else 1.0)
                     if getattr(t, "pq_entry", None) is not None:
                         t.pq_entry["v"] = float(values[k]); t.pq_entry = None
                     t.forced.append(bool(forced[k])); t.anc.append(bool(anc_step[k])); t.det.append(bool(det[k]))
@@ -972,12 +1004,14 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
                     solver.refresh()
                 if os.getppid() != parent:       # 学习进程已退出（含被强行终止），不再空转
                     break
-                v, p, sh = load_weights(net, weights_path, version, wp, co=co)
+                v, p, sh = load_weights(net, weights_path, version, wp, use_ema=use_ema_act, co=co, extra_out=w_extra)
                 if v != version:
                     version = v; _cur_version[0] = v
                     net.to(device)
                     if co is not None:
                         co["mod"].to(device)
+                    if "combat_temp" in w_extra:
+                        combat_temp = float(w_extra["combat_temp"])
                 if p >= 0:
                     progress, shaping = p, sh
     finally:
@@ -1057,6 +1091,7 @@ def _steps(t: Trajectory, boot: float, after=None) -> dict:
             "det": np.array(t.det[s:], bool),
             "values": np.array(t.values[s:], np.float32), "rewards": np.array(t.rewards[s:], np.float32), "vers": np.array(t.vers[s:], np.int32),
             **({"nv": nv} if np.isfinite(nv := np.array(t.nv[s:], np.float32)).any() else {}),
+            **({"temp": np.array(t.temp[s:], np.float32)} if any(x != 1.0 for x in t.temp[s:]) else {}),
             "len": len(t.obs) - s, "boot": float(boot), "dedup_mode": _DEDUP_MODE[0], "v_send": _cur_version[0], "t_send": time.time(), "gid": t.gid,
             "sig": np.array(t.sig[s:], np.int64), "grp": [t.spec["seed"], int(t.spec["grp"])] if t.spec.get("grp") else None,
             **({"value_probe": {"episode_id": t.probe["episode_id"], "root_id": t.probe["root_id"],
@@ -1124,7 +1159,8 @@ def _finish(cfg, t: Trajectory, final, out_queue, rank: int) -> bool:
         # 死因：输掉的局死在哪场战斗（键同评测的 deaths；死在战斗之外记“非战斗”，打赢或卡住为 None）；打过的 Boss 及胜负
         "death": None if win or final.stuck or t.mode != MODE_RUN else (t.cb_key if t.cb_key and t.cb_floor == final.floor else "非战斗"),
         "bosses": t.bosses,
-        # 어려운 사례 재시작: 해당 런(또는 새 런으로 대체된 런)에만 키를 붙인다
+        # 어려운 사례 재시작: 해당 런(또는 새 런으로 대체·불일치된 런)에만 키를 붙인다
         **({"hard_case": True} if t.is_hard_case else {}), **({"hc_fallback": True} if t.hc_fell_back else {}),
+        **({"hc_mismatch": True} if t.hc_mismatch else {}),
     }))
     return win
