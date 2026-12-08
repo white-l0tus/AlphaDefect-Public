@@ -613,6 +613,7 @@ class TrainConfig:
     seed: int = 0
     model: ModelConfig = field(default_factory=ModelConfig)
     actor_compile: bool = False
+    actor_cudagraph: bool = False
     actor_fast: bool = False
     pub_val_hl_coef: float = 0.1
     # 어려운 사례 재시작(sts2rl/hard_case.py): 전체 런 reset 중 이 비율을 은행(tools/hard_case_scout.py 산출)의 패배 런 중간 지도 결정에서 다시 시작한다.
@@ -635,7 +636,7 @@ class TrainConfig:
         for f in dataclasses.fields(TrainConfig):
             if f.name == "model":
                 continue
-            arg_type = int if f.name in ("lr_decay_until", "combat_temp_from") else _parse_bool if f.name in ("action_dedup", "async_prep", "async_prep_proc", "actor_bf16", "actor_compile", "actor_fast", "learner_compile") else type(getattr(cfg, f.name))
+            arg_type = int if f.name in ("lr_decay_until", "combat_temp_from") else _parse_bool if f.name in ("action_dedup", "async_prep", "async_prep_proc", "actor_bf16", "actor_compile", "actor_cudagraph", "actor_fast", "learner_compile") else type(getattr(cfg, f.name))
             p.add_argument("--" + f.name.replace("_", "-"), type=arg_type, default=None)
         for f in dataclasses.fields(ModelConfig):
             arg_type = (_parse_bool if f.name in ("public_value_head", "pub_val_stop_grad", "public_value_hl") or isinstance(getattr(cfg.model, f.name), bool)

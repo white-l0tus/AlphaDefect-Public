@@ -10,7 +10,10 @@ from sts2rl.actor_cg import CUDAGraphActorRunner
 from sts2rl.model import load_state
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "experiments/advisor"))
-from batchnet_v4 import BatchFrameNetV4
+try:
+    from batchnet_v4 import BatchFrameNetV4
+except ImportError:
+    BatchFrameNetV4 = None
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
@@ -19,6 +22,8 @@ from batchnet_v4 import BatchFrameNetV4
 @pytest.mark.parametrize("serving", [False, True])
 @torch.no_grad()
 def test_parity(device, v4, serving):
+    if serving and BatchFrameNetV4 is None:
+        pytest.skip("experiments/advisor/batchnet_v4.py 미존재")
     flags = dict(A1, layers=8, xmem_layers=(1, 3, 5, 7)) if v4 else dict(layers=8)
     net = net_of(**flags).to(device)
     runner = (BatchFrameNetV4 if serving else CUDAGraphActorRunner)(net, [(4, 32, 40, 128, 8)])

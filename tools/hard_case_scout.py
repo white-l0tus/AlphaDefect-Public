@@ -151,11 +151,24 @@ def _worker(wid: int, opts: dict, seeds, results) -> None:
         from sts2rl.config import TrainConfig
         torch.set_num_threads(opts["threads"])
         runner = PolicyRunner.from_checkpoint(opts["ckpt"], weights=opts["weights"], device=opts["device"], precision=opts["precision"])
+        if opts.get("cuda_graph") and str(opts["device"]).startswith("cuda"):
+            from sts2eval.policy_batch import BucketNet
+            from sts2rl.features import Ragged, collate_ragged
+            bnet = BucketNet(runner)
+            col_kw = runner.contract.collate_kwargs()
+            def act_fn(obs):
+                rag = Ragged.from_obs(obs, np.full(len(obs), int(EpisodeKind.RUN)))
+                bt = collate_ragged(rag, **col_kw)
+                with runner._ctx(), torch.autocast(bnet.device.type, dtype=torch.bfloat16, enabled=bnet.bf16):
+                    logits = bnet(bt.to("cpu"))[0]
+                return logits.argmax(-1).cpu().numpy()
+        else:
+            act_fn = lambda obs: runner.act(obs, [EpisodeKind.RUN] * len(obs))[0]
         cfg = TrainConfig(character=CHARACTER, env_backend="rust", rust_bin=opts["rust_bin"], envs_per_actor=opts["envs"],
                           game_mode=opts["game_mode"], solver_share=0.0)
         with open(opts["engine_log"], "ab") as log:
             scout_loop(lambda: RustCollector(cfg, log),
-                       lambda obs: runner.act(obs, [EpisodeKind.RUN] * len(obs))[0],
+                       act_fn,
                        iter(seeds.get, None), opts["envs"], lambda seed: {**opts["req"], "seed": seed},
                        lambda res: results.put(("run", res)), floor_min=opts["floor_min"], floor_max=opts["floor_max"],
                        max_per_run=opts["max_per_run"], max_steps=opts["max_steps"])
@@ -205,6 +218,7 @@ def parse_args(argv=None):
     p.add_argument("--threads", type=int, default=1, help="워커당 torch 스레드")
     p.add_argument("--device", default="cpu")
     p.add_argument("--precision", choices=("fp32", "bf16"), default="fp32", help="bf16은 트렁크만(공개 가치 헤드 체크포인트)")
+    p.add_argument("--cuda-graph", action="store_true", help="CUDA에서 BucketNet 고정 버킷 CUDA Graph 추론 사용")
     p.add_argument("--game-mode", choices=("standard", "dread"), default="standard")
     p.add_argument("--floor-min", type=int, default=12)
     p.add_argument("--floor-max", type=int, default=46)
@@ -254,7 +268,7 @@ def main(argv=None) -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     partial = out.with_name(out.name + ".partial")
     opts = {"ckpt": a.ckpt, "weights": weights, "device": a.device, "threads": a.threads, "rust_bin": rust_bin,
-            "precision": "bf16_trunk" if a.precision == "bf16" else "fp32_strict", "envs": a.envs_per_worker,
+            "precision": "bf16_trunk" if a.precision == "bf16" else "fp32_strict", "cuda_graph": bool(a.cuda_graph), "envs": a.envs_per_worker,
             "game_mode": a.game_mode, "floor_min": a.floor_min, "floor_max": a.floor_max, "max_per_run": a.max_per_run,
             "max_steps": contract.limits.run_steps, "engine_log": str(out.with_name(out.name + ".engine.log")),
             "req": {"op": "reset", "mode": "run", "character": CHARACTER, "ascension": hard_case.ASCENSION,

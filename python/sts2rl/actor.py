@@ -221,6 +221,15 @@ _BF16_DEVICES = ("cuda",)       # actor_bf16 生效的设备（测试里加上 "
 
 def infer_phi(net, batch: dict, cfg, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """采集进程主循环的一遍前向：(对数几率, 价值, 牌组打分对数几率)，都为 fp32。actor_bf16 关时 .float() 是空操作（返回原张量）。"""
+    if getattr(cfg, "actor_cudagraph", False):
+        runner = getattr(net, "_actor_runner", None)
+        if runner is None:
+            from .actor_cg import CUDAGraphActorRunner
+            runner = CUDAGraphActorRunner(net)
+            net._actor_runner = runner
+        with infer_autocast(cfg, device):
+            logits, values, z = runner(batch)
+        return logits.float(), values.float(), z.float()
     forward = net.forward_phi
     if getattr(cfg, "actor_compile", False):
         forward = getattr(net, "_compiled_actor_phi", None)
@@ -365,7 +374,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
         if version < 0:
             time.sleep(0.2)
     net.to(device)
-    net.fast = bool(getattr(cfg, "actor_fast", False)) and device.type == "cuda"
+    net.fast = bool(getattr(cfg, "actor_fast", False)) and not bool(getattr(cfg, "actor_cudagraph", False)) and device.type == "cuda"
     if co is not None:
         co["mod"].to(device)
     det_rooms = {r for r in cfg.det_greedy_rooms.split(",") if r}     # 整局里按贪心确定性出手的房间（det），默认空
@@ -722,7 +731,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
                 cvo = [b for e in cv_ready for b in e[2]]
                 cvm = np.array([e[0].mode for e in cv_ready for _ in e[2]], dtype=modes.dtype)
                 bt = collate_ragged(Ragged.from_obs(obs + views + cvo, np.concatenate([modes, np.full(len(views), MODE_RUN), cvm])), dedup=dd)
-                batch = bt.to(device)
+                batch = bt.to("cpu") if getattr(cfg, "actor_cudagraph", False) else bt.to(device)
                 if net.fast and net.cfg.unified_cand:
                     upk = unified_packed_meta(bt.core_idx, bt.core_mask, bt.cand_step)
                     batch.update({k: (torch.from_numpy(v).to(device, non_blocking=True) if isinstance(v, np.ndarray) else v)

@@ -858,7 +858,7 @@ class PolicyValueNet(nn.Module):
         mac = b["macro"][b["cand_step"]].long()
         p = self._ple(torch.gather(x, 1, self.ple_cand_cols[mac])).to(x.dtype)
         go = F.one_hot(mac, 2).to(x.dtype)
-        return self.ts_cple((go[:, :, None] * p[:, None, :]).reshape(x.shape[0], -1))
+        return self.ts_cple((go[:, :, None] * p[:, None, :]).reshape(x.shape[0], 2 * p.shape[1]))
 
     def _xmem_kv(self, b: dict, e: torch.Tensor):
         """V4-A 단계 메모리 → (K, V, 키 편향). 메모리 토큰 = 기록 임베딩(소유자에 더하기 전의 e) + 역할·소유자·하위 코드 임베딩, LayerNorm.
@@ -936,7 +936,7 @@ class PolicyValueNet(nn.Module):
         tf, tf14 = _split_v14(tf, kind)
         tf, tf13 = _split_v13(tf, kind)
         tf, tf_new = _split_v11(tf, kind)
-        content = self._content()
+        content = b["actor_content"] if "actor_content" in b else self._content()
         # 按 ID 取行用 F.embedding：反向时按 ID 排序累加，不像下标取值那样在打击、防御这类高频 ID 上抢原子加（显卡上学习曾因此慢了六成）
         e = (self._vemb("id_emb", ids.clamp(0, vs - 1)) + self._vemb("aux_emb", aux.clamp(0, vs - 1)) + self.kind_emb(kind.clamp(0, self.cfg.n_kinds - 1))
              + self.zone_emb(zone.clamp(0, self.cfg.n_zones - 1)) + self.feat(tf[:, :16]) + self._feat_tail(tf, kind)
@@ -1300,6 +1300,25 @@ class PolicyValueNet(nn.Module):
     def forward_phi(self, b: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """同时给出每行的牌组打分对数几率：采集进程把局面视图和决策拼成一批，只跑一遍编码器。"""
         return self.forward_all(b, private_value=True)[:3]
+
+    def forward_actor(self, b: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """수집·CUDA Graph 전용 순전파: forward_phi와 동치이면서 수집에서 쓰지 않는 헤드(value_pub, value_pub_hl, value_aux, surv_head)를 생략한다."""
+        rec = self._recycle(b) if self.cfg.recycle else None
+        cand_add = None if rec is None else rec["cand"]
+        if self.cfg.unified_cand:
+            act = self._cand_act(b, cand_add)
+            e, ctx, g, c_ctx = self._encode_checked(b, rec, act)
+            logits, _ = self._cand_logits(b, e, ctx, g, cand_add, c_ctx=c_ctx, act=act)
+        else:
+            e, ctx, g = self._encode_checked(b, rec)
+            logits, _ = self._cand_logits(b, e, ctx, g, cand_add)
+        x = self._value_in(b, e, g)
+        value = _split(self.value_mlp, self.value_mlp_m, x, b["macro"])
+        if self.cfg.value_hl and not getattr(self, "_hl_zero", False):
+            z = _split(self.value_hl, self.value_hl_m, x.detach() if self.cfg.hl_detach else x, b["macro"], self.cfg.hl_bins)
+            v_hl = z.float().softmax(-1) @ self.hl_centers
+            value = value + self.hl_beta.to(value.dtype) * (v_hl.to(value.dtype) - value)
+        return logits, value, self.phi_mlp(g).squeeze(-1)
 
     # 2026-11-16（愚者决策记录第 26 条）：forward_all 保持换引擎前的写法，不调下面的 _encode_checked / _cand_logits / _value_in。
     # 局面复制分支把它拆成这几个函数后，学习端 torch.compile（dynamic=True、打包注意力）编出的反向在主干最后一层 norm 上
