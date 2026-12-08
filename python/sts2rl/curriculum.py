@@ -89,7 +89,7 @@ class CombatCurriculum:
         solver（solver_pool.SolverPool）：用真实快照的 Boss 名额里，按 solver_share 改打求解器判定能赢的局面（spec 带 "cert"）。
         second_share：第三幕的 Boss 名额里改打“第二个 Boss”真实快照（A10 最后一幕连打两个，带着第一场打完后的血量）的比例。
         chain_share（决策记录 187）：第三幕第一个 Boss 的真实快照里按这个比例连打（spec 带 next_encounter：打赢接着打第二个，按两场结算）。
-        第三幕的两类真实快照按遭遇的输率加权抽（record / loss_power，见 _pick）。
+        各幕 Boss 真实快照（1/2 幕、第三幕单打/第二个 Boss/连打）均按遭遇的输率加权抽（record / loss_power，见 _pick）。
         几个比例都为 0 时随机数序列与以前相同（评测的固定战斗不变）。"""
         if boss_fraction > 0 and self.rng.random() < boss_fraction:
             act = int(self.rng.choice(3, p=getattr(self, "boss_act_probs", self.BOSS_ACT_PROBS)))
@@ -110,7 +110,10 @@ class CombatCurriculum:
                     firsts = [e for e in pools.boss[2] if e.get("next")]
                     if firsts and self.rng.random() < chain_share:
                         return self._real(firsts, "boss", weight_key=lambda e: ("chain", e["encounter"], e["next"]), chain=True)
-                return self._real(pools.boss[act], "boss")
+                return self._real(
+                    pools.boss[act], "boss",
+                    weight_key=lambda e, a=act: ("b2", e["encounter"]) if e.get("second") else ("boss", a, e["encounter"]),
+                )
             return self._boss(act)
         if sum(real_fractions) + mix_fraction > 0:
             u, pick = self.rng.random() * (1 - boss_fraction), None
@@ -185,7 +188,8 @@ class CombatCurriculum:
         w = (1 - self.pq_mix) * w / max(w.sum(), 1e-12) + self.pq_mix / len(w)
         return pool[int(self.rng.choice(len(pool), p=w / w.sum()))]
 
-    # 按遭遇的输率加权抽第三幕 Boss 快照（决策记录 187）：每个键（第二个 Boss 为 ("b2", 遭遇)，连打为 ("chain", 第一个, 第二个)）
+    # 按遭遇的输率加权抽各幕 Boss 真实快照（决策记录 187；扩展至 1/2 幕及第三幕单打）：
+    # 键为 ("boss", act, 遭遇) / ("b2", 遭遇) / ("chain", 第一个, 第二个)，
     # 记最近练习的输率（指数平均，没数据时按 0.5），抽中的概率正比于 输率 ** loss_power；loss_power 为 0 时等概率
     loss_power = 0.0
     LOSS_EMA = 0.02

@@ -499,7 +499,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
                             "steps": len(t.obs)})
         if t.spec.get("cert"):
             solver.record(t.spec["cert"], win)
-        if t.mode == MODE_COMBAT and not final.stuck:      # 第三幕 Boss 快照按输率加权（决策记录 187）
+        if t.mode == MODE_COMBAT and not final.stuck:      # 各幕 Boss 真实快照按输率加权（决策记录 187；扩展至 1/2 幕及第 3 幕单打）
             if t.spec.get("next_encounter"):
                 cur.record(("chain", t.spec["encounter"], t.spec["next_encounter"]), win)
                 if cfg.boss_pq_weight and getattr(t, "pq_v", None) is not None:     # 按学习潜力选题的校准数据（决策记录 226）
@@ -510,6 +510,10 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
                         pass
             elif t.spec.get("second"):
                 cur.record(("b2", t.spec["encounter"]), win)
+            elif (t.spec.get("slot") == "boss" and t.spec.get("player_snapshot")
+                  and not t.spec.get("probe") and not t.spec.get("cert")
+                  and t.spec.get("act") is not None and t.spec.get("encounter")):
+                cur.record(("boss", int(t.spec["act"]), t.spec["encounter"]), win)
 
     def receive(i: int, o) -> None:
         t = trajs[i]
