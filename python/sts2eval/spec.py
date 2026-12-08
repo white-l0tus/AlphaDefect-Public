@@ -11,6 +11,8 @@ arms      = ["greedy"]
 envs      = 4                           # 워커당 엔진 수
 workers   = 4
 hooks     = ["diagnostics", "mypkg.mod:MyHook"]
+trace     = "off"                       # "off"(기본) / "summary"(코어 요약·확장) / "full"(+ 행동 열): `.s2t`를 JSONL과 함께 쓴다
+trace_out = "trace"                     # 트레이스 데이터셋(상대 경로는 --out 기준). 이것만 적으면 trace = "full"
 [limits]                                # 없으면 계약 기본값. 있으면 사유 필수(I-5). preset = "ability_test_compat"도 된다
 reason = "과거 ability_test 결과와 대조"
 preset = "ability_test_compat"
@@ -37,7 +39,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .contract import GAME_MODES, EvalContract, Limits
-from .sink import fingerprint
+from .sink import TRACE_MODES, fingerprint
 
 BACKENDS = ("csharp", "rust-envd", "rust-eval")
 PY_ARMS = ("greedy", "merged")          # PyDriver가 직접 고르는 arm(그 밖의 arm은 rust-eval 드라이버 몫)
@@ -45,11 +47,13 @@ PRECISIONS = ("fp32_strict", "bf16_trunk")
 PROFILES = ("quiet-cpu", "gpu-shared", "search")
 PROFILE_NICE = {"quiet-cpu": 15, "gpu-shared": 10, "search": 15, None: 10}
 KEYS = {"name", "backend", "seeds", "ascension", "arms", "weights", "precision", "profile", "device", "envs", "workers", "chunk",
-        "hooks", "report", "limits", "override", "tripwire", "canary", "keep_actions", "ckpt", "rust", "game_mode"}
+        "hooks", "report", "limits", "override", "tripwire", "canary", "keep_actions", "ckpt", "rust", "game_mode", "trace",
+        "trace_out"}
 TABLES = {"limits": {"reason", "preset", "run_steps", "combat_steps", "fight_steps", "time_s", "kill_grace_s"},
           "override": None, "tripwire": {"expect", "margin", "min_runs", "arm"}, "canary": {"enabled", "golden"},
           "rust": {"binary", "model", "value_mode", "arm_args"}}
 RUST_GREEDY_ARGS = ("--mode", "greedy")
+RUST_TRACE = "rust-eval의 트레이스는 이 경로에서 쓰지 않는다(run_eval --trace-out 몫): trace를 끈다"
 
 
 class SpecError(ValueError):
@@ -81,6 +85,8 @@ class ExperimentSpec:
     rust: dict | None = None            # rust-eval 전용 {"binary", "model", "value_mode", "arm_args": {arm: [인자...]}}
     source: str | None = None
     game_mode: str = "standard"
+    trace: str = "off"                  # S2T 이중 기록(rust-eval 제외)
+    trace_out: str | None = None        # 없으면 <out>/trace
 
     def as_dict(self) -> dict:
         d = dataclasses.asdict(self)
@@ -89,6 +95,10 @@ class ExperimentSpec:
             d.pop("rust")
         if d["game_mode"] == "standard":    # 표준 모드 명세의 지문은 game_mode 도입 전과 같다
             d.pop("game_mode")
+        if d["trace"] == "off":             # 트레이스를 끈 명세의 지문은 trace 도입 전과 같다
+            d.pop("trace")
+        if d["trace_out"] is None:
+            d.pop("trace_out")
         return d
 
     def fingerprint(self) -> str:
@@ -115,6 +125,18 @@ class ExperimentSpec:
         if lim.pop("preset", None) == "ability_test_compat":
             return dataclasses.replace(Limits.ability_test_compat(), **lim)
         return dataclasses.replace(base, **lim)
+
+    def with_trace(self, trace_out: str | None) -> "ExperimentSpec":
+        """명령줄 `--trace-out`: 명세가 꺼 두었으면 "full"로 켠다."""
+        if trace_out is None:
+            return self
+        if self.backend == "rust-eval":
+            raise SpecError(RUST_TRACE)
+        return dataclasses.replace(self, trace_out=trace_out, trace="full" if self.trace == "off" else self.trace)
+
+    def trace_dir(self, out: str | Path) -> Path:
+        p = Path(self.trace_out or "trace")
+        return p if p.is_absolute() else Path(out) / p
 
     def apply(self, contract: EvalContract) -> EvalContract:
         """명세의 계약 재정의와 한도를 사유와 함께 계약에 얹는다(매니페스트·지문에 남는다)."""
@@ -191,7 +213,9 @@ def parse_spec(raw: dict, source: str | None = None) -> ExperimentSpec:
                        tripwire=dict(raw.get("tripwire", {})), canary=dict(raw.get("canary", {})),
                        keep_actions=bool(raw.get("keep_actions", False)), ckpt=raw.get("ckpt"),
                        rust=dict(raw["rust"]) if "rust" in raw else None, source=source,
-                       game_mode=raw.get("game_mode", "standard"))
+                       game_mode=raw.get("game_mode", "standard"),
+                       trace=raw.get("trace", "full" if raw.get("trace_out") else "off"),
+                       trace_out=None if raw.get("trace_out") is None else str(raw["trace_out"]))
     if s.backend not in BACKENDS:
         raise SpecError(f"backend는 {BACKENDS} 중 하나")
     if s.precision not in PRECISIONS:
@@ -202,6 +226,12 @@ def parse_spec(raw: dict, source: str | None = None) -> ExperimentSpec:
         raise SpecError("arms는 비어 있지 않고 중복이 없어야 한다")
     if s.backend != "rust-eval" and set(s.arms) - set(PY_ARMS):
         raise SpecError(f"{s.backend} 백엔드(PyDriver)의 arm은 {PY_ARMS}만 된다. 탐색 arm은 backend = \"rust-eval\"")
+    if s.trace not in TRACE_MODES:
+        raise SpecError(f"trace는 {TRACE_MODES} 중 하나")
+    if s.trace == "off" and s.trace_out is not None:
+        raise SpecError("trace = \"off\"인데 trace_out이 있다")
+    if s.trace != "off" and s.backend == "rust-eval":
+        raise SpecError(RUST_TRACE)
     if s.game_mode not in GAME_MODES:
         raise SpecError(f"game_mode는 {GAME_MODES} 중 하나")
     if s.game_mode == "dread" and (s.backend not in ("csharp", "rust-envd", "rust-eval") or s.ascension != 10):

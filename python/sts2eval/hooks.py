@@ -4,18 +4,23 @@
 - 내장 훅은 `ability_test` 기록 형식(`cards`·`ancient`·`route`)을 그대로 재현한다. 판정과 합산은 기존 함수
   (`card_offer`, `ancient_offer`, `card_counts`, `RouteTrack` 등)를 호출만 한다.
 - 집계기는 `sts2eval.run/1` 기록만 읽는 순수 함수다. 한국어 명칭은 `render`에서만 입힌다.
+- `TraceProbeHook`은 `.s2t` 쓰기(트레이스 설계서 5.2·5.4절)를 켰을 때만 붙는다. 기록(`hooks`)에는 아무것도 더하지 않는다.
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from sts2env.protocol import DecisionKind
+from sts2env.protocol import ActionKind, DecisionKind, TokenKind, Zone
 from sts2rl.actor import ancient_offer, cand_name, card_offer, is_macro
-from sts2rl.evaluator import RouteTrack, card_counts, merge_cards, merge_route
+from sts2rl.evaluator import RouteTrack, card_counts, merge_cards, merge_route, run_pos
+from sts2trace import ext as trace_ext, schema as trace_schema
+from sts2trace.bank import MAP_ACT_NS
 
 from .contract import EpisodeKind
 from .report import KorNames, Report, md_table, pct
+from .sink import key_id
 
 if TYPE_CHECKING:
     from sts2env.protocol import Obs
@@ -133,6 +138,274 @@ class RouteHook(_MacroHook):
 
     def on_run_end(self, run, final, result):
         return run.state[self.name].result()
+
+
+# ---------------------------------------------------------------- 트레이스 프로브 ----
+
+# 이벤트에서 시작한 전투는 조우 ID로 가른다(확정 단계의 `rs.event_combat`와 같은 집합)
+EVENT_FIGHT = re.compile(r"_EVENT_(V\d+_)?ENCOUNTER$")
+# "Ancient"은 일부러 뺀다: 확정 단계는 고대 존재 노드로 옮긴 직후의 방 표지를 읽지 못해 UNKNOWN으로 적는다(T-9: 그쪽이 기준)
+MAP_ROOMS = {"Monster": trace_schema.MapRoom.Monster, "Elite": trace_schema.MapRoom.Elite, "RestSite": trace_schema.MapRoom.Rest,
+             "Shop": trace_schema.MapRoom.Shop, "Treasure": trace_schema.MapRoom.Treasure,
+             "Unknown": trace_schema.MapRoom.Question, "Boss": trace_schema.MapRoom.Boss}
+_ITEM = re.compile(r"^(CARD|RELIC|POTION)\.[A-Z0-9_]+$")
+_SHELF = (TokenKind.CARD, TokenKind.RELIC, TokenKind.POTION)
+
+
+def _held(o, kind: int, zone: int) -> list[int]:
+    ti = o.tok_ints
+    return [i for i in range(len(ti)) if ti[i, 0] == kind and ti[i, 2] == zone]
+
+
+def _global(o, feat: int) -> int:
+    ti = o.tok_ints
+    return int(o.tok_feats[0, feat]) if len(ti) and ti[0, 0] == TokenKind.GLOBAL else 0
+
+
+class TraceProbe:
+    """런 하나를 프레임으로 따라가며 코어 요약·`ooc.choices/1`·`deck.final/1`을 모은다.
+
+    정의는 확정 단계(`sts2-replay finalize`)를 따른다(T-9). 프레임으로 알 수 없는 것(`map_fork_ok`, `loop_cuts`,
+    상태 해시, 무진전 판패 구분)은 비워 두거나 사망으로 적고 확정 단계가 고친다.
+    하나는 알면서 다르다: `enc_hp0`은 기존 `extra.combat.hp`(첫 결정에 보이는 체력, 가져오기와 같은 값)다. 확정 단계는
+    전투 시작 회복(혈액 약병 등)을 반영하기 전 체력을 적는데, 프레임에서는 방 입장 회복과 가를 수 없다.
+    `offset`은 접두(`replay`·`first`)를 둔 자식 런의 첫 프레임 위치다. 요약은 본 구간만 담는다."""
+
+    def __init__(self, vocab: Sequence[str], offset: int = 0):
+        self.vocab, self.offset, self.k = vocab, offset, offset
+        self.start: tuple[int, int] | None = None
+        self.hp_alive = 0                      # 마지막으로 끝나지 않은 프레임의 체력(승리 화면은 0을 보낸다)
+        self.enc: list[dict] = []
+        self.fighting = False
+        self.map: list[dict] = []
+        self.map_pending: int | None = None
+        self.marker = trace_schema.MapRoom.UNKNOWN
+        self.last: Any = None
+        self.card_offers: dict = {}
+        self.relic_offers: dict = {}
+        self.events: dict = {}
+        self.rests: list[dict] = []
+        self.shops: dict = {}
+        self.picking: tuple[int, list] | None = None      # (층, 카드 선택을 받아 적을 목록): 대장간·카드 제거
+
+    def _name(self, vid: int) -> str:
+        return self.vocab[vid] if 0 < vid < len(self.vocab) else "-"
+
+    # ------------------------------------------------------------ 요약 ----
+
+    def observe(self, o) -> None:
+        if o is self.last:
+            return
+        self.last = o
+        if self.start is None:
+            self.start = (int(o.hp), int(o.max_hp))
+        live = bool(o.in_combat) and not o.done
+        if live and not self.fighting:
+            self._open_fight(o)
+        elif not live and self.fighting:
+            self._close_fight(o)
+        self.fighting = live
+        if live:
+            e = self.enc[-1]
+            e["steps"] += 1
+            e["turns"] = max(e["turns"], _global(o, 9))
+        if not o.done:
+            self.hp_alive = int(o.hp)
+        if o.decision == DecisionKind.MAP and not o.done:
+            self.map.append({"step": self.k, "floor": int(o.floor), "room": int(trace_schema.MapRoom.UNKNOWN),
+                             "hp": int(o.hp), "act": int(o.act)})
+            self.map_pending = len(self.map) - 1
+        else:
+            self.map_pending = None
+
+    def _open_fight(self, o) -> None:
+        info = (o.extra or {}).get("combat") or {}
+        enc = str(info.get("encounter") or "")
+        room = (trace_schema.Room.Event if EVENT_FIGHT.search(enc) else
+                trace_schema.Room.__members__.get(str(info.get("room")), trace_schema.Room.UNKNOWN))
+        self.enc.append({
+            "step0": self.k, "steps": 0, "turns": 0, "floor": int(o.floor), "act": int(o.act), "room": int(room),
+            "id": trace_ext.canon("ENCOUNTER", enc), "outcome": int(trace_schema.Outcome.INCOMPLETE),
+            "hp0": int(info.get("hp", o.hp)), "hp1": int(o.hp), "max_hp": int(info.get("max_hp", o.max_hp)),
+            "pots0": int(info.get("potions", len(_held(o, TokenKind.POTION, Zone.ALLY)))), "pots_used": 0,
+            "deck": int(info.get("deck", 0)), "relics": int(info.get("relics", 0)), "upgrades": int(info.get("upgrades", 0))})
+
+    def _close_fight(self, o) -> None:
+        e = self.enc[-1]
+        lost = bool(o.done) and not o.victory
+        e["hp1"] = max(0, int(o.hp)) if lost else int(o.hp)
+        e["outcome"] = int(trace_schema.Outcome.DEATH if lost else trace_schema.Outcome.WIN)
+
+    def act(self, o, action: int) -> None:
+        """프레임 `o`에서 후보 `action`을 고르기 직전."""
+        self.observe(o)
+        kind = int(o.cand_ints[action][0])
+        if self.fighting and kind == ActionKind.USE_POTION:
+            self.enc[-1]["pots_used"] += 1
+        if self.map_pending is not None:
+            if kind == ActionKind.MAP_MOVE:
+                name = cand_name(o, action, self.vocab).removeprefix("MAPNODE:")
+                self.marker = MAP_ROOMS.get(name, trace_schema.MapRoom.UNKNOWN)
+            self.map[self.map_pending]["room"] = int(self.marker)
+        self._ooc(o, action, kind)
+        self.k += 1
+
+    # ------------------------------------------------------------ 비전투 선택 ----
+
+    def _ooc(self, o, action: int, kind: int) -> None:
+        if o.decision == DecisionKind.CARD_SELECT:
+            if self.picking and self.picking[0] == int(o.floor) and kind == ActionKind.SELECT_CARD and not o.in_combat:
+                name = cand_name(o, action, self.vocab)
+                if name.startswith("CARD."):
+                    self.picking[1].append(name)
+            return
+        self.picking = None
+        if not is_macro(o):
+            return
+        act, floor = int(o.act), int(o.floor)
+        if o.decision == DecisionKind.CARD_REWARD:
+            names, picked = card_offer(o, action, self.vocab)
+            if names:                                    # 같은 보상에 다시 들어오면 마지막 선택만
+                self.card_offers[floor, names] = {
+                    "act": act, "floor": floor, "offered": [trace_ext.canon("CARD", n) for n in names],
+                    "picked": None if picked is None else trace_ext.canon("CARD", picked)}
+        elif o.decision == DecisionKind.EVENT:
+            if (offer := ancient_offer(o, action, self.vocab)) is not None:
+                self._relic_offer(act, floor, offer[0], offer[1], "ancient")
+            key = cand_name(o, action, self.vocab)
+            if key.startswith("EVENTOPT:") and ".pages." in key:
+                event = key.removeprefix("EVENTOPT:").split(".pages.")[0]
+                self.events.setdefault((act, floor, event), []).append(key)
+        elif o.decision == DecisionKind.TREASURE:
+            picks = {j: cand_name(o, j, self.vocab).removeprefix("RELIC.")
+                     for j in range(o.num_actions) if int(o.cand_ints[j][0]) == ActionKind.PICK_RELIC}
+            if picks:
+                self._relic_offer(act, floor, tuple(picks.values()), picks.get(action), "treasure")
+        elif o.decision == DecisionKind.REST_SITE:
+            if kind == ActionKind.REST_OPTION:
+                row = {"act": act, "floor": floor, "choice": cand_name(o, action, self.vocab).removeprefix("REST:"), "cards": []}
+                self.rests.append(row)
+                self.picking = (floor, row["cards"])
+        elif o.decision == DecisionKind.SHOP:
+            self._shop(o, action, kind, act, floor)
+
+    def _relic_offer(self, act: int, floor: int, offered: tuple, picked: str | None, source: str) -> None:
+        self.relic_offers[floor, offered] = {
+            "act": act, "floor": floor, "offered": [trace_ext.canon("RELIC", n) for n in offered],
+            "picked": None if picked is None else trace_ext.canon("RELIC", picked), "source": source}
+
+    def _shop(self, o, action: int, kind: int, act: int, floor: int) -> None:
+        row = self.shops.setdefault((act, floor), {"act": act, "floor": floor, "offered": [], "bought": [], "removed": []})
+        shelf = [self._name(int(o.tok_ints[i, 1])) for k in _SHELF for i in _held(o, k, Zone.OFFER)]
+        shelf += [cand_name(o, j, self.vocab) for j in range(o.num_actions) if int(o.cand_ints[j][0]) == ActionKind.BUY]
+        row["offered"] += [n for n in dict.fromkeys(shelf) if _ITEM.match(n) and n not in row["offered"]]
+        if kind == ActionKind.BUY:
+            name = cand_name(o, action, self.vocab)
+            if _ITEM.match(name):
+                row["bought"].append(name)
+            else:                                        # 카드 제거 서비스: 이어지는 카드 선택이 지운 카드다
+                self.picking = (floor, row["removed"])
+
+    def choices(self) -> dict:
+        rows = {"card_offers": list(self.card_offers.values()), "relic_offers": list(self.relic_offers.values()),
+                "events": [{"act": a, "floor": f, "event": trace_ext.canon("EVENT", e), "path": p}
+                           for (a, f, e), p in self.events.items()],
+                "rests": [{k: v for k, v in r.items() if k != "cards" or v} for r in self.rests],
+                "shops": list(self.shops.values())}
+        out = {}
+        for section, items in rows.items():              # 어휘에 없는 ID가 든 행은 버린다(반쪽 행은 통계를 흔든다)
+            good = []
+            for row in items:
+                try:
+                    trace_ext.check_ooc_choices({section: [row]})
+                except ValueError:
+                    continue
+                good.append(row)
+            if good:
+                out[section] = good
+        return out
+
+    # ------------------------------------------------------------ 끝 ----
+
+    def _deck(self, o) -> dict | None:
+        cards = [[self._name(int(o.tok_ints[i, 1])), int(o.tok_feats[i, 3])] for i in _held(o, TokenKind.CARD, Zone.DECK)]
+        deck = {"cards": cards, "relics": [self._name(int(o.tok_ints[i, 1])) for i in _held(o, TokenKind.RELIC, Zone.ALLY)]}
+        if not cards:
+            return None
+        try:
+            trace_ext.check_deck_final(deck)
+        except ValueError:
+            return None
+        return deck
+
+    def finish(self, final, *, win: bool, stuck: bool) -> dict:
+        """`{"core": RunCore 필드, "ext": 확장}`. 정체·한도·엔진 오류의 결과와 원인은 부르는 쪽이 채운다."""
+        if final is None:
+            return {"core": {}, "ext": {}}
+        self.observe(final)                              # 이미 행동을 고른 프레임(엔진 오류)이면 아무것도 하지 않는다
+        won = win and not stuck
+        core: dict = {"act": int(final.act), "floor": int(final.floor), "hp_end": max(0, self.hp_alive if won else int(final.hp)),
+                      "max_hp_end": int(final.max_hp), "gold_end": max(0, int(final.gold))}
+        ext: dict = {}
+        if not self.offset:
+            core["hp_start"], core["max_hp_start"] = self.start
+        if not final.in_combat and (deck := self._deck(final)) is not None:
+            core.update(deck_end=len(deck["cards"]), relics_end=len(deck["relics"]),
+                        potions_end=len(_held(final, TokenKind.POTION, Zone.ALLY)), potion_slots=_global(final, 11))
+            ext[trace_ext.DECK_FINAL] = deck
+        for name in ("step0", "steps", "turns", "floor", "act", "room", "id", "outcome", "hp0", "hp1", "max_hp", "pots0",
+                     "pots_used", "deck", "relics", "upgrades"):
+            core[f"enc_{name}"] = [e[name] for e in self.enc]
+        for name in ("step", "floor", "room", "hp"):
+            core[f"map_{name}"] = [m[name] for m in self.map]
+        if self.map:
+            ext[MAP_ACT_NS] = [m["act"] for m in self.map]
+        if choices := self.choices():
+            ext[trace_ext.OOC_CHOICES] = choices
+        if not self.offset:
+            combats = [{"floor": e["floor"], "act": e["act"], "room": trace_schema.Room(e["room"]).name} for e in self.enc]
+            _, pos, core["boss_ord"] = run_pos({"act": core["act"], "floor": core["floor"], "combats": combats})
+            core["floor_in_act"] = max(0, pos)
+        if won:
+            core.update(result=int(trace_schema.Result.WIN), cause=int(trace_schema.Cause.VICTORY), death_enc=0)
+        elif final.done and not stuck:
+            died = bool(self.enc) and self.enc[-1]["outcome"] == trace_schema.Outcome.DEATH
+            core.update(result=int(trace_schema.Result.LOSS),
+                        cause=int(trace_schema.Cause.DEATH_COMBAT if died else trace_schema.Cause.DEATH_OTHER),
+                        death_enc=len(self.enc) if died else -1)
+        return {"core": core, "ext": ext}
+
+
+class TraceProbeHook(Hook):
+    """`TraceSink`의 짝. 런마다 `TraceProbe`를 돌리고 결과를 쌓아 두면 싱크가 같은 키의 기록을 쓸 때 가져간다.
+    `on_run_end`가 None을 돌려주므로 `sts2eval.run/1` 기록은 꺼졌을 때와 같다. 행동 열은 전투 과제에서도 넘긴다."""
+    name = "trace_probe"
+
+    def __init__(self, vocab: Sequence[str] | None = None):
+        if vocab is None:
+            from sts2rl.catalog import Catalog
+            vocab = Catalog().vocab
+        self.vocab = vocab
+        self.pending: dict[str, dict] = {}
+
+    def on_run_start(self, run):
+        if int(run.kind) == EpisodeKind.RUN:
+            spec = run.spec
+            run.state[self.name] = TraceProbe(self.vocab, offset=len(spec.replay) + (spec.first is not None))
+
+    def on_step(self, run, obs, out, action):
+        if (probe := run.state.get(self.name)) is not None:
+            probe.act(obs, action)
+
+    def on_run_end(self, run, final, result):
+        probe = run.state.get(self.name)
+        data = probe.finish(final, win=result["win"], stuck=result["stuck"]) if probe else {"core": {}, "ext": {}}
+        data.update(actions=list(run.actions), replay=list(run.spec.replay), branch=run.spec.branch, first=run.spec.first)
+        self.pending[key_id(run.key)] = data
+        return None
+
+    def take(self, key: dict) -> dict | None:
+        return self.pending.pop(key_id(key), None)
 
 
 # ---------------------------------------------------------------- 집계기 ----

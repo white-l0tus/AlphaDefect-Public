@@ -4,12 +4,16 @@
 - 재개할 때 자기 샤드의 마지막 줄이 개행으로 끝나지 않거나 JSON으로 읽히지 않으면 그 줄만 잘라 낸다. 중간 줄 파손은 예외다.
 - 재개는 매니페스트의 `identity`(체크포인트·가중치 변형·계약·엔진·정밀도·arm·한도·훅 버전)가 같을 때만 허용한다.
 - 이미 기록된 키는 `has`로 건너뛰고, 같은 키를 두 번 쓰면 예외다(중복 0).
+- `TraceSink`(기본 꺼짐)는 같은 기록을 S2T 세그먼트(`.s2t`)에도 쓴다(트레이스 설계서 6.4절). JSONL은 꺼졌을 때와 같다.
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import os
+import platform
+import sys
 import time
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
@@ -17,6 +21,7 @@ from pathlib import Path
 SCHEMA = "sts2eval.run/1"
 MANIFEST_SCHEMA = "sts2eval.manifest/1"
 KEY_FIELDS = ("arm", "seed", "asc", "character", "parent", "tag", "kind")
+TRACE_MODES = ("off", "summary", "full")      # summary: 코어 요약과 확장만(행동 열 없음)
 
 
 class ResumeMismatch(RuntimeError):
@@ -190,3 +195,149 @@ class ShardSink:
 
     def __exit__(self, *exc) -> None:
         self.close()
+
+
+# ---------------------------------------------------------------- S2T 이중 기록 ----
+
+_ENGINE_KEYS = ("engine_commit", "adapter_source_sha256", "vocab_sha256", "tables_sha256", "game_version", "headless_sha256",
+                "sts2_sha256")
+
+
+def trace_tables(identity: dict, manifest: dict) -> dict:
+    """샤드의 `identity`와 매니페스트(`spec`, `contract`)에서 데이터셋의 엔진·인터페이스·관측·생산자 표를 만든다."""
+    engine_fp = identity.get("engine") or {}
+    hello = engine_fp.get("hello") or {}
+    spec, contract = manifest.get("spec") or {}, manifest.get("contract") or {}
+    rust = bool(hello) or engine_fp.get("backend") == "rust-envd"
+    engine = {"id": 0, "impl": "rust" if rust else "csharp",
+              **{k: v for k, v in {**engine_fp, **hello}.items() if k in _ENGINE_KEYS and v is not None}}
+    if rust and sys.platform == "linux":          # `replay_fp`가 `sts2-replay`의 것과 같으려면 대상 트리플이 있어야 한다
+        engine["target"] = f"{platform.machine()}-unknown-linux-gnu"
+    iface = {"id": 0, "engine": 0, "kind": "ad_host/2" if rust else "cs_headless/1", "character": contract.get("character"),
+             "ascension": spec.get("ascension"), "game_mode": spec.get("game_mode", "standard"),
+             **{k: contract.get(k) for k in ("loop_cut", "stall_turns", "auto_gold")},
+             **({"auto_relics": True, "bonus_hp": 0} if rust else {})}
+    obs = {"id": 0, "obs_format": contract.get("obs_format"), "route_summary": contract.get("route_summary")}
+    arms = spec.get("arms") or str(identity.get("arm", "")).split("+")
+    producers = [{"arm": a, "policy": identity.get("policy"), "contract_fp": identity.get("contract"),
+                  "limits": identity.get("limits"), "hooks": identity.get("hooks")} for a in arms]
+    return {"engines": [engine], "ifaces": [iface], "obs": [obs], "producers": producers}
+
+
+class TraceSink(ShardSink):
+    """`ShardSink`에 `.s2t` 쓰기를 더한 것. 행동 열과 요약은 `probe`(`hooks.TraceProbeHook`)에서 가져온다.
+
+    트레이스는 블록 단위로 쓰므로(`flush`는 청크가 끝날 때 부른다) 죽으면 JSONL보다 늦을 수 있다. 그래서 `has`는 **둘 다**
+    있어야 참이고, JSONL에만 있는 런을 다시 돌리면 트레이스에만 쓴다(궤적 해시가 같으면 JSONL의 기록 그대로)."""
+
+    def __init__(self, out_dir: str | os.PathLike, identity: dict, *, trace_dir: str | os.PathLike, probe, mode: str = "full",
+                 manifest: dict | None = None, shard: str = "w000", **kw):
+        if mode not in TRACE_MODES[1:]:
+            raise ValueError(f"트레이스 모드는 {TRACE_MODES[1:]} 중 하나: {mode!r}")
+        super().__init__(out_dir, identity, manifest=manifest, shard=shard, **kw)
+        try:
+            self._open_trace(Path(trace_dir), identity, mode, probe, shard)
+        except BaseException:
+            super().close()
+            raise
+
+    def _open_trace(self, trace_dir: Path, identity: dict, mode: str, probe, shard: str) -> None:
+        from sts2trace import dataset       # zstandard는 트레이스를 켤 때만 필요하다
+        self.trace_dir, self.trace_mode, self.probe = trace_dir, mode, probe
+        self.hook_versions = identity.get("hooks") or {}
+        spec = self.manifest.get("spec") or {}
+        self.game_mode = spec.get("game_mode", "standard")
+        backend = (identity.get("engine") or {}).get("backend")
+        self.prov = {"spec": self.fp, "worker": shard, "driver": "py", "backend": backend}
+        kept = {k: self.manifest[k] for k in ("schema", "identity", "fingerprint", "spec", "contract", "contract_fp")
+                if k in self.manifest}
+        try:
+            self.writer = dataset.Writer(trace_dir, purpose="eval", identity={"eval": identity, "trace": mode}, shard=shard,
+                                         name=spec.get("name"), extra={"import_provs": [self.prov], "import_manifest": kept},
+                                         **trace_tables(identity, self.manifest))
+        except dataset.ResumeMismatch as e:
+            raise ResumeMismatch(str(e)) from None
+        self._traced: set[str] = set()
+        self._scanned: tuple = ()
+        self._scan()
+
+    def _scan(self) -> None:
+        """트레이스에 있는 키. 세그먼트가 바뀌지 않았으면 다시 읽지 않는다."""
+        from sts2trace import dataset, exporter
+        ds = dataset.open_dataset(self.trace_dir)
+        sig = tuple((p.name, p.stat().st_size) for p in ds.segments())
+        if sig != self._scanned:
+            self._traced |= {key_id(exporter.eval_record(r)["key"]) for r in ds.iter()}
+            self._scanned = sig
+
+    def has(self, key: dict) -> bool:
+        k = key_id(key)
+        if k not in self.done:
+            return False
+        if k not in self._traced:
+            self._scan()                      # 다른 워커가 쓴 것(회수한 청크)
+        return k in self._traced
+
+    def write(self, rec: dict) -> None:
+        k = key_id(rec["key"])
+        data = self.probe.take(rec["key"])
+        if data is None:
+            raise RuntimeError(f"트레이스 프로브의 산출이 없다(TraceProbeHook이 드라이버에 있어야 한다): {k}")
+        if k not in self.done:
+            super().write(rec)
+        elif k in self._traced:
+            raise DuplicateRecord(f"이미 기록된 키 {k}")
+        else:                                 # JSONL에는 있고 트레이스에서만 잃은 런
+            old = next((r for r in read_runs(self.dir)[0] if key_id(r["key"]) == k), None)
+            if old is not None and old["trace"].get("hash") == rec["trace"].get("hash"):
+                rec = old
+            else:
+                print(f"경고: 키 {k}를 다시 돌린 궤적이 JSONL 기록과 다르다(비결정)", flush=True)
+        if k not in self._traced:
+            self._write_trace(rec, data)
+            self._traced.add(k)
+
+    def _write_trace(self, rec: dict, data: dict) -> None:
+        from sts2trace import exporter, importer, schema
+        rec = json.loads(_dumps(rec))         # JSONL에서 읽히는 모양(튜플 → 목록 등)
+        core, _, ext = importer.eval_to_trace(rec, self.hook_versions)
+        if data["core"]:
+            for name in schema.ENC_FIELDS:    # 전투 배열은 프로브의 것으로 통째로 바꾼다(길이가 같아야 한다)
+                setattr(core, name, [])
+            for name, value in data["core"].items():
+                setattr(core, name, value)
+        ext.update(data["ext"])
+
+        key = rec["key"]
+        replay, branch, first = data["replay"], data["branch"], data["first"]
+        tape = [*replay, *([] if first is None else [first]), *data["actions"]]
+        ctl = [] if branch is None else [schema.Ctl.branch(len(replay), branch)]
+        origin = schema.Origin.prefix(replay) if replay else schema.Origin()
+        if self.trace_mode == "full":
+            actions = tape
+            core.steps, core.tape_hash = len(tape), schema.tape_hash(tape, ctl)
+            flags = core.flags & ~schema.F_NO_TAPE
+        else:
+            actions, ctl = None, []
+            flags = core.flags | schema.F_NO_TAPE
+        core.flags = flags
+        core.game_mode = schema.GAME_MODES.index(self.game_mode)
+        kind = int(schema.Kind.COMBAT if key.get("kind") == "combat" else schema.Kind.RUN)
+        wkey = {**key, "seed": key.get("seed") or "", "asc": key.get("asc") or 0, "character": key.get("character") or "",
+                "kind": kind}
+        # 되만들 때 보이는 그대로의 코어로 patch를 계산한다(`sts2trace.importer`와 같은 방식)
+        view = dataclasses.replace(core, seed=wkey["seed"], ascension=wkey["asc"], character=wkey["character"], kind=kind,
+                                   tag=b"" if key.get("tag") is None else schema.dumps(key["tag"]).encode())
+        base = exporter.eval_base(view, actions, json.loads(schema.dumps(ext)), key["arm"], self.prov)
+        patch = exporter.diff(base, rec)
+        ext[exporter.IMPORT_NS] = {"p": 0, **({"patch": patch} if patch else {})}
+        self.writer.add(key=wkey, actions=actions, core=core, origin=origin, ctl=ctl, ext=ext)
+
+    def flush(self) -> None:
+        self.writer.flush()
+
+    def close(self, summary: dict | None = None) -> None:
+        try:
+            self.writer.close()
+        finally:
+            super().close(summary)
