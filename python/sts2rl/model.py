@@ -21,6 +21,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import domain_calc as _dc
+from . import tactical_calc as _tc
 from . import features as _features
 from .content import content_table, legacy_content_names, remap_columns
 from sts2env.protocol import TokenKind, Zone
@@ -159,6 +160,10 @@ class ModelConfig:
     # 보스 페이스, 덱 곡선)와 cand_dc [C, 8](덱 안 같은 카드 사본 수 등)을 0 초기화한 편향 없는 사영(self.dc)으로 전역 기록 임베딩·후보 행동
     # 임베딩에 더한다. 켜고 막 올린 순간 출력이 꺼진 것과 같다. 학습 쪽은 pub_hl 뒤 맨 끝 그룹 "dc", Muon 제외(optim_setup)
     domain_calc: bool = False
+    # Rust 결정적 전술 계산기(2026-12-10 설계서 트랙 B, sts2rl/tactical_calc.py): Rust 어댑터가 프레임 옆에 붙이는 확장 블록 glob_tc [G, 24]·cand_tc [C, 16]을
+    # 0 초기화한 편향 없는 사영(self.tc: 선형 23열 + 권능 임베딩 13행 + 후보 선형 16열)으로 전역 기록 임베딩·후보 행동 임베딩에 더한다. 0 꺼짐, 1 스키마 v1.
+    # 켜고 막 올린 순간 출력이 꺼진 것과 같다. 학습 쪽은 dc 뒤 맨 끝 그룹 "tc", Muon 제외(optim_setup)
+    tactical_calc: int = 0
 # ---------------------------------------------------------------- 동결 구역 부속 끝: ModelConfig
 
 
@@ -810,9 +815,14 @@ class PolicyValueNet(nn.Module):
             self.surv_head = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, SURV_MILESTONES + SURV_BINS))
         if cfg.domain_calc:         # Proposal 3 도메인 계산기(맨 끝 등록, 0 초기화, 생성 중 난수 상태 보존)
             self.dc = _dc.DomainCalcProj(d)
+        if cfg.tactical_calc:       # Rust 전술 계산기(dc 뒤 맨 끝 등록: state_dict 키 순서 보존, 0 초기화, 생성 중 난수 상태 보존)
+            if int(cfg.tactical_calc) != 1:
+                raise ValueError(f"tactical_calc 는 0(꺼짐) 또는 1(스키마 v1) 이다(받은 값 {cfg.tactical_calc!r})")
+            self.tc = _tc.TacticalCalcProj(d)
         _features.ATTEND = cfg.macro_attend
         _features.XMEM = cfg.xmem_attn
         _features.DOMAIN_CALC = cfg.domain_calc
+        _features.TACTICAL_CALC = bool(cfg.tactical_calc)
         # 学习端提速（2026-10-27，决策记录 144；离线测速见 tools/learner_bench.py、决策记录 141）：fast=True 时注意力改为“打包变长”
         # （所有样本的记录首尾相接，逐记录的层一次算完，注意力用嵌套张量的 SDPA，不分组、不填充），按下标取行改用 index_select
         # （反向是 index_add，不走按下标排序的 indexing_backward）。与原实现数学等价（fp32 下输出差约 1e-5），只在显卡上生效。
@@ -985,6 +995,8 @@ class PolicyValueNet(nn.Module):
                                          + (self.v19_lin(b["glob_v19"]) if self.cfg.obs_v19 and b.get("glob_v19") is not None else 0)).to(e.dtype))
         if self.cfg.domain_calc:    # Proposal 3: 전역 기록에 glob_dc 사영(0 초기화)
             e = e.index_add(0, b["glob_tok"], self.dc.glob_add(b, e.dtype))
+        if self.cfg.tactical_calc:  # Rust 전술 계산기: 전역 기록에 glob_tc 사영(0 초기화, dc 바로 뒤)
+            e = e.index_add(0, b["glob_tok"], self.tc.glob_add(b, e.dtype))
         if b.get("enc_src") is not None and b["enc_src"].numel():
             es = b["enc_src"]; eid = ids[es].clamp(0, vs - 1); ef = b["tok_feats"][es]
             e = e.index_add(0, b["enc_dst"], (self._vemb("enc_next", eid) * ef[:, 5:6] + self._vemb("enc_bag", eid) * ef[:, 4:5] + self._vemb("enc_seen", eid) * ef[:, 3:4]).to(e.dtype))
@@ -1150,6 +1162,8 @@ class PolicyValueNet(nn.Module):
         act = act + self._cand_v29(b, act)
         if self.cfg.domain_calc:    # Proposal 3: 후보에 cand_dc 사영(0 초기화)
             act = act + self.dc.cand_add(b, act)
+        if self.cfg.tactical_calc:  # Rust 전술 계산기: 후보에 cand_tc 사영(0 초기화, dc 바로 뒤)
+            act = act + self.tc.cand_add(b, act)
         if self.cfg.typed_stem:     # V4-B 후보 핵심 열 PLE
             act = act + self._cand_stem(b).to(act.dtype)
         return act
@@ -1368,6 +1382,8 @@ class PolicyValueNet(nn.Module):
             act = act + self._cand_v29(b, act)
             if self.cfg.domain_calc:    # Proposal 3(_cand_act와 같은 순서)
                 act = act + self.dc.cand_add(b, act)
+            if self.cfg.tactical_calc:  # Rust 전술 계산기(_cand_act와 같은 순서)
+                act = act + self.tc.cand_add(b, act)
             if self.cfg.typed_stem:     # V4-B 후보 핵심 열 PLE(_cand_act와 같은 순서)
                 act = act + self._cand_stem(b).to(act.dtype)
             zc = torch.cat([ha, hb, act, self._take(g, b["cand_step"])], -1)

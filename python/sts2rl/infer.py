@@ -229,6 +229,8 @@ def _recv_msg(sock: socket.socket) -> tuple[int, bytearray]:
 
 def encode_ragged(r: Ragged, with_priv: bool = False) -> list:
     """Ragged → 推理请求的内容（若干段，直接交给 _send）。"""
+    if r.tac_glob is not None:      # 이 소켓(PIMC 공용 추론 프로세스)은 전술 확장 블록을 싣지 않는다: 조용히 버리면 켠 망의 출력이 틀리므로 거부한다(Rust 평가는 ADINFER2)
+        raise NotImplementedError("sts2rl.infer 요청에는 전술 확장 블록(tac_glob·tac_cand)을 싣는 칸이 없다: tactical_calc 망은 ADINFER2(sts2eval.adinfer)를 쓴다")
     N, ST, SC = len(r), len(r.tok_ints), len(r.cand_ints)
     h = r.header
     if h.shape[1] < HEADER_INTS:

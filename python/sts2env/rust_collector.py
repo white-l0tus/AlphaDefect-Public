@@ -1,5 +1,6 @@
 """Pillar 1 프로토콜 2 다중 환경 수집기."""
 import json
+import os
 import struct
 import subprocess
 
@@ -12,7 +13,36 @@ from .runtime import RUST_TARGET, find_rust_envd
 DEFAULT_BIN = RUST_TARGET / "release" / "fool-envd"      # 테스트가 참조. 실행 파일은 find_rust_envd가 찾는다
 
 
-def decode_batch(body, expected):
+def read_tac_section(body, offset, n_slots, n_cands):
+    """전술 확장 구획(설계서 3.3절) 해석. offset 은 "확장 구획 수" u32(= 1) 바로 뒤. 구획 = u32 태그 "TAC1", u32 바이트 수(이 필드 다음부터 구획 끝까지),
+    u32 24, u32 16, f32[n_slots × 24], f32[n_cands × 16]. (전역 블록, 후보 블록, 구획 끝 offset)을 돌려준다. 어긋나면 EngineError."""
+    def take(dtype, rows, cols=1):
+        nonlocal offset
+        if offset + rows * cols * np.dtype(dtype).itemsize > len(body):
+            raise EngineError("truncated tactical block")
+        arr = np.frombuffer(body, dtype, rows * cols, offset)
+        offset += arr.nbytes
+        return arr.reshape(rows, cols) if cols != 1 else arr
+    if int(take("<u4", 1)[0]) != int.from_bytes(p.TAC_TAG, "little"):
+        raise EngineError("unexpected Rust extension tag (want TAC1)")
+    nbytes = int(take("<u4", 1)[0])
+    start = offset
+    wg, wc = (int(x) for x in take("<u4", 2))
+    if (wg, wc) != (p.TAC_GLOB, p.TAC_CAND):
+        raise EngineError(f"tactical block width mismatch: ({wg}, {wc}) != ({p.TAC_GLOB}, {p.TAC_CAND})")
+    if nbytes != 8 + 4 * (n_slots * wg + n_cands * wc):
+        raise EngineError("tactical block byte count mismatch")
+    tac_g = take("<f4", n_slots, wg)
+    tac_c = take("<f4", n_cands, wc)
+    if offset - start != nbytes or not (np.isfinite(tac_g).all() and np.isfinite(tac_c).all()):
+        raise EngineError("invalid tactical block payload")
+    return tac_g, tac_c, offset
+
+
+def decode_batch(body, expected, tactical_calc=False):
+    """poll 응답 본문 해석. 끝의 u32 는 "확장 구획 수"(설계서 3.3절): 꺼짐 = 0(형식 27 본문과 바이트 동일, 예전과 같은 검사), 켜짐 = 1이고
+    뒤에 u32 태그 "TAC1", u32 바이트 수(이 필드 다음부터 구획 끝까지), u32 24, u32 16, f32[n × 24], f32[ΣC × 16](슬롯 순서 = ids 순서)이 온다.
+    tactical_calc=True 인데 구획이 없거나 폭·태그·바이트 수가 다르면, False 인데 구획이 있으면 즉시 EngineError."""
     offset = 0
 
     def take(dtype, rows, cols=1):
@@ -51,7 +81,15 @@ def decode_batch(body, expected):
     extras, errors = records(), records()
     if errors or status.any():
         raise EngineError(f"Rust collector slot errors: {errors}")
-    if take("<u4", 1)[0] or offset != len(body) or np.any(headers[:, 0] != 27):
+    n_ext = int(take("<u4", 1)[0])
+    tac_g = tac_c = None
+    if tactical_calc:
+        if n_ext != 1:
+            raise EngineError(f"Rust poll has {n_ext} extension sections, expected the tactical block (old fool-envd without tactical_calc?)")
+        tac_g, tac_c, offset = read_tac_section(body, offset, n, nc)
+    elif n_ext:
+        raise EngineError("invalid Rust format 27 batch")
+    if offset != len(body) or np.any(headers[:, 0] != 27):
         raise EngineError("invalid Rust format 27 batch")
     tf = np.pad(tf, ((0, 0), (0, p.TOK_FEATS - tf.shape[1])))
     cf = np.pad(cf, ((0, 0), (0, p.CAND_FEATS - cf.shape[1])))
@@ -62,7 +100,8 @@ def decode_batch(body, expected):
         # 각 궤적에 해당 슬롯만 보관한다. 긴 런 하나가 배치 전체를 붙잡지 않게 한다.
         obs = p.Obs(headers[k].copy(), ti[t].copy(), tf[t].copy(),
                     tp[t].copy(), ci[c].copy(), cf[c].copy(),
-                    extra=json.loads(extras[i]) if i in extras else None)
+                    extra=json.loads(extras[i]) if i in extras else None,
+                    tac_glob=None if tac_g is None else tac_g[k].copy(), tac_cand=None if tac_c is None else tac_c[c].copy())
         results.append((int(i), obs))
     return results
 
@@ -73,9 +112,15 @@ class RustCollector:
         self.process = subprocess.Popen([binary, "multi"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log)
         self.pending = {}
         self.seq = [0] * cfg.envs_per_actor
+        self.tactical_calc = bool(getattr(getattr(cfg, "model", None), "tactical_calc", 0))
+        # 학습 수집의 프레임 단위 블록 드롭(TrainConfig.tac_drop_p, 설계서 3.7절). 난수는 이 수집기 전용이라 액터의 다른 난수열을 건드리지 않는다
+        self.tac_drop_p = float(getattr(cfg, "tac_drop_p", 0.0)) if self.tactical_calc else 0.0
+        self.tac_rng = np.random.default_rng([int(getattr(cfg, "seed", 0)), 0x7AC, os.getpid()]) if self.tac_drop_p > 0 else None
         try:
             config = cfg.to_dict()
             config["expected"] = {"protocol": 2, "format": 27, "game_version": "v0.114.0"}
+            if self.tactical_calc:      # 켰을 때만 요구한다: 옛 바이너리는 기동 단계에서 멈춘다(support::validate), 꺼진 요청은 예전과 바이트 동일
+                config["expected"]["tactical_calc_ver"] = p.TAC_VER
             self.write(dict(op="configure", envs=len(self.seq), threads=cfg.rust_env_threads, config=config))
             if json.loads(self.read()) != {}:
                 raise EngineError("unexpected Rust configure reply")
@@ -103,6 +148,8 @@ class RustCollector:
         if i in self.pending or req["op"] != "reset":
             raise EngineError(f"unexpected request for Rust slot {i}: {req['op']}")
         self.pending[i] = dict(req, env=i)
+        if self.tactical_calc:      # 모든 reset(런·전투·하드케이스)에 같은 스위치를 건다. 꺼짐이면 요청이 예전과 같다
+            self.pending[i]["tactical_calc"] = True
         self.seq[i] = 0
 
     def send_step(self, i, action):
@@ -121,7 +168,12 @@ class RustCollector:
         if steps:
             self.write(dict(op="step", steps=steps))
         self.write(dict(op="poll"))
-        results = decode_batch(self.read(), set(self.pending))
+        results = decode_batch(self.read(), set(self.pending), self.tactical_calc)
+        if self.tac_rng is not None:    # 드롭된 프레임은 블록 전체(valid 포함)가 0: 액터 추론과 궤적 저장이 같은 값을 본다
+            for _, obs in results:
+                if self.tac_rng.random() < self.tac_drop_p:
+                    obs.tac_glob = np.zeros_like(obs.tac_glob)
+                    obs.tac_cand = np.zeros_like(obs.tac_cand)
         self.pending.clear()
         return results
 

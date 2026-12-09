@@ -28,7 +28,9 @@ _NEW_HEADS = {"rcy_": None, "feat_v29.": None, "cand_v29.": None, "phi_mlp.": No
               # v4(xmem_attn, typed_stem, survival_head): run9_v3 검사점을 이 플래그만 켠 망에 실을 때 새 층은 초기값 그대로(공유 ID 표는 이식 불가)
               "xm_": None, "ts_": None, "surv_": None,
               # Proposal 3 도메인 계산기(domain_calc): 0 초기화 사영, 꺼진 설정의 검사점을 켠 망에 실으면 초기값(0) 그대로
-              "dc.": None}
+              "dc.": None,
+              # Rust 전술 계산기(tactical_calc): 0 초기화 사영, 꺼진 설정의 검사점을 켠 망에 실으면 초기값(0) 그대로
+              "tc.": None}
 
 
 # 嵌入表里按词表 ID 取行的三张表；游戏更新后词表只追加，新 ID 的行要清零（见 zero_new_vocab）
@@ -130,6 +132,10 @@ def load_state(net: nn.Module, state: dict, content_names=None) -> None:
         # 도메인 계산기(ModelConfig.domain_calc)를 끈 망: 검사점의 dc. 사영을 버린다(학습된 가산이 빠지므로 출력은 조금 달라진다)
         state = {k: v for k, v in state.items() if not k.startswith("dc.")}
         print("가중치 적재: 망에 도메인 계산기(domain_calc)가 없어 검사점의 dc. 층을 버린다", flush=True)
+    if not any(k.startswith("tc.") for k in net.state_dict()) and any(k.startswith("tc.") for k in state):
+        # 전술 계산기(ModelConfig.tactical_calc)를 끈 망: 검사점의 tc. 사영을 버린다(학습된 가산이 빠지므로 출력은 조금 달라진다)
+        state = {k: v for k, v in state.items() if not k.startswith("tc.")}
+        print("가중치 적재: 망에 전술 계산기(tactical_calc)가 없어 검사점의 tc. 층을 버린다", flush=True)
     if not any(k.startswith("uc_") for k in net.state_dict()) and any(k.startswith("uc_") for k in state):
         # 架构 1（ModelConfig.unified_cand）关掉时：丢掉检查点里的 uc_ 各层（候选不再进主干编码器，输出会变）
         state = {k: v for k, v in state.items() if not k.startswith("uc_")}

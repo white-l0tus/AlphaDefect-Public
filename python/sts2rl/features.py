@@ -41,6 +41,11 @@ MEM_ROLES, MEM_OWNERS, MEM_SUBS = 8, 12, 10     # model.XM_ROLES / XM_OWNERS / X
 # domain_calc 모듈을 부르지 않는다(기존 배치와 비트 단위로 같고 추가 비용 0).
 DOMAIN_CALC = False
 
+# Rust 전술 계산기(model.ModelConfig.tactical_calc, sts2rl/tactical_calc.py): Rust 어댑터가 프레임 옆에 낸 확장 블록(Obs.tac_glob [24]·tac_cand [m, 16])을
+# Ragged → Batch 로 실어 나른다. TACTICAL_CALC 는 collate_ragged 의 기본값(PolicyValueNet 생성 시 설정, build_teacher 가 보존). False 면 두 필드는 None 이고
+# 기존 배치와 비트 단위로 같다. True 인데 블록이 없는 Ragged 는 즉시 실패한다(조용히 0으로 채우지 않는다).
+TACTICAL_CALC = False
+
 
 # 动作去重（Action Deduplication，TrainConfig.action_dedup / action_dedup_scope，默认关）：观测上完全分不出的候选（sts2rl.greedy.equivalence_classes，
 # 如手里四张一模一样的打击）只留下标最小的代表候选进候选打分，其余候选不进 cand_mlp、对数几率保持 −inf（概率 0），这样同一个动作只有一个
@@ -148,7 +153,8 @@ def deck_view(o: Obs) -> Obs:
     ti[:, 3] = -1
     tf[ti[:, 0] == TokenKind.GLOBAL, 14:22] = 0         # 当前房间类型、已选数量随决策而变，与局面无关（格式 29 的新列 22–29 不在其内）
     h = o.header.copy(); h[1] = DECK_VIEW; h[2] = int(keep.sum()); h[3] = 0
-    return Obs(h, ti, tf, o.tok_priv[keep].copy(), np.zeros((0, CAND_INTS), np.int32), np.zeros((0, CAND_FEATS), np.float32))
+    tac = {} if o.tac_glob is None else dict(tac_glob=np.zeros_like(o.tac_glob), tac_cand=np.zeros((0, o.tac_cand.shape[1]), np.float32))     # 局面视图: 영 블록(valid=0)
+    return Obs(h, ti, tf, o.tok_priv[keep].copy(), np.zeros((0, CAND_INTS), np.int32), np.zeros((0, CAND_FEATS), np.float32), **tac)
 
 
 def token_role(kind: np.ndarray, zone: np.ndarray) -> np.ndarray:
@@ -273,6 +279,9 @@ class Batch:
     # Proposal 3 도메인 계산기(domain_calc=True일 때만; 아니면 None): 전역 기록(glob_tok 순서)별 32열, 후보(cand_* 순서)별 8열
     glob_dc: np.ndarray | None = None
     cand_dc: np.ndarray | None = None
+    # Rust 전술 계산기(tactical_calc=True일 때만; 아니면 None): 전역 기록(glob_tok 순서)별 24열, 후보(cand_* 순서, 중복 제거 시 대표 행)별 16열
+    glob_tc: np.ndarray | None = None
+    cand_tc: np.ndarray | None = None
 
     def to(self, device):
         import torch
@@ -302,6 +311,15 @@ class Ragged:
     cand_feats: np.ndarray    # [ΣM, 4]
     cand_off: np.ndarray      # [N+1]
     mode: np.ndarray | None = None   # [N] 对局模式：0 战斗课程，1 整局（由采集进程填写）
+    # Rust 전술 계산기 확장 블록(Obs.tac_glob·tac_cand 를 이은 것; 꺼져 있으면 None). 단계 수준·후보 수준 모두 tok_priv 와 같이 다룬다
+    tac_glob: np.ndarray | None = None   # [N, 24]
+    tac_cand: np.ndarray | None = None   # [ΣM, 16]
+
+    def __post_init__(self):
+        # 꺼진 설정(None)에서는 인스턴스 __dict__ 를 예전과 똑같이 둔다(클래스 기본값 None 으로 읽힌다): vars() 로 값을 해시하는 리팩터 게이트·직렬화가 비트 단위로 같다
+        for k in ("tac_glob", "tac_cand"):
+            if self.__dict__.get(k, 0) is None:
+                del self.__dict__[k]
 
     def __len__(self) -> int:
         return self.header.shape[0]
@@ -314,6 +332,12 @@ class Ragged:
                       np.concatenate([o.tok_priv for o in obs_list]), np.cumsum(tl),
                       np.concatenate([o.cand_ints for o in obs_list]), np.concatenate([_pad_cf(o.cand_feats) for o in obs_list]), np.cumsum(cl))
         r.mode = np.zeros(len(obs_list), np.int64) if mode is None else np.asarray(mode, np.int64)
+        have = [o.tac_glob is not None for o in obs_list]
+        if any(have):       # 일부 프레임만 블록이 있으면 오류: 빠뜨린 경로를 0으로 가리지 않는다(deck_view 등은 영 블록을 직접 만든다)
+            if not all(have) or any(o.tac_cand is None or o.tac_cand.shape[0] != o.cand_ints.shape[0] for o in obs_list):
+                raise ValueError("전술 확장 블록(tac_glob·tac_cand)이 일부 프레임에만 있거나 후보 수와 맞지 않는다")
+            r.tac_glob = np.stack([o.tac_glob for o in obs_list]).astype(np.float32, copy=False)
+            r.tac_cand = np.concatenate([o.tac_cand for o in obs_list]).astype(np.float32, copy=False)
         return r
 
     def modes(self) -> np.ndarray:
@@ -336,6 +360,12 @@ class Ragged:
             "cand_feats": [_pad_cf(p.cand_feats) for p in parts],
             "mode": [p.modes() for p in parts],
         }
+        tc = [p.tac_glob is not None for p in parts]
+        if any(tc):
+            if not all(tc):
+                raise ValueError("전술 확장 블록이 있는 Ragged 와 없는 Ragged 를 이을 수 없다")
+            columns["tac_glob"] = [p.tac_glob for p in parts]
+            columns["tac_cand"] = [p.tac_cand for p in parts]
         arrays = (join_columns(columns) if join_columns else
                   {key: np.concatenate(values) for key, values in columns.items()})
         return Ragged(**arrays, tok_off=offs("tok_off"), cand_off=offs("cand_off"))
@@ -350,7 +380,7 @@ class Ragged:
         n = np.bincount(step[keep], minlength=len(self))
         h = self.header.copy(); h[:, 2] = n
         return Ragged(h, self.tok_ints[keep], self.tok_feats[keep], self.tok_priv[keep], np.concatenate([[0], np.cumsum(n)]),
-                      self.cand_ints, self.cand_feats, self.cand_off, self.modes())
+                      self.cand_ints, self.cand_feats, self.cand_off, self.modes(), self.tac_glob, self.tac_cand)
 
     def select(self, idx: np.ndarray) -> "Ragged":
         """取第 idx 步（任意顺序），返回新的拼接形式。记录与候选的行下标各算一次，三个记录数组、两个候选数组共用（结果与各自重算逐位相同）。"""
@@ -362,7 +392,8 @@ class Ragged:
         tr, to = rows(self.tok_off)
         cr, co = rows(self.cand_off)
         return Ragged(self.header[idx], self.tok_ints[tr], self.tok_feats[tr], self.tok_priv[tr], to,
-                      self.cand_ints[cr], self.cand_feats[cr], co, self.modes()[idx])
+                      self.cand_ints[cr], self.cand_feats[cr], co, self.modes()[idx],
+                      None if self.tac_glob is None else self.tac_glob[idx], None if self.tac_cand is None else self.tac_cand[cr])
 
 
 CORE_BUCKETS = (12, 24, 48)     # 注意力分组的核心数上界；最后一组不设上界
@@ -395,15 +426,18 @@ def _add_boss_refs(r: Ragged) -> Ragged:
         pos = off[st] + n_old[st] + (ids[st, :j] > 0).sum(1)
         ti[pos, 0] = BOSS_REF; ti[pos, 1] = ids[st, j]; ti[pos, 2] = Zone.NONE; ti[pos, 3] = -1; tf[pos, 0] = j
     h = r.header.copy(); h[:, 2] = n_new
-    return Ragged(h, ti, tf, tp, off, r.cand_ints, r.cand_feats, r.cand_off, r.modes())
+    return Ragged(h, ti, tf, tp, off, r.cand_ints, r.cand_feats, r.cand_off, r.modes(), r.tac_glob, r.tac_cand)
 
 
 def collate_ragged(r: Ragged, attend: bool | None = None, dedup: str | None = None, *, dense_candidates: bool = True,
-                   xmem: bool | None = None, domain_calc: bool | None = None) -> Batch:
+                   xmem: bool | None = None, domain_calc: bool | None = None, tactical_calc: bool | None = None,
+                   tc_zero: tuple[str, ...] = ()) -> Batch:
     """全向量化的组批（无逐条 Python 循环）。attend：局外帧扩展注意力（决策记录 262），None 时用 ATTEND（建网时按配置设好）。
     dedup：动作去重模式（DEDUP_MODES），None 时用 DEDUP（各进程按配置设好）；"off" 时与原来逐位相同。
     xmem：V4-A 메모리 토큰(mem_*)을 붙일지, None이면 XMEM. False면 mem_* 는 None(기존 배치와 동일).
-    domain_calc：Proposal 3 도메인 계산기(glob_dc·cand_dc)를 붙일지, None이면 DOMAIN_CALC. False면 두 필드는 None(기존 배치와 동일)."""
+    domain_calc：Proposal 3 도메인 계산기(glob_dc·cand_dc)를 붙일지, None이면 DOMAIN_CALC. False면 두 필드는 None(기존 배치와 동일).
+    tactical_calc：Rust 전술 계산기 확장 블록(glob_tc·cand_tc)을 붙일지, None이면 TACTICAL_CALC. False면 두 필드는 None(기존 배치와 동일).
+    tc_zero：tactical_calc 일 때 입력을 0으로 가릴 절제 블록 이름들(tactical_calc.BLOCKS; 평가 전용, 학습은 빈 튜플)."""
     check_run_only(r)
     if r.header.shape[1] < HEADER_INTS:
         r = dataclasses.replace(r, header=_pad_header(r.header))
@@ -411,6 +445,7 @@ def collate_ragged(r: Ragged, attend: bool | None = None, dedup: str | None = No
     dedup = DEDUP if dedup is None else dedup
     xmem = XMEM if xmem is None else xmem
     domain_calc = DOMAIN_CALC if domain_calc is None else domain_calc
+    tactical_calc = TACTICAL_CALC if tactical_calc is None else tactical_calc
     # 去重在补 Boss 记录之前按原始记录算（补的记录在每步末尾、不挂在任何记录上，不影响等价类）
     keep = cand_mult = None
     if dedup != "off":
@@ -491,6 +526,16 @@ def collate_ragged(r: Ragged, attend: bool | None = None, dedup: str | None = No
         from .domain_calc import compute as _dc_compute
         glob_dc, cand_dc = _dc_compute(r, step_t, glob_tok)
         mem["glob_dc"], mem["cand_dc"] = glob_dc, (cand_dc if keep is None else cand_dc[keep])
+    if tactical_calc:   # 블록은 Rust 가 낸 값 그대로: 프레임 행을 전역 기록 순서로 펼치고 후보 행은 중복 제거의 keep 으로 거른다. 없으면 즉시 실패
+        if r.tac_glob is None or r.tac_cand is None:
+            raise ValueError("tactical_calc 인데 Ragged 에 전술 확장 블록(tac_glob·tac_cand)이 없다: 수집·평가 경로가 블록을 실어 나르지 않았다")
+        if r.tac_glob.shape != (N, 24) or r.tac_cand.shape != (len(r.cand_ints), 16):
+            raise ValueError(f"전술 확장 블록 모양 불일치: tac_glob {r.tac_glob.shape}, tac_cand {r.tac_cand.shape}")
+        tg, tcn = r.tac_glob[step_t[glob_tok]], r.tac_cand if keep is None else r.tac_cand[keep]
+        if tc_zero:
+            from .tactical_calc import zero_blocks
+            tg, tcn = zero_blocks(tg, tcn, ci_k[:, 0], tc_zero)
+        mem["glob_tc"], mem["cand_tc"] = np.ascontiguousarray(tg, np.float32), np.ascontiguousarray(tcn, np.float32)
     return Batch(r.tok_ints.astype(np.int64), squash(r.tok_feats).astype(np.float32), pw, pw_dst, mv, mv_dst, pool_tok, pool_dst, pool_cnt,
                  core_idx, core_mask, ci_k.astype(np.int64), squash(cf_k).astype(np.float32), step_c, loc_c,
                  ref(1), ref(2), n_cand > 0, draw, step_t[draw], draw_w, draw_wsum,
