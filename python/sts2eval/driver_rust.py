@@ -2,7 +2,6 @@
 import json
 import os
 import socket
-import struct
 import subprocess
 import sys
 import time
@@ -10,6 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from sts2env.runtime import find_rust_bin
+from . import adinfer
 from .sink import SCHEMA
 
 
@@ -124,11 +124,16 @@ class RustEvalDriver:
 
     @contextmanager
     def inference_server(self, checkpoint, *, device, precision="fp32_strict", value_mode="contract",
-                         weights="auto", timeout=180):
+                         weights="auto", timeout=180, tc_zero=()):
         """GPU당 서버 하나. 반환된 재시작 함수를 run_chunk에 전달할 수 있다."""
         cmd = [sys.executable, "-m", "sts2eval", "serve", "--ckpt", os.fspath(checkpoint),
                "--device", device, "--socket", self.socket_path, "--precision", precision,
                "--value-mode", value_mode, "--weights", weights]
+        if tc_zero:     # 전술 블록 입력 절제(평가 전용, tactical_calc.BLOCKS 이름)
+            cmd += ["--tc-zero", ",".join(tc_zero)]
+        # 체크포인트가 tactical_calc 를 켰으면 서버는 ADINFER2 로 뜬다(꺼짐·읽을 수 없는 파일은 예전과 같은 ADINFER1)
+        expected_hello = adinfer.hello(adinfer.checkpoint_tactical_calc(checkpoint))
+        magic = expected_hello[:8].decode()
         process = None
         bound_socket = None
         pid_file = None
@@ -163,14 +168,14 @@ class RustEvalDriver:
             pid_file = Path(f"{self.socket_path}.{process.pid}.pid")
             pid_file.write_text(f"{process.pid}\n")
             deadline = time.monotonic() + timeout
-            hello = b"ADINFER1" + struct.pack("<III", 34, 22, 14)
+            hello = expected_hello
             while process.poll() is None and time.monotonic() < deadline:
                 try:
                     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                         client.settimeout(1)
                         client.connect(self.socket_path)
                         if client.recv(len(hello), socket.MSG_WAITALL) != hello:
-                            raise InferenceUnavailable("ADINFER1 버전 불일치")
+                            raise InferenceUnavailable(f"{magic} 버전 불일치")
                         bound_socket = os.lstat(self.socket_path)
                         return
                 except (FileNotFoundError, ConnectionRefusedError):
