@@ -30,8 +30,20 @@ class _FP32Head(torch.nn.Module):
 
 
 class BucketNet(CUDAGraphActorRunner):
-    def __init__(self, policy, buckets=BUCKETS, *, value_mode="contract", lcb_beta=0.25):
+    """고정 버킷 CUDA Graph 추론. 출력은 (logits, value, aux, fh, v_pub)이고, surv가 켜져 있으면 끝에 surv 로짓을 하나 더 붙인다.
+
+    surv=None(기본)은 net.cfg.survival_head를 따른다: 생존 헤드가 있으면 6-튜플, 없으면 기존 5-튜플 그대로.
+    surv=False면 생존 헤드가 있어도 5-튜플(ADINFER1 서버처럼 5개를 풀어 받는 호출자용), surv=True는 생존 헤드를 요구한다.
+    surv 로짓은 [N, SURV_MILESTONES + SURV_BINS] float32다. 마일스톤 열 3이 최종 클리어, 4열부터가 사망 층 분포다.
+    앞 5개는 surv와 무관하게 바이트 동일하므로 `bnet(batch)[:2]`·`[:5]` 호출자는 영향이 없다.
+    """
+
+    def __init__(self, policy, buckets=BUCKETS, *, value_mode="contract", lcb_beta=0.25, surv=None):
         net = policy.net
+        has_surv = bool(getattr(net.cfg, "survival_head", False))
+        if surv and not has_surv:
+            raise ValueError("surv=True: 이 체크포인트에는 생존 헤드(model.survival_head)가 없습니다")
+        self.surv = has_surv if surv is None else bool(surv)
         self.bf16 = policy.precision == Precision.BF16_TRUNK
         self.value_mode = policy.contract.value_head if value_mode == "contract" else value_mode
         if value_mode not in VALUE_MODES or (self.value_mode != "v" and not net.cfg.public_value_head):
@@ -64,14 +76,16 @@ class BucketNet(CUDAGraphActorRunner):
                     value = mean
         aux = extra.get("aux")
         fh = extra.get("fh")
-        return (logits.float(), value.float(),
-                aux.float() if aux is not None else value.new_zeros((len(value), 2)),
-                fh.float() if fh is not None else value.new_zeros((len(b["cand_step"]), 5)),
-                extra.get("v_pub", value).float())
+        out = (logits.float(), value.float(),
+               aux.float() if aux is not None else value.new_zeros((len(value), 2)),
+               fh.float() if fh is not None else value.new_zeros((len(b["cand_step"]), 5)),
+               extra.get("v_pub", value).float())
+        return out + (extra["surv"].float(),) if self.surv else out
 
     def trim(self, out, b):
         n = len(b["mode"])
-        return out[0][:n, :b["width"]], out[1][:n], out[2][:n], out[3][:len(b["cand_step"])], out[4][:n]
+        head = out[0][:n, :b["width"]], out[1][:n], out[2][:n], out[3][:len(b["cand_step"])], out[4][:n]
+        return head + (out[5][:n],) if len(out) > 5 else head
 
 
 def _pad(array, width):
@@ -84,7 +98,7 @@ class BatchPolicy:
     """submit/ready/collect는 기존 서버의 비동기 배치 인터페이스다."""
     def __init__(self, policy, *, buckets=BUCKETS, value_mode="contract", lcb_beta=0.25):
         self.policy = policy
-        self.runner = BucketNet(policy, buckets, value_mode=value_mode, lcb_beta=lcb_beta)
+        self.runner = BucketNet(policy, buckets, value_mode=value_mode, lcb_beta=lcb_beta, surv=False)
         self.graphs = self.runner.stages
         self.batches = self.next_check = 0
 

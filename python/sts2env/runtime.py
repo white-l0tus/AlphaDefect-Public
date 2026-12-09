@@ -108,6 +108,12 @@ def find_rust_bin(name: str, explicit: str | os.PathLike | None = None) -> Path:
 
 find_rust_envd = partial(find_rust_bin, ENVD)             # find_rust_envd(explicit=None)
 find_rust_adapter = partial(find_rust_bin, ADAPTER)
+RUST_SINGLE_ARGS = ("frames",)            # 단일 게임 파이프(reset/step/snapshot/restore, 요청 한 줄 → 길이 접두 응답). fool-envd는 배치 전용(configure 필수)이라 못 쓴다
+
+
+def rust_single_cmd(adapter: str | os.PathLike) -> list[str]:
+    """단일 게임 파이프 모드로 여는 명령줄: `<fool-alphadefect-adapter> frames`."""
+    return [str(adapter), *RUST_SINGLE_ARGS]
 
 
 def _sha256(path: Path) -> str:
