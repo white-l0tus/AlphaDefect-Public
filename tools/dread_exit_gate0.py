@@ -7,10 +7,14 @@
   2단계  a_best와 a0 × m2 시드(1단계와 겹치지 않음)
   방출   gain_all(1·2단계), gain_s2, t_all, dv_pub 네 조건을 모두 통과
   검증   방출한 국면에서 곧바로 m_holdout 시드(앞의 두 단계와 겹치지 않음)로 다시 잰다
-롤아웃 점수는 죽음·막힘 0, 런 승리 1, 그 밖에는 전투 뒤 첫 프레임의 V_pub(공개 가치 헤드가 없으면 0.5 + 0.5·hp/max_hp).
-주의: V_pub는 승률이 아니라 학습 보상의 남은 합(패배 -1, 층·보스·승리 가산, 대략 -1 이상 수 단위)이다. 1막 보스 뒤의 값은 1.6 안팎이라
-이득과 문턱은 이 척도이고, V_pub가 음수인 국면에서는 죽음(0)이 생존보다 높게 매겨진다. records의 점수에서 0.0은 죽음·막힘이다.
-dv_pub는 첫 수를 둔 직후 국면의 V_pub 차(a_best − a0, 1·2단계 시드의 평균). 공개 가치 헤드가 없으면 이 조건은 건너뛴다.
+롤아웃 점수는 --score-head가 정한다(auto: 생존 헤드가 있는 체크포인트면 surv_win, 아니면 v_pub).
+  surv_win  전투 뒤 첫 프레임의 P(최종 클리어 | 공개 국면) = sigmoid(surv[:, 3]). 죽음·막힘 0, 런 승리 1.
+            이득·문턱·dv_pub는 승률 차이다(0.04 = +4%p).
+  v_pub     전투 뒤 첫 프레임의 V_pub(학습 보상의 남은 합). 죽음·막힘 -1, 런 승리 victory_reward + act3_boss2_reward(체크포인트 config).
+            이득·문턱은 보상 척도다. 학습의 런 모드 패배에는 종료 보상이 없어(남은 합 0) -1은 어떤 생존 국면보다도 아래에 두려는 벌점이다.
+  hp_ratio  v_pub인데 공개 가치 헤드가 없을 때. 0.5 + 0.5·hp/max_hp, 죽음·막힘 0, 런 승리 1.
+dv_pub는 첫 수를 둔 직후 국면의 위 값(surv_win 또는 V_pub) 차(a_best − a0, 1·2단계 시드의 평균). hp_ratio면 이 조건은 건너뛴다.
+records의 root_value도 같은 값이다.
 
 엔진: 국면 snapshot / restore(reseed, keep_top, first)가 필요하다. 현재 fool-envd에는 없고 C# Sts2Headless에만 있다.
 --engine auto(기본)는 fool-envd를 시험해 보고 안 되면 C# 엔진을 쓰며, 그 사유를 요약에 남긴다. 라벨은 쓴 엔진의 것이다.
@@ -51,6 +55,7 @@ GAIN_S1_MIN = 0.03              # 2단계로 넘어갈 1단계 이득
 T_CAP = 1e6                     # 분산 0인 짝지은 차의 t(JSON에 Infinity를 쓰지 않는다)
 GO_MIN_RECORDS, GO_MIN_Z, GO_MAX_REGRESSION, GO_MIN_GAIN = 50, 3.0, 0.05, 0.03
 MAX_CONSECUTIVE_ERRORS = 5
+SURV_WIN_INDEX = 3              # surv 로짓의 마일스톤 [1막, 2막, 3막 보스1, 최종 클리어] 중 최종 클리어
 
 
 # ---------------------------------------------------------------- 통계·시드
@@ -164,44 +169,67 @@ def combat_over(o, root) -> bool:
     return bool(o.done or o.stuck or o.num_actions == 0 or not o.in_combat or o.combats_won > root.combats_won)
 
 
-def terminal_score(o, has_pub: bool):
-    """전투가 끝난 프레임의 점수. None이면 이 프레임의 V_pub를 써야 한다."""
+def resolve_score_head(requested: str, survival_head: bool, has_pub: bool) -> str:
+    """--score-head → 실제로 쓰는 점수("surv_win" | "v_pub" | "hp_ratio")."""
+    head = ("surv_win" if survival_head else "v_pub") if requested == "auto" else requested
+    if head == "surv_win" and not survival_head:
+        raise SystemExit("--score-head surv_win: 이 체크포인트에는 생존 헤드(model.survival_head)가 없다")
+    return "hp_ratio" if head == "v_pub" and not has_pub else head
+
+
+def terminal_scores(score_head: str, train_cfg: dict) -> tuple[float, float]:
+    """(죽음·막힘 점수, 런 승리 점수). v_pub의 승리는 학습의 승리 보상 합이다."""
+    if score_head != "v_pub":
+        return 0.0, 1.0
+    return -1.0, float(train_cfg.get("victory_reward", 1.0)) + float(train_cfg.get("act3_boss2_reward", 0.0))
+
+
+def surv_win_prob(surv) -> np.ndarray:
+    """surv 로짓 [N, 4 + SURV_BINS] → P(최종 클리어) float32 [N]."""
+    x = np.asarray(surv, np.float64)[:, SURV_WIN_INDEX]
+    return np.exp(-np.logaddexp(0.0, -x)).astype(np.float32)
+
+
+def terminal_score(o, score_head: str, terminal: tuple[float, float]):
+    """전투가 끝난 프레임의 점수. None이면 이 프레임의 망 값(surv_win 또는 V_pub)을 써야 한다."""
+    death, victory = terminal
     if o.stuck or (o.done and not o.victory):
-        return 0.0
+        return death
     if o.done:
-        return 1.0
+        return victory
     if o.num_actions == 0:
-        return 0.0
-    return None if has_pub else 0.5 + 0.5 * o.hp / max(1, o.max_hp)
+        return death
+    return 0.5 + 0.5 * o.hp / max(1, o.max_hp) if score_head == "hp_ratio" else None
 
 
 def rollout(root, action: int, reseed: int, cfg: dict):
-    """저장한 국면에서 reseed → action → 전투 끝까지 탐욕. 반환 (점수, 첫 수 직후의 V_pub 또는 None, 걸음 수)."""
+    """저장한 국면에서 reseed → action → 전투 끝까지 탐욕. 반환 (점수, 첫 수 직후의 망 값 또는 None, 걸음 수)."""
     req = {"op": "restore", "slot": SLOT, "reseed": reseed, "keep_top": True, "rewards": False}
     if root.decision == DecisionKind.COMBAT:      # 손패·물약·대상은 뽑을 더미를 다시 섞어도 순서가 같다
         o = yield "env", {**req, "first": action}
     else:
         o = yield "env", req
         o = yield "env", {"op": "step", "action": remap_action(root, action, o)}
-    has_pub, steps, after = cfg["has_pub"], 1, None
+    head, terminal = cfg["score_head"], cfg["terminal"]
+    has_value, steps, after = head != "hp_ratio", 1, None
     while True:
         over = combat_over(o, root)
         if over:
-            score = terminal_score(o, has_pub)
+            score = terminal_score(o, head, terminal)
             if score is None:
                 _, score = yield "net", o
-            return float(score), (float(score) if steps == 1 and has_pub else after), steps
+            return float(score), (float(score) if steps == 1 and has_value else after), steps
         if steps >= cfg["max_combat_steps"]:
-            return 0.0, after, steps
+            return terminal[0], after, steps          # 걸음 상한은 막힘으로 센다
         logits, value = yield "net", o
-        if steps == 1 and has_pub:
+        if steps == 1 and has_value:
             after = float(value)
         o = yield "env", {"op": "step", "action": int(np.argmax(logits[:o.num_actions]))}
         steps += 1
 
 
 def _stage(root, actions: list[int], seeds: list[int], cfg: dict):
-    """같은 시드를 모든 행동이 나눠 쓴다(CRN). 반환 ({행동: 점수들}, {행동: 직후 V_pub들}, 롤아웃 수)."""
+    """같은 시드를 모든 행동이 나눠 쓴다(CRN). 반환 ({행동: 점수들}, {행동: 직후 망 값들}, 롤아웃 수)."""
     scores, after = {a: [] for a in actions}, {a: [] for a in actions}
     for s in seeds:
         for a in actions:
@@ -231,7 +259,7 @@ def audit_root(root, cands: list[int], seeds: tuple, cfg: dict):
                t_all=st_all["t"], dv_pub=float(np.mean(dv)) if dv else None)
     th = cfg["thresholds"]
     passed = (res["gain_all"] >= th["gain_all_min"] and res["gain_s2"] >= th["gain_s2_min"] and res["t_all"] >= th["t_all_min"]
-              and (not cfg["has_pub"] or (res["dv_pub"] is not None and res["dv_pub"] > 0.0)))
+              and (cfg["score_head"] == "hp_ratio" or (res["dv_pub"] is not None and res["dv_pub"] > 0.0)))
     if not passed:
         return res, False
     sch, _, n = yield from _stage(root, [a0, best], hold, cfg)
@@ -431,6 +459,11 @@ def make_policy(opts: dict):
     from sts2rl.features import Ragged, collate_ragged
     torch.set_num_threads(opts["threads"])
     runner = PolicyRunner.from_checkpoint(opts["ckpt"], weights=opts["weights"], device=opts["device"], precision=opts["precision"])
+    if opts["score_head"] == "surv_win":      # BucketNet은 surv를 내지 않으므로 --cuda-graph여도 일반 배치 전방
+        def policy(obs):
+            po = runner.forward(obs, [EpisodeKind.RUN] * len(obs), want=("surv",))
+            return list(zip(po.logits, surv_win_prob(po.extras["surv"])))
+        return policy
     if not (opts["cuda_graph"] and opts["device"].startswith("cuda")):
         def policy(obs):
             po = runner.forward(obs, [EpisodeKind.RUN] * len(obs))
@@ -495,10 +528,12 @@ def parse_args(argv=None):
     p.add_argument("--engine", choices=("auto", "rust", "csharp"), default="auto")
     p.add_argument("--out", required=True, help="결과 디렉터리(records.jsonl이 이미 있으면 거부)")
     p.add_argument("--weights", default="auto", help="auto | sf_x | ema | ema_state | state")
+    p.add_argument("--score-head", choices=("auto", "surv_win", "v_pub"), default="auto",
+                   help="롤아웃 점수. auto: 생존 헤드가 있으면 surv_win(최종 클리어 확률), 없으면 v_pub")
     p.add_argument("--game-mode", choices=("dread", "standard"), default="dread")
     p.add_argument("--device", default="cpu", help="cpu | cuda:0")
     p.add_argument("--precision", choices=("bf16", "fp32"), default="fp32", help="bf16은 트렁크만(공개 가치 헤드 체크포인트)")
-    p.add_argument("--cuda-graph", action="store_true")
+    p.add_argument("--cuda-graph", action="store_true", help="surv_win에서는 무시한다")
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--envs-per-worker", type=int, default=4, help="워커당 엔진 프로세스(추론 배치 크기). C#은 하나에 약 200 MB")
     p.add_argument("--threads", type=int, default=1, help="워커당 torch 스레드")
@@ -513,7 +548,7 @@ def parse_args(argv=None):
     p.add_argument("--start-seed", type=int, default=0)
     p.add_argument("--rooms", default="Boss,Elite", help="대상 방(Boss, Elite, Monster). Elite는 1막만")
     p.add_argument("--gain-all-min", type=float, default=0.04)
-    p.add_argument("--gain-s2-min", type=float, default=0.025)
+    p.add_argument("--gain-s2-min", type=float, default=0.03)
     p.add_argument("--t-all-min", type=float, default=2.2)
     p.add_argument("--max-p-greedy", type=float, default=0.95)
     p.add_argument("--max-combat-steps", type=int, default=0, help="롤아웃 한 번의 걸음 상한(0: 체크포인트 계약)")
@@ -555,6 +590,13 @@ def main(argv=None) -> int:
     cut = TrainConfig(loop_cut=bool(train_cfg.get("loop_cut", False)), stall_turns=train_cfg.get("stall_turns", 0)).cut_flags()
     weights = pick_weights(blob, a.weights)
     del blob
+    score_head = resolve_score_head(a.score_head, bool(train_cfg["model"].get("survival_head", False)),
+                                    contract.value_head == "v_pub")
+    terminal = terminal_scores(score_head, train_cfg)
+    if score_head == "hp_ratio":
+        print("경고: 공개 가치 헤드가 없어 체력 비율로 점수를 매긴다", flush=True)
+    if score_head == "surv_win" and a.cuda_graph:
+        print("참고: surv_win은 CUDA Graph(BucketNet)가 surv를 내지 않아 일반 배치 전방을 쓴다", flush=True)
     engine = resolve_engine(a.engine, a.rust_bin)
     if engine["fallback_reason"]:
         print(f"경고: fool-envd를 쓸 수 없어 C# 엔진을 쓴다({engine['fallback_reason']})", flush=True)
@@ -564,20 +606,20 @@ def main(argv=None) -> int:
              "route_summary": contract.route_summary, **cut, **TrainConfig(game_mode=a.game_mode).mode_flags(),
              **({} if contract.auto_gold else {"auto_gold": False})}
     cfg = {"reset": reset, "rooms": a.rooms, "k_top": a.k_top, "m": (a.m1, a.m2, a.m_holdout), "max_p_greedy": a.max_p_greedy,
-           "thresholds": thresholds, "has_pub": contract.value_head == "v_pub",
+           "thresholds": thresholds, "score_head": score_head, "terminal": terminal,
            "max_combat_steps": a.max_combat_steps or contract.limits.combat_steps or 5000, "max_run_steps": contract.limits.run_steps}
     out.mkdir(parents=True, exist_ok=True)
-    opts = {"ckpt": a.ckpt, "weights": weights, "device": a.device, "threads": a.threads, "cuda_graph": a.cuda_graph,
+    opts = {"ckpt": a.ckpt, "weights": weights, "device": a.device, "threads": a.threads, "cuda_graph": a.cuda_graph, "score_head": score_head,
             "precision": "bf16_trunk" if a.precision == "bf16" else "fp32_strict", "envs": a.envs_per_worker, "engine": engine,
             "engine_log": str(out / "engine.log"), "cfg": cfg, "seed_prefix": a.seed_prefix, "start_seed": a.start_seed,
             "target_records": a.target_records, "max_roots": a.max_roots, "max_runs": a.max_runs}
     meta = {"ckpt": os.path.abspath(a.ckpt), "ckpt_sha256": _file_sha256(Path(a.ckpt)),
             "weights": "state" if weights == "auto" else weights, "precision": a.precision, "game_mode": a.game_mode,
             "engine": engine["kind"], "engine_fingerprint": engine["fingerprint"], "engine_fallback_reason": engine["fallback_reason"],
-            "public_value_head": cfg["has_pub"], "cut_flags": cut, "seed_prefix": a.seed_prefix, "start_seed": a.start_seed,
+            "public_value_head": contract.value_head == "v_pub", "cut_flags": cut, "seed_prefix": a.seed_prefix, "start_seed": a.start_seed,
             "rooms": sorted(a.rooms), "k_top": a.k_top, "m1": a.m1, "m2": a.m2, "m_holdout": a.m_holdout,
             "gain_s1_min": GAIN_S1_MIN, "max_p_greedy": a.max_p_greedy, **thresholds}
-    print(f"gate0: {engine['kind']} 엔진, 워커 {a.workers} × 슬롯 {a.envs_per_worker}, {a.device}, 목표 {a.target_records}건 / "
+    print(f"gate0: {engine['kind']} 엔진, 점수 {score_head}(죽음 {terminal[0]:g} / 승리 {terminal[1]:g}), 워커 {a.workers} × 슬롯 {a.envs_per_worker}, {a.device}, 목표 {a.target_records}건 / "
           f"국면 {a.max_roots}", flush=True)
 
     for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
@@ -635,7 +677,8 @@ def main(argv=None) -> int:
                 if p.is_alive():
                     p.terminate()
     summary = {**gate0_verdict(gains), **count, "emit_rate": len(gains) / max(1, count["roots_evaluated"]),
-               "elapsed_s": time.time() - t0, "config": meta}
+               "elapsed_s": time.time() - t0, "score_head": score_head, "death_score": terminal[0], "victory_score": terminal[1],
+               "config": meta}
     tmp = out / ".gate0_summary.json.tmp"
     tmp.write_text(json.dumps(summary, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     os.replace(tmp, out / "gate0_summary.json")

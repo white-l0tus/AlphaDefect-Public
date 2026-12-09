@@ -6,6 +6,7 @@ import math
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -86,9 +87,81 @@ def test_target_rooms():
     assert not g0.is_target_room("Monster", 0, rooms) and not g0.is_target_room(None, 0, rooms)
 
 
+# ---------------------------------------------------------------- 점수 척도
+
+def _frame(**kw):
+    return SimpleNamespace(**{"stuck": False, "done": False, "victory": False, "num_actions": 3, "hp": 20, "max_hp": 80, **kw})
+
+
+DEATHS = (_frame(done=True), _frame(stuck=True), _frame(num_actions=0), _frame(done=True, victory=True, stuck=True))
+
+
+def test_resolve_score_head():
+    assert g0.resolve_score_head("auto", True, True) == "surv_win"
+    assert g0.resolve_score_head("auto", False, True) == "v_pub"
+    assert g0.resolve_score_head("v_pub", True, True) == "v_pub"
+    assert g0.resolve_score_head("auto", False, False) == g0.resolve_score_head("v_pub", True, False) == "hp_ratio"
+    with pytest.raises(SystemExit, match="survival_head"):
+        g0.resolve_score_head("surv_win", False, True)
+    assert g0.parse_args(["--ckpt", "c", "--out", "o"]).score_head == "auto"
+
+
+def test_surv_win_scale():
+    terminal = g0.terminal_scores("surv_win", {"victory_reward": 2.0, "act3_boss2_reward": 2.0})
+    assert terminal == (0.0, 1.0)
+    assert all(g0.terminal_score(o, "surv_win", terminal) == 0.0 for o in DEATHS)
+    assert g0.terminal_score(_frame(done=True, victory=True), "surv_win", terminal) == 1.0
+    assert g0.terminal_score(_frame(), "surv_win", terminal) is None
+    logits = np.zeros((5, 4 + 64), np.float32)
+    logits[:, :3] = 50.0                        # 다른 마일스톤은 읽지 않는다
+    logits[:, g0.SURV_WIN_INDEX] = [-1e4, -2.0, 0.0, 3.0, 1e4]
+    p = g0.surv_win_prob(logits)
+    assert p.dtype == np.float32 and ((p >= 0.0) & (p <= 1.0)).all() and (np.diff(p) > 0).all()
+    assert p[1:4] == pytest.approx(1 / (1 + np.exp([2.0, 0.0, -3.0])))
+
+
+def test_v_pub_scale():
+    terminal = g0.terminal_scores("v_pub", {"victory_reward": 2.0, "act3_boss2_reward": 2.0})
+    assert terminal == (-1.0, 4.0) and g0.terminal_scores("v_pub", {}) == (-1.0, 1.0)
+    assert all(g0.terminal_score(o, "v_pub", terminal) == -1.0 for o in DEATHS)
+    assert g0.terminal_score(_frame(done=True, victory=True), "v_pub", terminal) == 4.0
+    assert g0.terminal_score(_frame(), "v_pub", terminal) is None
+    assert g0.terminal_score(_frame(done=True), "v_pub", terminal) < -0.5        # 음수 V_pub 생존이 죽음보다 위
+
+
+def test_rollout_step_cap_scores_as_death():
+    o = _frame(in_combat=True, combats_won=0, decision=DecisionKind.COMBAT)
+    for head in ("surv_win", "v_pub"):
+        cfg = {"score_head": head, "terminal": g0.terminal_scores(head, {}), "max_combat_steps": 1}
+        gen = g0.rollout(o, 0, 1, cfg)
+        next(gen)
+        with pytest.raises(StopIteration) as stop:
+            gen.send(o)
+        assert stop.value.value[0] == cfg["terminal"][0]
+
+
+@pytest.mark.parametrize("cuda_graph", [False, True])
+def test_surv_win_policy_reads_final_clear_logit(monkeypatch, cuda_graph):
+    """surv_win 정책은 --cuda-graph여도 BucketNet 없이 일반 전방의 surv[:, 3]을 값으로 낸다."""
+    pytest.importorskip("torch")
+    from sts2eval.policy import PolicyRunner
+    surv = np.full((2, 68), 9.0, np.float32)
+    surv[:, 3] = [0.0, -2.0]
+
+    class Fake:
+        def forward(self, obs, kinds, want=()):
+            assert want == ("surv",)
+            return SimpleNamespace(logits=np.zeros((2, 3)), value=np.array([7.0, -7.0]), extras={"surv": surv})
+
+    monkeypatch.setattr(PolicyRunner, "from_checkpoint", classmethod(lambda cls, *a, **k: Fake()))
+    policy = g0.make_policy({"threads": 1, "ckpt": "c", "weights": "auto", "device": "cuda:0", "precision": "fp32_strict",
+                             "cuda_graph": cuda_graph, "score_head": "surv_win"})
+    assert [v for _, v in policy([None, None])] == pytest.approx([0.5, 1 / (1 + math.exp(2.0))])
+
+
 # ---------------------------------------------------------------- 감사 흐름(가짜 롤아웃)
 
-def _run_audit(monkeypatch, table, *, has_pub=True, thresholds=(0.04, 0.025, 2.2)):
+def _run_audit(monkeypatch, table, *, score_head="surv_win", thresholds=(0.04, 0.03, 2.2)):
     """table(action, seed) → (score, after_v)로 롤아웃을 바꿔 audit_root를 돌린다."""
     calls = []
 
@@ -100,7 +173,7 @@ def _run_audit(monkeypatch, table, *, has_pub=True, thresholds=(0.04, 0.025, 2.2
 
     monkeypatch.setattr(g0, "rollout", fake)
     seeds = g0.crn_seeds("EXITG00000000", 3, 6, 10, 32)
-    cfg = {"has_pub": has_pub, "thresholds": dict(zip(("gain_all_min", "gain_s2_min", "t_all_min"), thresholds))}
+    cfg = {"score_head": score_head, "thresholds": dict(zip(("gain_all_min", "gain_s2_min", "t_all_min"), thresholds))}
     gen = g0.audit_root(None, [5, 1, 2], seeds, cfg)
     with pytest.raises(StopIteration) as stop:
         next(gen)
@@ -124,7 +197,7 @@ def test_audit_root_filters(monkeypatch):
     gain = lambda dv: (lambda a, s: (0.5, 0.5) if a == 5 else (0.6, 0.5 + dv))
     res, ok, calls, _ = _run_audit(monkeypatch, gain(-0.1))
     assert not ok and res["stage2"] and len(calls) == 38              # dv_pub ≤ 0이면 holdout을 돌지 않는다
-    assert _run_audit(monkeypatch, gain(-0.1), has_pub=False)[1]      # 공개 가치 헤드가 없으면 dv_pub 조건 없음
+    assert _run_audit(monkeypatch, gain(-0.1), score_head="hp_ratio")[1]      # 망 값이 없으면 dv_pub 조건 없음
     s1 = set(g0.crn_seeds("EXITG00000000", 3, 6, 10, 32)[0])
     res, ok, _, _ = _run_audit(monkeypatch, lambda a, s: (0.5, 0.5) if a == 5 else (0.6 if s in s1 else 0.5, 0.6))
     assert not ok and res["gain_s2"] == 0.0                           # 1단계에서만 보인 이득
@@ -168,7 +241,8 @@ def _cfg(**kw):
     return {"reset": {"op": "reset", "mode": "run", "character": "FOOL", "ascension": 10, "snapshots": True,
                       "route_summary": True, "game_mode": "dread", "loop_cut": True, "stall_turns": 8},
             "rooms": frozenset({"Monster"}), "k_top": 3, "m": (2, 2, 3), "max_p_greedy": 0.99,
-            "thresholds": {"gain_all_min": 0.04, "gain_s2_min": 0.025, "t_all_min": 2.2}, "has_pub": True,
+            "thresholds": {"gain_all_min": 0.04, "gain_s2_min": 0.03, "t_all_min": 2.2}, "score_head": "surv_win",
+            "terminal": (0.0, 1.0),
             "max_combat_steps": 400, "max_run_steps": 40, **kw}
 
 
@@ -249,9 +323,12 @@ def test_cli_with_dread_checkpoint(tmp_path):
     s = json.loads((out / "gate0_summary.json").read_text())
     assert s["roots_evaluated"] == 4 and s["engine_errors"] == 0 and s["verdict"] == "NO-GO"
     assert s["config"]["game_mode"] == "dread" and math.isfinite(s["root_level_z"])
+    assert (s["score_head"], s["death_score"], s["victory_score"]) == ("surv_win", 0.0, 1.0)      # auto + 생존 헤드
     records = [json.loads(x) for x in (out / "records.jsonl").read_text().splitlines()]
     assert len(records) == s["n_records"]
     for r in records:
         assert not set(r["seeds_stage1"]) & set(r["seeds_stage2"] + r["seeds_holdout"])
         assert not set(r["seeds_stage2"]) & set(r["seeds_holdout"])
         assert r["a_best"] != r["a0"] and r["reset"]["game_mode"] == "dread"
+        scores = [x for k in ("scores_stage1", "scores_stage2", "scores_holdout") for v in r[k].values() for x in v]
+        assert all(0.0 <= x <= 1.0 for x in [*scores, r["root_value"]])
