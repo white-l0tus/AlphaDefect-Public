@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from test_v4_a1_arch import A1, bare_frame, rich_combat_frame, deck_only_frame, net_of, batch
-from sts2rl.actor_cg import CUDAGraphActorRunner
+from sts2rl.actor_cg import CUDAGraphActorRunner, StaticBatch
 from sts2rl.model import load_state
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "experiments/advisor"))
@@ -52,6 +52,30 @@ def test_parity(device, v4, serving):
         assert stage.inputs["actor_content"].data_ptr() == folded_ptr
     assert runner.fallbacks == 1 and net.content_proj.weight.data_ptr() == ptr
     print(f"{device} v4={v4} serving={serving} max_abs={worst:.3g}")
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA 장치 필요"))])
+def test_static_batch_reuses_host_buffers(monkeypatch, device):
+    first = batch([rich_combat_frame(), bare_frame()], [1, 1], xmem=True)
+    second = batch([deck_only_frame()], [1], xmem=True)
+    stage = StaticBatch(first, (4, 32, 40, 128, 8), torch.device(device))
+    ptrs = {dtype: host.data_ptr() for dtype, host in stage.host.items()}
+    assert ptrs and ptrs.keys() == stage.storage.keys()
+    for dtype, host in stage.host.items():
+        assert host.is_pinned() if device == "cuda" else host is stage.storage[dtype]
+
+    def unused(*args, **kwargs):
+        pytest.fail("copy()에서 torch.empty_like 호출")
+    monkeypatch.setattr(torch, "empty_like", unused)
+    snapshots = []
+    for b in (first, second, first):
+        stage.copy(b)
+        assert {dtype: host.data_ptr() for dtype, host in stage.host.items()} == ptrs
+        snapshots.append({dtype: buf.cpu().clone() for dtype, buf in stage.storage.items()})
+    # 재사용한 버퍼에 직전 배치의 값이 남지 않는다.
+    for dtype, expected in snapshots[0].items():
+        torch.testing.assert_close(snapshots[2][dtype], expected, rtol=0, atol=0, equal_nan=True)
 
 
 @pytest.mark.parametrize("v4", [False, True])

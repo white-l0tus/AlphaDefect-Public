@@ -43,9 +43,15 @@ class StaticBatch:
                 shape = (n, *val.shape[1:])
             self.fields[val.dtype].append((key, shape, fill.get(key, 0)))
         self.storage = {}
+        # 고정 메모리 할당(cudaHostAlloc)은 비싸므로 dtype별 호스트 버퍼를 한 번만 만든다.
+        self.host = {}
+        self.copy_done = None
         for dtype, fields in self.fields.items():
             buf = torch.empty(sum(prod(shape) for _, shape, _ in fields), device=device, dtype=dtype)
             self.storage[dtype] = buf
+            self.host[dtype] = torch.empty_like(buf, device="cpu", pin_memory=True) if buf.is_cuda else buf
+            if buf.is_cuda and self.copy_done is None:
+                self.copy_done = torch.cuda.Event()
             self.inputs.update(self.views(buf, fields))
         self.graph = None
 
@@ -60,9 +66,11 @@ class StaticBatch:
     def copy(self, batch):
         _, _, W, S, M = self.bucket
         n = len(batch["tok_ints"])
+        if self.copy_done is not None:  # 이전 비동기 전송이 호스트 버퍼를 다 읽은 뒤에 덮어쓴다.
+            self.copy_done.synchronize()
         for dtype, fields in self.fields.items():
             buf = self.storage[dtype]
-            host = torch.empty_like(buf, device="cpu", pin_memory=True) if buf.is_cuda else buf
+            host = self.host[dtype]
             for (key, dst), (_, _, fill) in zip(self.views(host, fields), fields):
                 dst.fill_(fill)
                 src = batch[key]
@@ -77,6 +85,8 @@ class StaticBatch:
                 dst[tuple(slice(dim) for dim in src.shape)].copy_(src)
             if buf.is_cuda:
                 buf.copy_(host, non_blocking=True)
+        if self.copy_done is not None:
+            self.copy_done.record(torch.cuda.current_stream(self.device))
 
 
 class CUDAGraphActorRunner:
