@@ -1,0 +1,19 @@
+# 습관 개입 스위프(tools/habit_sweep.py)의 표준 모드 기준 명세. name·seeds·hooks·keep_actions·tripwire는 도구가 덮어쓴다.
+#
+#   python tools/habit_sweep.py --ckpt keep/v5800_ema.pt --out runs/habit/std_v5800_A --game-mode standard --stage A
+#
+# 표준 모드의 기준선 인계철선은 체크포인트 사이드카(.val1000.json)에서 자동으로 켜진다(그림자 통과). 개입 암은 영향 시드만 돌아 승률이 달라지므로
+# 도구가 [tripwire] margin = 1.0으로 무력화한다.
+
+name      = "habit_base_standard"
+backend   = "rust-envd"
+seeds     = ["PLACEHOLDER"]
+ascension = 10
+game_mode = "standard"
+arms      = ["greedy"]
+weights   = "state"
+precision = "fp32_strict"
+profile   = "quiet-cpu"
+device    = "cpu"
+envs      = 4
+workers   = 6
