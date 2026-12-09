@@ -80,7 +80,7 @@ class Trajectory:
         self.obs, self.actions, self.logp, self.values, self.rewards = [], [], [], [], []
         self.logp_mu = []   # 每一步实际出手的概率（含强制探索，explore_logmu）的对数；logp 为策略自己的概率，只用来算 KL
         self.temp = []      # 每一步采样温度（combat_temperature；局外始终 1.0，全为 1.0 时队列不附键）
-        self.pmax = []      # 제안 5 0단계 계측(config.stage0_telemetry): 매 스텝 max_a softmax(원 로짓)(T=1, 행동 무관). 꺼져 있으면 비어 있고 큐에 키가 붙지 않는다
+        self.pmax = []      # 제안 5 0단계 계측(config.stage0_telemetry) 또는 K 암(config.confident_keep < 1): 매 스텝 max_a softmax(원 로짓)(T=1, 행동 무관). 꺼져 있으면 비어 있고 큐에 키가 붙지 않는다
         self.forced = []    # 每一步是否被强制探索改过（explore_probs）：这些步是离策略的，学习端特殊处理
         self.nv = []        # 运气校正（config.luck_cv）：这一步之后“平均运气下”的下一步价值 V̄，没算的为 nan；学习端算 δ 时代替真实下一步的价值
         self.det = []       # 每一步是不是照部署方式确定性出手的（search_collect_rooms 的战斗：不犹豫取最大、犹豫时搜索；学习端不进策略梯度）
@@ -763,7 +763,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
                         gm = torch.tensor([trajs[i].mode == MODE_RUN and is_macro(o) for i, o in zip(ids, obs)], device=logits.device)
                         acts = torch.where(gm, logits.argmax(-1), acts)
                     logp = dist.log_prob(acts)
-                    pmax_np = policy_pmax(logits) if getattr(cfg, "stage0_telemetry", False) else None
+                    pmax_np = policy_pmax(logits) if (getattr(cfg, "stage0_telemetry", False) or getattr(cfg, "confident_keep", 1.0) < 1.0) else None
                 acts, logp, values = acts.cpu().numpy(), logp.cpu().numpy(), values.cpu().numpy()
                 if cvo:
                     j = 0

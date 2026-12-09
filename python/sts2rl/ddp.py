@@ -318,6 +318,7 @@ class BatchCounts(NamedTuple):
     map_rows: torch.Tensor
     aux: torch.Tensor
     rows: torch.Tensor
+    vw: torch.Tensor        # 제안 5 K 암(ipw_all): 이 미니배치 전역 ppo_vw(역확률 가중) 합. 꺼져 있으면 행 수와 같다(가중 1)
 
     def anchor(self, scope):
         if scope == "macro":
@@ -342,6 +343,7 @@ def batch_counts(b, device):
             b["aux_m"].sum() if "aux_m" in b else weight.new_zeros(()),
             # L1-b：new_tensor(Python 数) 要从主机拷一次（等显卡），torch.full 只发一个填充内核，值相同
             torch.full((), float(len(weight)), dtype=weight.dtype, device=weight.device),
+            b["ppo_vw"].sum() if "ppo_vw" in b else torch.full((), float(len(weight)), dtype=weight.dtype, device=weight.device),
         )
     )
     dist.all_reduce(counts)
@@ -349,7 +351,7 @@ def batch_counts(b, device):
 
 
 def host_count_columns(data, per_step):
-    """L1-e（2026-12-07）：batch_counts 的前五项（ppo_w、ppo_klw、局外、地图、aux_m 之和）按步的 [N, 5] 列，主机上按小批的全局下标求和，
+    """L1-e（2026-12-07）：batch_counts 的前五项（ppo_w、ppo_klw、局外、地图、aux_m 之和）加 vw（ppo_vw 之和，K 암，缺省全 1）按步的 [N, 6] 列，主机上按小批的全局下标求和，
     省掉小批开头的一次 all_reduce。只在这几列都是整数值时用（0/1 权重：macro_pi_coef = 1.0 等）：整数之和（小于 2^24）在 fp32 里
     与原来按分片求和再 all_reduce 的结果逐位相同；有非整数值（求和次序会影响舍入）时返回 None，照原来在显卡上算。"""
     from .features import _pad_header, macro_rows
@@ -357,7 +359,8 @@ def host_count_columns(data, per_step):
     header = _pad_header(data.header)
     n = len(header)
     cols = [per_step["ppo_w"], per_step["ppo_klw"], macro_rows(header, data.modes()),
-            header[:, 1] == int(DecisionKind.MAP), per_step["aux_m"] if "aux_m" in per_step else np.zeros(n, np.float32)]
+            header[:, 1] == int(DecisionKind.MAP), per_step["aux_m"] if "aux_m" in per_step else np.zeros(n, np.float32),
+            per_step["ppo_vw"] if "ppo_vw" in per_step else np.ones(n, np.float32)]
     out = np.empty((n, len(cols)), np.float64)
     for j, c in enumerate(cols):
         c = np.asarray(c)
@@ -372,8 +375,10 @@ def host_count_columns(data, per_step):
 def host_batch_counts(cols, global_idx):
     """host_count_columns 的列按这一小批的全局下标求和，加上行数：[6] float32（numpy），顺序同 BatchCounts。"""
     out = np.empty(len(BatchCounts._fields), np.float32)
-    out[:5] = cols[global_idx].sum(0)
+    sums = cols[global_idx].sum(0)
+    out[:5] = sums[:5]
     out[5] = len(global_idx)
+    out[6] = sums[5]
     return out
 
 

@@ -563,7 +563,7 @@ def check_collectives(rank, ws, pipe):
             return dict(ppo_w=ids.float() / 2, ppo_klw=ids % 2, macro=ids % 3 == 0,
                         decision=torch.full_like(ids, int(DecisionKind.MAP)), aux_m=ids > 1)
         counts = ddp.batch_counts(fields(part) if len(part) else None, torch.device("cpu"))
-        expected = (rows.sum() / 2, (rows % 2).sum(), (rows % 3 == 0).sum(), size, (rows > 1).sum(), size)
+        expected = (rows.sum() / 2, (rows % 2).sum(), (rows % 3 == 0).sum(), size, (rows > 1).sum(), size, size)     # 마지막은 vw(ppo_vw 없으면 행 수)
         assert tuple(t.item() for t in counts) == expected
 
     learner = Learner()

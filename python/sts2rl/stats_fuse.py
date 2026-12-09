@@ -83,8 +83,9 @@ def pub_stats_step(
     bad: torch.Tensor,
     pub_ce: torch.Tensor | None = None,
     v_pub_hl: torch.Tensor | None = None,
+    w: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """공개 가치 헤드 통계 합산 벡터(길이 3 또는 5), bad > 0이면 0."""
+    """공개 가치 헤드 통계 합산 벡터(길이 3 또는 5), bad > 0이면 0. w(제안 5 K 암 ipw)가 있으면 끝에 가중 합 두 칸(Σw·(public − R)², Σw)을 덧붙인다."""
     n_el = torch.full((), float(public.numel()), dtype=public.dtype, device=public.device)
     if v_pub_hl is not None and pub_ce is not None:
         sums = torch.stack((
@@ -100,6 +101,8 @@ def pub_stats_step(
             (public - v).abs().sum(),
             n_el,
         ))
+    if w is not None:
+        sums = torch.cat((sums, torch.stack(((w * (public - R).square()).sum(), w.sum()))))
     return torch.where(bad > 0, 0.0, sums)
 
 
