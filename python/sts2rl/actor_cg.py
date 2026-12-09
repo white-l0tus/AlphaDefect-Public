@@ -89,6 +89,7 @@ class CUDAGraphActorRunner:
         self.fallbacks = 0
         self.capture_s = 0.0
         self.folded = {}
+        self.pool = torch.cuda.graph_pool_handle() if self.device.type == "cuda" else None
 
     def forward(self, b):
         return self.net.forward_actor(b)
@@ -137,7 +138,7 @@ class CUDAGraphActorRunner:
                             self.forward(stage.inputs)
                         torch.cuda.current_stream().wait_stream(stream)
                         graph = torch.cuda.CUDAGraph()
-                        with torch.cuda.graph(graph, stream=stream):
+                        with torch.cuda.graph(graph, pool=self.pool, stream=stream):
                             stage.outputs = self.forward(stage.inputs)
                         stage.graph = graph
                         self.capture_s += perf_counter() - started
