@@ -195,6 +195,8 @@ class PolicyRunner:
         if bool(cfg.macro_attend) != contract.attend or bool(cfg.xmem_attn) != contract.xmem:
             raise ContractError(f"계약의 attend={contract.attend}·xmem={contract.xmem}가 망 구조"
                                 f"(macro_attend={cfg.macro_attend}, xmem_attn={cfg.xmem_attn})와 다르다")
+        if bool(getattr(cfg, "domain_calc", False)) != contract.domain_calc:
+            raise ContractError(f"계약의 domain_calc={contract.domain_calc}가 망 구조(domain_calc={cfg.domain_calc})와 다르다")
         if precision == Precision.BF16_TRUNK and contract.value_head != "v_pub":
             raise PrecisionError("bf16_trunk는 public_value_head 체크포인트에서만 허용한다(비공개 가치 헤드는 밖에서 fp32로 재계산할 수 없다)")
         self.net, self.contract, self.precision = net.eval(), contract, precision

@@ -11,7 +11,9 @@ from .features import N_POOLS
 BUCKETS = tuple((b, k, m, b * s, c) for b in (1, 4, 8, 16, 32, 64, 128)
                 for k, m, s, c in ((16, 32, 64, 16), (48, 96, 160, 32), (128, 192, 320, 64)))
 FRAME = set("pool_cnt has_cand draw_wsum decision mode macro".split())
-CAND = set("cand_ints cand_feats cand_step cand_slot cand_a cand_b cand_mult ca_dense_flat".split())
+CAND = set("cand_ints cand_feats cand_step cand_slot cand_a cand_b cand_mult ca_dense_flat cand_dc".split())
+# glob_dc(도메인 계산기)는 glob_tok 과 같은 행 수여야 해서(전역 기록에 index_add) FRAME 이 아니라 기본(기록 수 S) 버퍼에 둔다:
+# glob_tok 의 패딩 행은 S(더미 기록)를 가리키고 glob_dc 의 패딩 행은 0 이다
 
 
 class StaticBatch:

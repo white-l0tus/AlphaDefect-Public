@@ -1,7 +1,7 @@
 """평가 계약(설계서 §4.2): 체크포인트에서 유도하는 평가 조건의 단일 진실 원천.
 
 `EvalContract.from_checkpoint(blob)`이 체크포인트의 `config`·`obs_format`·`vocab_n`만 읽어 reset 옵션, 조립 옵션
-(`dedup`·`attend`·`xmem`), 가치 헤드, 한도를 정한다. 사람이 손으로 적는 값이 아니다.
+(`dedup`·`attend`·`xmem`·`domain_calc`), 가치 헤드, 한도를 정한다. 사람이 손으로 적는 값이 아니다.
 
 - 재정의는 `with_override(reason=..., **필드)`로만 한다. 사유 없는 변경 경로는 없다. `dataclasses.replace`로 필드를 바꾸면
   `__post_init__`이 체크포인트에서 유도한 원본(`_base`)과 대조해 예외를 낸다. 직접 생성도 막는다.
@@ -109,7 +109,9 @@ class ResetSpec:
 
 
 _FIELDS = ("character", "game_version", "obs_format", "route_summary", "loop_cut", "stall_turns", "auto_gold",
-           "dedup", "attend", "xmem", "value_head", "heads", "vocab_n", "limits")
+           "dedup", "attend", "xmem", "value_head", "heads", "vocab_n", "limits", "domain_calc")
+# 켜졌을 때만 as_dict·지문에 싣는 필드(꺼진 값 = 그 필드가 생기기 전 계약): 기존 체크포인트의 계약 지문이 그대로다
+_OPT_IN = {"domain_calc": False}
 
 
 def _cfg_get(cfg: dict, key: str):
@@ -147,6 +149,7 @@ class EvalContract:
     heads: frozenset                # 선택 출력: "v", "v_pub", "v_pub_hl", "surv", "aux"
     vocab_n: int
     limits: Limits
+    domain_calc: bool = False       # Proposal 3 도메인 계산기(조립에서 glob_dc·cand_dc). 망 구조(ModelConfig.domain_calc)에서 유도
     overrides: tuple = ()           # ((필드, 값, 사유), ...)
     _base: tuple = field(default=(), repr=False, compare=False)     # from_checkpoint가 유도한 원본 ((필드, 값), ...)
 
@@ -195,7 +198,8 @@ class EvalContract:
                     heads=frozenset(heads), vocab_n=int(blob.get("vocab_n") or VOCAB_N_LEGACY),
                     limits=Limits(run_steps=int(_cfg_get(cfg, "max_steps_run")), combat_steps=int(_cfg_get(cfg, "max_steps_combat")),
                                   fight_steps=None if steps_fight is None else int(steps_fight),
-                                  time_s=float(_cfg_get(cfg, "eval_time_cap"))))
+                                  time_s=float(_cfg_get(cfg, "eval_time_cap"))),
+                    domain_calc=bool(mc.domain_calc))
         return cls(**vals, _base=tuple(vals.items()))
 
     def with_override(self, *, reason: str, **fields) -> "EvalContract":
@@ -219,7 +223,7 @@ class EvalContract:
 
     def collate_kwargs(self) -> dict:
         """`features.collate_ragged`에 항상 명시 인자로 넘길 조립 옵션(I-2). 전역값(ATTEND·XMEM·DEDUP)과 무관해진다."""
-        return {"attend": self.attend, "dedup": self.dedup, "xmem": self.xmem}
+        return {"attend": self.attend, "dedup": self.dedup, "xmem": self.xmem, "domain_calc": self.domain_calc}
 
     def reset_request(self, spec: ResetSpec, caps: frozenset) -> dict:
         """reset 요청(`op` 제외)을 만드는 유일한 곳. 런 요청은 `evaluator.py`의 평가 요청과 같은 키를 쓴다."""
@@ -268,7 +272,7 @@ class EvalContract:
         return req
 
     def as_dict(self) -> dict:
-        d = {k: _jsonable(getattr(self, k)) for k in _FIELDS}
+        d = {k: _jsonable(getattr(self, k)) for k in _FIELDS if k not in _OPT_IN or getattr(self, k) != _OPT_IN[k]}
         d["overrides"] = [[k, repr(v), why] for k, v, why in self.overrides]
         return d
 

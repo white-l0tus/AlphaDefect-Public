@@ -36,6 +36,11 @@ BOSS_REF = 18
 XMEM = False
 MEM_ROLES, MEM_OWNERS, MEM_SUBS = 8, 12, 10     # model.XM_ROLES / XM_OWNERS / XM_SUBS
 
+# Proposal 3 도메인 계산기(model.ModelConfig.domain_calc, sts2rl/domain_calc.py): glob_dc [G, 32]·cand_dc [C, 8]을 공개 정보로 계산해 붙인다.
+# DOMAIN_CALC는 collate_ragged의 기본값(PolicyValueNet 생성 시 설정, 교사 생성 전후로 ckpt_io.build_teacher가 보존). False면 두 필드는 None이고
+# domain_calc 모듈을 부르지 않는다(기존 배치와 비트 단위로 같고 추가 비용 0).
+DOMAIN_CALC = False
+
 
 # 动作去重（Action Deduplication，TrainConfig.action_dedup / action_dedup_scope，默认关）：观测上完全分不出的候选（sts2rl.greedy.equivalence_classes，
 # 如手里四张一模一样的打击）只留下标最小的代表候选进候选打分，其余候选不进 cand_mlp、对数几率保持 −inf（概率 0），这样同一个动作只有一个
@@ -265,6 +270,9 @@ class Batch:
     mem_W: int | None = None
     mem_off: np.ndarray | None = None
     mem_dest: np.ndarray | None = None
+    # Proposal 3 도메인 계산기(domain_calc=True일 때만; 아니면 None): 전역 기록(glob_tok 순서)별 32열, 후보(cand_* 순서)별 8열
+    glob_dc: np.ndarray | None = None
+    cand_dc: np.ndarray | None = None
 
     def to(self, device):
         import torch
@@ -391,16 +399,18 @@ def _add_boss_refs(r: Ragged) -> Ragged:
 
 
 def collate_ragged(r: Ragged, attend: bool | None = None, dedup: str | None = None, *, dense_candidates: bool = True,
-                   xmem: bool | None = None) -> Batch:
+                   xmem: bool | None = None, domain_calc: bool | None = None) -> Batch:
     """全向量化的组批（无逐条 Python 循环）。attend：局外帧扩展注意力（决策记录 262），None 时用 ATTEND（建网时按配置设好）。
     dedup：动作去重模式（DEDUP_MODES），None 时用 DEDUP（各进程按配置设好）；"off" 时与原来逐位相同。
-    xmem：V4-A 메모리 토큰(mem_*)을 붙일지, None이면 XMEM. False면 mem_* 는 None(기존 배치와 동일)."""
+    xmem：V4-A 메모리 토큰(mem_*)을 붙일지, None이면 XMEM. False면 mem_* 는 None(기존 배치와 동일).
+    domain_calc：Proposal 3 도메인 계산기(glob_dc·cand_dc)를 붙일지, None이면 DOMAIN_CALC. False면 두 필드는 None(기존 배치와 동일)."""
     check_run_only(r)
     if r.header.shape[1] < HEADER_INTS:
         r = dataclasses.replace(r, header=_pad_header(r.header))
     attend = ATTEND if attend is None else attend
     dedup = DEDUP if dedup is None else dedup
     xmem = XMEM if xmem is None else xmem
+    domain_calc = DOMAIN_CALC if domain_calc is None else domain_calc
     # 去重在补 Boss 记录之前按原始记录算（补的记录在每步末尾、不挂在任何记录上，不影响等价类）
     keep = cand_mult = None
     if dedup != "off":
@@ -477,6 +487,10 @@ def collate_ragged(r: Ragged, attend: bool | None = None, dedup: str | None = No
     orc_n = np.bincount(step_t[orc], minlength=N)
     otf = r.tok_feats[orc]      # 原值（未压缩）：0 类别、1 先后、2 子类
     mem = _mem_meta(r, role, step_t, n_tok, N) if xmem else {}
+    if domain_calc:     # 补的 Boss 记录不是卡牌、不是全局记录，不影响计算；候选行按去重的 keep 取
+        from .domain_calc import compute as _dc_compute
+        glob_dc, cand_dc = _dc_compute(r, step_t, glob_tok)
+        mem["glob_dc"], mem["cand_dc"] = glob_dc, (cand_dc if keep is None else cand_dc[keep])
     return Batch(r.tok_ints.astype(np.int64), squash(r.tok_feats).astype(np.float32), pw, pw_dst, mv, mv_dst, pool_tok, pool_dst, pool_cnt,
                  core_idx, core_mask, ci_k.astype(np.int64), squash(cf_k).astype(np.float32), step_c, loc_c,
                  ref(1), ref(2), n_cand > 0, draw, step_t[draw], draw_w, draw_wsum,
