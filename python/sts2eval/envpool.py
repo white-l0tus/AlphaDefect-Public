@@ -256,7 +256,10 @@ class _Envd:
         if self.tactical_calc:      # 켰을 때만 요구한다: 옛 바이너리는 기동 단계에서 멈춘다. 꺼짐이면 요청이 예전과 같다
             expected["tactical_calc_ver"] = P.TAC_VER
         self.write({"op": "hello"})
-        self.write({"op": "configure", "envs": envs, "threads": 1, "config": {"expected": expected}})
+        cfg_req = {"op": "configure", "envs": envs, "threads": 1, "config": {"expected": expected}}
+        if self.tactical_calc:
+            cfg_req["defaults"] = {"tactical_calc": True}
+        self.write(cfg_req)
         self.p.stdin.flush()
         self.hello = json.loads(self.read())
         if json.loads(self.read()) != {}:
