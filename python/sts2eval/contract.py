@@ -59,7 +59,9 @@ class Cap:
 
 CAPS_CSHARP = frozenset({Cap.RUN, Cap.COMBAT, Cap.ANY_CHARACTER, Cap.OBS_FORMAT, Cap.ROUTE_SUMMARY, Cap.LOOP_CUT, Cap.STALL_TURNS,
                          Cap.SNAPSHOTS, Cap.AUTO_GOLD_OFF, Cap.REPLAY, Cap.BRANCH, Cap.FIRST, Cap.DREAD})
-CAPS_RUST_ENVD = frozenset({Cap.RUN, Cap.COMBAT, Cap.character("FOOL"), Cap.ROUTE_SUMMARY, Cap.LOOP_CUT, Cap.STALL_TURNS, Cap.SNAPSHOTS})
+# DREAD: fool-envd가 reset의 game_mode="dread"를 받는다(feat/dread-py의 Rust 수집기와 같다). 능력표는 계약·명세 지문에 들어가지 않는다
+CAPS_RUST_ENVD = frozenset({Cap.RUN, Cap.COMBAT, Cap.character("FOOL"), Cap.ROUTE_SUMMARY, Cap.LOOP_CUT, Cap.STALL_TURNS, Cap.SNAPSHOTS,
+                            Cap.DREAD})
 
 
 @dataclass(frozen=True)
