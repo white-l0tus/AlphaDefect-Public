@@ -625,6 +625,9 @@ class TrainConfig:
     combat_temperature: float = 1.0
     combat_temp_ramp: int = 0
     combat_temp_from: int | None = None
+    # 제안 5 0단계(읽기 전용 계측): True면 액터가 스텝마다 pmax = max_a softmax(원 로짓)를 기록하고(난수·행동 불변),
+    # prep가 pmax 분포·가치 분산비·OOC 유형 분산분해·막별 OOC EV를 log.jsonl["stage0"]에 남긴다. 손실·그래디언트·어드밴티지는 비트 동일. False면 기존과 동일
+    stage0_telemetry: bool = False
     # 액터 행동 가중치 선택: "y"(기본, 현재 온라인 파라미터 state) | "sf_x"(ema_state / Schedule-Free 평균점 x)
     acting_weights: str = "y"
 
@@ -636,7 +639,7 @@ class TrainConfig:
         for f in dataclasses.fields(TrainConfig):
             if f.name == "model":
                 continue
-            arg_type = int if f.name in ("lr_decay_until", "combat_temp_from") else _parse_bool if f.name in ("action_dedup", "async_prep", "async_prep_proc", "actor_bf16", "actor_compile", "actor_cudagraph", "actor_fast", "learner_compile") else type(getattr(cfg, f.name))
+            arg_type = int if f.name in ("lr_decay_until", "combat_temp_from") else _parse_bool if f.name in ("action_dedup", "async_prep", "async_prep_proc", "actor_bf16", "actor_compile", "actor_cudagraph", "actor_fast", "learner_compile", "stage0_telemetry") else type(getattr(cfg, f.name))
             p.add_argument("--" + f.name.replace("_", "-"), type=arg_type, default=None)
         for f in dataclasses.fields(ModelConfig):
             arg_type = (_parse_bool if f.name in ("public_value_head", "pub_val_stop_grad", "public_value_hl") or isinstance(getattr(cfg.model, f.name), bool)

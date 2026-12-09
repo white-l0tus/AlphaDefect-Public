@@ -1076,6 +1076,8 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                                   "n_tolist": (sync.n_tolist - n_tolist0) if distributed else 0}
             rec["parent_profile"] = {**{k: round(v, 4) for k, v in parent_prof.items()}, "gc2_n": _GC2[0] - gc2_seen[0], "gc2_s": round(_GC2[1] - gc2_seen[1], 4)}
             gc2_seen = list(_GC2)
+            if B.stage0 is not None:      # 제안 5 0단계 계측(config.stage0_telemetry): 읽기 전용, 학습 수치 불변
+                rec["stage0"] = B.stage0
             if flush_cards:
                 card_acc = {"cards": [], "ancient": []}
             log.write(json.dumps(rec, ensure_ascii=False) + "\n"); log.flush()
@@ -1085,7 +1087,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                 "learner_device": cfg.learner_device, "actor_device": cfg.actor_device, "model": cfg.to_dict()["model"]}, ensure_ascii=False), encoding="utf-8")
             if version % cfg.log_every == 0:
                 print(" ".join(f"{k}={v}" for k, v in rec.items() if k not in ("run_floors", "run_choices", "run_deaths", "run_bosses", "phi_fresh", "run_ancient", "run_cards", "run_fresh_kind",
-                                                                            "explore_td", "explore_runs", "lag_split", "rank_lag", "cur", "macro_eff", "macro_diag", "boss_deck", "health")), flush=True)
+                                                                            "explore_td", "explore_runs", "lag_split", "rank_lag", "cur", "macro_eff", "macro_diag", "boss_deck", "health", "stage0")), flush=True)
             save_t0 = time.perf_counter()
             parent_prof = {"record_prev": save_t0 - record_t0}
             if version % cfg.save_every == 0:

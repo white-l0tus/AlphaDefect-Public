@@ -179,6 +179,8 @@ class PreparedBatch:
     # 组批进程（async_prep_proc）才填：主进程不再拿得到整份轨迹，局外入训统计与远程步数在组批进程里算好送回；None 时主线程照原样自己算
     intake: dict | None = None
     remote_used: int | None = None
+    # 제안 5 0단계 계측(config.stage0_telemetry): log.jsonl["stage0"]에 그대로 들어가는 작은 dict. 꺼져 있으면 None. 학습 수치와 무관
+    stage0: dict | None = None
 
     def release(self) -> None:
         """组批进程（async_prep_proc）送来的批：解除 /dev/shm 共享内存块的名字并关闭映射。同步、线程组批的批没有共享内存，什么也不做。
@@ -436,6 +438,12 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
     vals_all = np.concatenate([t["values"] for t in trajs]).astype(np.float64)
     health_ev = {"combat": explained_variance(vals_all[fresh & ~macro], ret[fresh & ~macro].astype(np.float64)),
                  "macro": explained_variance(vals_all[fresh & macro & ~legacy], ret[fresh & macro & ~legacy].astype(np.float64))}
+    stage0 = None
+    if getattr(cfg, "stage0_telemetry", False):      # 제안 5 0단계: 읽기 전용 계측(입력 배열·난수 불변)
+        from .stage0 import concat_pmax, stage0_stats
+        stage0 = stage0_stats(pmax=concat_pmax(trajs), fresh=fresh, macro=macro, forced=forced, det=det, legacy=legacy, use=use,
+                              adv=adv, adv_n=adv_n, ret=ret, values=vals_all, w_pi=w_pi, old_logp=old_logp, dec=dec, multi=multi,
+                              act=data.header[:, 6])
     if profile is not None:
         profile.update(cuts=cuts_done-prep_start, step_gae=step_gae_done-cuts_done,
                        macro_gae_center=gae_done-step_gae_done, ragged_wait=joined-gae_done,
@@ -448,7 +456,7 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
         phi_fresh=phi_fresh, new_wp=new_wp, new_surv=new_surv, group_c=st.group_c, n_macro_pending=len(st.macro_pending), n_group_pending=len(st.group_pending),
         luck=luck, fight_end=fight_end, data=data, actions=actions, old_logp=old_logp, beh_logp=beh_logp, adv=adv, ret=ret, macro=macro,
         fresh=fresh, forced=forced, legacy=legacy, det=det, use=use, adv_n=adv_n, w_pi=w_pi, det_used=det_used, N=N, dec=dec, multi=multi,
-        macro_eff=macro_eff, per_step=per_step, health_ev=health_ev, t_collect=t_collect, t_prep=t_prep)
+        macro_eff=macro_eff, per_step=per_step, health_ev=health_ev, t_collect=t_collect, t_prep=t_prep, stage0=stage0)
 
 
 class PrepPipeline:
