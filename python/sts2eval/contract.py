@@ -1,7 +1,7 @@
 """평가 계약(설계서 §4.2): 체크포인트에서 유도하는 평가 조건의 단일 진실 원천.
 
 `EvalContract.from_checkpoint(blob)`이 체크포인트의 `config`·`obs_format`·`vocab_n`만 읽어 reset 옵션, 조립 옵션
-(`dedup`·`attend`·`xmem`), 가치 헤드, 한도를 정한다. 사람이 손으로 적는 값이 아니다.
+(`dedup`·`attend`·`xmem`·`domain_calc`·`tactical_calc`·`tc_zero`), 가치 헤드, 한도를 정한다. 사람이 손으로 적는 값이 아니다.
 
 - 재정의는 `with_override(reason=..., **필드)`로만 한다. 사유 없는 변경 경로는 없다. `dataclasses.replace`로 필드를 바꾸면
   `__post_init__`이 체크포인트에서 유도한 원본(`_base`)과 대조해 예외를 낸다. 직접 생성도 막는다.
@@ -51,6 +51,7 @@ class Cap:
     BRANCH = "branch"
     FIRST = "first"
     DREAD = "dread"                         # game_mode="dread"
+    TACTICAL_CALC = "tactical_calc"         # reset의 tactical_calc=true: Rust 전술 확장 블록(설계서 3.3절). Rust 백엔드만 광고한다(CAPS_CSHARP에 없음)
 
     @staticmethod
     def character(name: str) -> str:
@@ -59,7 +60,9 @@ class Cap:
 
 CAPS_CSHARP = frozenset({Cap.RUN, Cap.COMBAT, Cap.ANY_CHARACTER, Cap.OBS_FORMAT, Cap.ROUTE_SUMMARY, Cap.LOOP_CUT, Cap.STALL_TURNS,
                          Cap.SNAPSHOTS, Cap.AUTO_GOLD_OFF, Cap.REPLAY, Cap.BRANCH, Cap.FIRST, Cap.DREAD})
-CAPS_RUST_ENVD = frozenset({Cap.RUN, Cap.COMBAT, Cap.character("FOOL"), Cap.ROUTE_SUMMARY, Cap.LOOP_CUT, Cap.STALL_TURNS, Cap.SNAPSHOTS})
+# DREAD: fool-envd가 reset의 game_mode="dread"를 받는다(feat/dread-py의 Rust 수집기와 같다). 능력표는 계약·명세 지문에 들어가지 않는다
+CAPS_RUST_ENVD = frozenset({Cap.RUN, Cap.COMBAT, Cap.character("FOOL"), Cap.ROUTE_SUMMARY, Cap.LOOP_CUT, Cap.STALL_TURNS, Cap.SNAPSHOTS,
+                            Cap.DREAD, Cap.TACTICAL_CALC})
 
 
 @dataclass(frozen=True)
@@ -109,7 +112,10 @@ class ResetSpec:
 
 
 _FIELDS = ("character", "game_version", "obs_format", "route_summary", "loop_cut", "stall_turns", "auto_gold",
-           "dedup", "attend", "xmem", "value_head", "heads", "vocab_n", "limits")
+           "dedup", "attend", "xmem", "value_head", "heads", "vocab_n", "limits", "domain_calc", "tactical_calc", "tc_zero")
+# 켜졌을 때만 as_dict·지문에 싣는 필드(꺼진 값 = 그 필드가 생기기 전 계약): 기존 체크포인트의 계약 지문이 그대로다
+# tactical_calc: 망 구조(ModelConfig.tactical_calc, 0 꺼짐·1 스키마 v1)에서 유도. tc_zero: 입력 절제 블록 이름 튜플(tactical_calc.BLOCKS; 평가 전용 재정의)
+_OPT_IN = {"domain_calc": False, "tactical_calc": 0, "tc_zero": ()}
 
 
 def _cfg_get(cfg: dict, key: str):
@@ -147,6 +153,9 @@ class EvalContract:
     heads: frozenset                # 선택 출력: "v", "v_pub", "v_pub_hl", "surv", "aux"
     vocab_n: int
     limits: Limits
+    domain_calc: bool = False       # Proposal 3 도메인 계산기(조립에서 glob_dc·cand_dc). 망 구조(ModelConfig.domain_calc)에서 유도
+    tactical_calc: int = 0          # Rust 전술 계산기(Rust가 내는 확장 블록 glob_tc·cand_tc). 망 구조(ModelConfig.tactical_calc)에서 유도. 켜면 Cap.TACTICAL_CALC 필요
+    tc_zero: tuple = ()             # 전술 블록 입력 절제(설계서 6.4절): 0으로 가릴 블록 이름들. 체크포인트에서 유도하지 않고 with_override 로만 바꾼다
     overrides: tuple = ()           # ((필드, 값, 사유), ...)
     _base: tuple = field(default=(), repr=False, compare=False)     # from_checkpoint가 유도한 원본 ((필드, 값), ...)
 
@@ -195,7 +204,8 @@ class EvalContract:
                     heads=frozenset(heads), vocab_n=int(blob.get("vocab_n") or VOCAB_N_LEGACY),
                     limits=Limits(run_steps=int(_cfg_get(cfg, "max_steps_run")), combat_steps=int(_cfg_get(cfg, "max_steps_combat")),
                                   fight_steps=None if steps_fight is None else int(steps_fight),
-                                  time_s=float(_cfg_get(cfg, "eval_time_cap"))))
+                                  time_s=float(_cfg_get(cfg, "eval_time_cap"))),
+                    domain_calc=bool(mc.domain_calc), tactical_calc=int(mc.tactical_calc), tc_zero=())
         return cls(**vals, _base=tuple(vals.items()))
 
     def with_override(self, *, reason: str, **fields) -> "EvalContract":
@@ -214,12 +224,25 @@ class EvalContract:
             raise ContractError(f"value_head {fields['value_head']!r}가 이 체크포인트의 헤드 {sorted(self.heads)}에 없다")
         if "limits" in fields and not isinstance(fields["limits"], Limits):
             raise ContractError("limits는 Limits여야 한다")
+        if "tc_zero" in fields:
+            from sts2rl.tactical_calc import check_blocks
+            try:
+                fields["tc_zero"] = check_blocks(fields["tc_zero"])
+            except ValueError as exc:
+                raise ContractError(str(exc)) from None
+            if fields["tc_zero"] and not self.tactical_calc:
+                raise ContractError("tc_zero 는 tactical_calc 체크포인트에서만 의미가 있다")
         ov = self.overrides + tuple((k, fields[k], reason) for k in sorted(fields))
         return dataclasses.replace(self, **fields, overrides=ov)
 
     def collate_kwargs(self) -> dict:
         """`features.collate_ragged`에 항상 명시 인자로 넘길 조립 옵션(I-2). 전역값(ATTEND·XMEM·DEDUP)과 무관해진다."""
-        return {"attend": self.attend, "dedup": self.dedup, "xmem": self.xmem}
+        kw = {"attend": self.attend, "dedup": self.dedup, "xmem": self.xmem, "domain_calc": self.domain_calc}
+        if self.tactical_calc:      # 꺼져 있으면 키 자체가 없다(기존 계약의 collate_kwargs 가 그대로)
+            kw["tactical_calc"] = True
+            if self.tc_zero:
+                kw["tc_zero"] = tuple(self.tc_zero)
+        return kw
 
     def reset_request(self, spec: ResetSpec, caps: frozenset) -> dict:
         """reset 요청(`op` 제외)을 만드는 유일한 곳. 런 요청은 `evaluator.py`의 평가 요청과 같은 키를 쓴다."""
@@ -230,6 +253,8 @@ class EvalContract:
             if cap not in caps:
                 raise CapabilityError(f"계약·과제가 {why}을(를) 요구하는데 백엔드 능력에 {cap!r}가 없다")
         cuts = {}
+        if self.tactical_calc:
+            need(Cap.TACTICAL_CALC, "tactical_calc")
         if self.loop_cut:
             need(Cap.LOOP_CUT, "loop_cut"); cuts["loop_cut"] = True
         if self.stall_turns > 0:
@@ -255,6 +280,8 @@ class EvalContract:
             if spec.snapshots:
                 need(Cap.SNAPSHOTS, "snapshots"); req["snapshots"] = True
         req.update(cuts)
+        if self.tactical_calc:
+            req["tactical_calc"] = True
         if spec.game_mode != "standard":
             need(Cap.DREAD, f"game_mode={spec.game_mode}"); req["game_mode"] = spec.game_mode
         if spec.replay:
@@ -268,7 +295,7 @@ class EvalContract:
         return req
 
     def as_dict(self) -> dict:
-        d = {k: _jsonable(getattr(self, k)) for k in _FIELDS}
+        d = {k: _jsonable(getattr(self, k)) for k in _FIELDS if k not in _OPT_IN or getattr(self, k) != _OPT_IN[k]}
         d["overrides"] = [[k, repr(v), why] for k, v, why in self.overrides]
         return d
 

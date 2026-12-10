@@ -625,6 +625,13 @@ class TrainConfig:
     combat_temperature: float = 1.0
     combat_temp_ramp: int = 0
     combat_temp_from: int | None = None
+    # 제안 5 0단계(읽기 전용 계측): True면 액터가 스텝마다 pmax = max_a softmax(원 로짓)를 기록하고(난수·행동 불변),
+    # prep가 pmax 분포·가치 분산비·OOC 유형 분산분해·막별 OOC EV를 log.jsonl["stage0"]에 남긴다. 손실·그래디언트·어드밴티지는 비트 동일. False면 기존과 동일
+    stage0_telemetry: bool = False
+    # Rust 전술 계산기(model.tactical_calc) 학습 시 프레임 단위 블록 드롭 확률(설계서 3.7절): 수집 쪽(RustCollector)에서 프레임마다 이 확률로 tac 블록 전체
+    # (valid 포함)를 0으로 만든다. 액터 추론과 저장되는 궤적이 같은 0 블록을 보므로 PPO 비율은 정확히 온폴리시다. 실게임에서 Rust 재구성이 실패해 0 블록이 올 때의
+    # 분포 이탈 대비 + 0-마스킹 절제가 분포 안 입력이 되게 한다. 0이면 끔(기본; Arm T 는 0.05). tactical_calc 가 꺼져 있으면 의미 없음
+    tac_drop_p: float = 0.0
     # 액터 행동 가중치 선택: "y"(기본, 현재 온라인 파라미터 state) | "sf_x"(ema_state / Schedule-Free 평균점 x)
     acting_weights: str = "y"
 
@@ -636,7 +643,7 @@ class TrainConfig:
         for f in dataclasses.fields(TrainConfig):
             if f.name == "model":
                 continue
-            arg_type = int if f.name in ("lr_decay_until", "combat_temp_from") else _parse_bool if f.name in ("action_dedup", "async_prep", "async_prep_proc", "actor_bf16", "actor_compile", "actor_cudagraph", "actor_fast", "learner_compile") else type(getattr(cfg, f.name))
+            arg_type = int if f.name in ("lr_decay_until", "combat_temp_from") else _parse_bool if f.name in ("action_dedup", "async_prep", "async_prep_proc", "actor_bf16", "actor_compile", "actor_cudagraph", "actor_fast", "learner_compile", "stage0_telemetry") else type(getattr(cfg, f.name))
             p.add_argument("--" + f.name.replace("_", "-"), type=arg_type, default=None)
         for f in dataclasses.fields(ModelConfig):
             arg_type = (_parse_bool if f.name in ("public_value_head", "pub_val_stop_grad", "public_value_hl") or isinstance(getattr(cfg.model, f.name), bool)
@@ -679,6 +686,16 @@ class TrainConfig:
                 p.error("--hard-case-frac > 0 requires --env-backend rust")
             if any(float(x) > 0 for x in cfg.run_start_probs[1:]):
                 p.error("--hard-case-frac > 0 cannot be combined with non-default --run-start-probs")
+        if cfg.model.tactical_calc not in (0, 1):
+            p.error("--model-tactical-calc must be 0 or 1")
+        if cfg.model.tactical_calc and cfg.env_backend != "rust":
+            p.error("--model-tactical-calc requires --env-backend rust (only fool-envd emits the tactical block)")
+        if cfg.model.tactical_calc and cfg.eval_runs > 0:
+            p.error("--model-tactical-calc 1 requires --eval-runs 0 (the in-training evaluator uses the C# engine, which emits no tactical block; evaluate with sts2eval on the rust backend)")
+        if not 0.0 <= cfg.tac_drop_p < 1.0:
+            p.error("--tac-drop-p must be in [0.0, 1.0)")
+        if cfg.tac_drop_p > 0 and not cfg.model.tactical_calc:
+            p.error("--tac-drop-p > 0 requires --model-tactical-calc 1")
         if not (0.0 < cfg.combat_temperature <= 10.0):
             p.error("--combat-temperature must be in (0.0, 10.0]")
         if cfg.combat_temp_ramp < 0:

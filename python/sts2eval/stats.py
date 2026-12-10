@@ -42,6 +42,52 @@ def mcnemar_exact(b: int, c: int) -> float:
     return min(1.0, 2 * tail / 2 ** n)
 
 
+def mcnemar_z(b: int, c: int) -> float:
+    """McNemar z = (b − c) / sqrt(b + c). 불일치 쌍이 없으면 0.0(제안 6 설계서 4.2절)."""
+    n = b + c
+    return (b - c) / math.sqrt(n) if n else 0.0
+
+
+def mcnemar_one_sided(b: int, c: int, direction: int = 1) -> float:
+    """불일치 쌍 b(개입만 승), c(기준선만 승)의 단측 정확 이항 p값. direction > 0이면 H1: b > c, 아니면 H1: b < c."""
+    n = b + c
+    if n == 0:
+        return 1.0
+    k = b if direction > 0 else c            # 방향이 맞는 쪽의 수: P(X ≥ k), X ~ Bin(n, 1/2)
+    return min(1.0, sum(math.comb(n, i) for i in range(k, n + 1)) / 2 ** n)
+
+
+def bh_fdr(pvals: Sequence[float]) -> list[float]:
+    """Benjamini-Hochberg q값(입력 순서 그대로, 단조, 1로 잘림). 빈 입력은 빈 목록. NaN은 거부한다."""
+    p = [float(x) for x in pvals]
+    m = len(p)
+    if any(math.isnan(x) for x in p):
+        raise ValueError("bh_fdr: NaN p값")
+    order = sorted(range(m), key=lambda i: p[i])
+    q = [0.0] * m
+    run = 1.0
+    for rank in range(m, 0, -1):             # 큰 p부터 누적 최솟값
+        i = order[rank - 1]
+        run = min(run, p[i] * m / rank)
+        q[i] = min(1.0, run)
+    return q
+
+
+def holm(pvals: Sequence[float]) -> list[float]:
+    """Holm-Bonferroni 보정 p값(입력 순서 그대로, 단조, 1로 잘림)."""
+    p = [float(x) for x in pvals]
+    m = len(p)
+    if any(math.isnan(x) for x in p):
+        raise ValueError("holm: NaN p값")
+    order = sorted(range(m), key=lambda i: p[i])
+    adj = [0.0] * m
+    run = 0.0
+    for rank, i in enumerate(order):
+        run = max(run, (m - rank) * p[i])
+        adj[i] = min(1.0, run)
+    return adj
+
+
 def paired_z(xa: Sequence[float], xb: Sequence[float]) -> dict:
     d = np.asarray(xa, np.float64) - np.asarray(xb, np.float64)
     n = len(d)

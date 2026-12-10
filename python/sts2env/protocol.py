@@ -71,6 +71,9 @@ HEADER_INTS_V15 = 26     # 版本 15 的头部长度（版本 16 加了 26、27�
 HEADER_INTS_V14 = 24     # 版本 14 的头部长度（版本 15 加了 24、25：本幕已打赢、还要打的 Boss 数）
 HEADER_INTS_V13 = 18     # 版本 13 及以前的头部长度；解析时补 0 到 HEADER_INTS
 TOK_INTS, TOK_FEATS, TOK_PRIV = 5, 30, 2
+# Gate 0-d/Track B 전술 계산기 확장 블록(설계서 3.2절): 프레임 바이트와 별개인 선택형 구획. 폭 (24, 16), 스키마 버전 1
+TAC_GLOB, TAC_CAND, TAC_VER = 24, 16, 1
+TAC_TAG = b"TAC1"
 TOK_FEATS_V28 = 22      # 版本 27、28 每条记录 22 个特征（版本 29 加了 22–29）
 TOK_FEATS_V26 = 20      # 版本 26 及以前每条记录 20 个特征（版本 27 加了 20、21：手牌的标黄、标红）
 
@@ -177,6 +180,15 @@ class Obs:
     cand_feats: np.ndarray        # float32[m, 4]
     labels: list[str] = field(default_factory=list)
     extra: dict | None = None     # 整局 reset 带 snapshots 时：选路线帧有 "snapshot"（玩家快照 JSON 文本），战斗开始帧有 "combat"
+    # 전술 계산기 확장 블록(reset 옵션 tactical_calc=true일 때만 Rust가 낸다; 아니면 None): 프레임 옆의 공개 정보 수치
+    tac_glob: np.ndarray | None = None      # float32[24]
+    tac_cand: np.ndarray | None = None      # float32[m, 16]
+
+    def __post_init__(self):
+        # 꺼진 설정(None)에서는 인스턴스 __dict__ 를 예전과 똑같이 둔다(클래스 기본값 None 으로 읽힌다): vars() 로 값을 해시하는 리팩터 게이트·직렬화가 바이트 단위로 같다
+        for k in ("tac_glob", "tac_cand"):
+            if self.__dict__.get(k, 0) is None:
+                del self.__dict__[k]
 
     @property
     def decision(self) -> DecisionKind: return DecisionKind(int(self.header[1]))
@@ -244,4 +256,18 @@ def parse(buf: bytes) -> Obs:
     if len(buf) >= off + 4:
         extra_len = int(np.frombuffer(buf, dtype=np.int32, count=1, offset=off)[0])
         extra = json.loads(buf[off + 4:off + 4 + extra_len].decode("utf-8"))
-    return Obs(a, tok_ints, tok_feats, tok_priv, cand_ints, cand_feats, labels, extra)
+    tac_glob = tac_cand = None
+    if isinstance(extra, dict) and "tac" in extra:      # 단일 프레임 경로(설계서 3.3절): extra["tac"] = {"ver": 1, "g": [24], "c": [[16] × m]}
+        tac_glob, tac_cand = parse_tac(extra["tac"], m)
+    return Obs(a, tok_ints, tok_feats, tok_priv, cand_ints, cand_feats, labels, extra, tac_glob, tac_cand)
+
+
+def parse_tac(tac: dict, m: int) -> tuple[np.ndarray, np.ndarray]:
+    """단일 프레임 extra 의 "tac" 객체 → (glob float32[24], cand float32[m, 16]). 버전·폭·행 수가 다르면 즉시 실패한다(조용히 0으로 채우지 않는다)."""
+    if not isinstance(tac, dict) or int(tac.get("ver", -1)) != TAC_VER:
+        raise ValueError(f"전술 확장 블록 tac_ver 불일치: 기대 {TAC_VER}, 받음 {tac.get('ver') if isinstance(tac, dict) else tac!r}")
+    g = np.asarray(tac["g"], np.float32)
+    c = np.asarray(tac["c"], np.float32).reshape(-1, TAC_CAND) if len(tac["c"]) else np.zeros((0, TAC_CAND), np.float32)
+    if g.shape != (TAC_GLOB,) or c.shape != (m, TAC_CAND):
+        raise ValueError(f"전술 확장 블록 폭·행 수 불일치: g {g.shape}(기대 ({TAC_GLOB},)), c {c.shape}(기대 ({m}, {TAC_CAND}))")
+    return g, c

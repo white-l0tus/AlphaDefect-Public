@@ -27,7 +27,7 @@ from typing import Sequence
 import numpy as np
 import torch
 
-from sts2env.protocol import DecisionKind, Obs, TokenKind
+from sts2env.protocol import TAC_CAND, TAC_GLOB, DecisionKind, Obs, TokenKind
 from sts2rl.features import Ragged, collate_ragged
 
 from .contract import ContractError, EvalContract, EpisodeKind
@@ -195,6 +195,10 @@ class PolicyRunner:
         if bool(cfg.macro_attend) != contract.attend or bool(cfg.xmem_attn) != contract.xmem:
             raise ContractError(f"계약의 attend={contract.attend}·xmem={contract.xmem}가 망 구조"
                                 f"(macro_attend={cfg.macro_attend}, xmem_attn={cfg.xmem_attn})와 다르다")
+        if int(getattr(cfg, "tactical_calc", 0)) != contract.tactical_calc:
+            raise ContractError(f"계약의 tactical_calc={contract.tactical_calc}가 망 구조(tactical_calc={getattr(cfg, 'tactical_calc', 0)})와 다르다")
+        if bool(getattr(cfg, "domain_calc", False)) != contract.domain_calc:
+            raise ContractError(f"계약의 domain_calc={contract.domain_calc}가 망 구조(domain_calc={cfg.domain_calc})와 다르다")
         if precision == Precision.BF16_TRUNK and contract.value_head != "v_pub":
             raise PrecisionError("bf16_trunk는 public_value_head 체크포인트에서만 허용한다(비공개 가치 헤드는 밖에서 fp32로 재계산할 수 없다)")
         self.net, self.contract, self.precision = net.eval(), contract, precision
@@ -231,6 +235,11 @@ class PolicyRunner:
             if (c.route_summary and k == EpisodeKind.RUN and int(o.header[1]) == DecisionKind.MAP
                     and not (o.tok_ints[:, 0] == TokenKind.ROUTE_SUMMARY).any()):
                 raise FrameError("지도 결정 프레임에 경로 요약(ROUTE_SUMMARY) 토큰이 없다: reset에 route_summary가 빠졌다(S4)")
+            if c.tactical_calc:     # 전술 확장 블록: 유무·폭·행 수를 본다(tac_ver 는 수집·소켓 계층이 이미 대조했다). 없으면 reset 에 tactical_calc 가 빠진 것이다
+                if o.tac_glob is None or o.tac_cand is None:
+                    raise FrameError("tactical_calc 계약인데 프레임에 전술 확장 블록(tac_glob·tac_cand)이 없다: reset 의 tactical_calc 또는 백엔드를 확인한다")
+                if o.tac_glob.shape != (TAC_GLOB,) or o.tac_cand.shape != (len(o.cand_ints), TAC_CAND):
+                    raise FrameError(f"전술 확장 블록 폭·행 수가 다르다: tac_glob {o.tac_glob.shape}, tac_cand {o.tac_cand.shape}(후보 {len(o.cand_ints)}개, 기대 폭 ({TAC_GLOB}, {TAC_CAND}))")
 
     def forward(self, frames: Sequence[Obs], kinds: Sequence[EpisodeKind], want: tuple = ()) -> PolicyOut:
         frames, kinds, want = list(frames), list(kinds), tuple(want)

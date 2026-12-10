@@ -1,4 +1,4 @@
-"""v3·v4 고정 버킷 추론과 ADINFER1 서버. 소켓 형식과 이벤트 루프는 Rust 배포본을 공유한다."""
+"""v3·v4 고정 버킷 추론과 ADINFER1/ADINFER2 서버. 소켓 형식과 이벤트 루프는 Rust 배포본을 공유한다(ADINFER2 = 전술 확장 블록, adinfer.py)."""
 import argparse
 import importlib.util
 import os
@@ -114,15 +114,24 @@ class BatchPolicy:
             header[:4] = (self.policy.contract.obs_format, int(p.DecisionKind.COMBAT), 1, 1)
             token = np.array([[p.TokenKind.GLOBAL, 0, 0, -1, 0]], np.int32)
             features = rng.normal(size=(1, p.TOK_FEATS)).astype(np.float32)
-            frames.append((header, token, features, None, np.array([[0, -1, -1, 0, 0]], np.int32),
-                           np.zeros((1, p.CAND_FEATS), np.float32)))
+            frame = (header, token, features, None, np.array([[0, -1, -1, 0, 0]], np.int32), np.zeros((1, p.CAND_FEATS), np.float32))
+            if self.policy.contract.tactical_calc:      # 영 블록(valid=0): 기동 표본은 블록 값을 요구하지 않는다
+                frame += (np.zeros(p.TAC_GLOB, np.float32), np.zeros((1, p.TAC_CAND), np.float32))
+            frames.append(frame)
         self.collect(self.submit(frames))
         if self.runner.bf16 and self.next_check <= self.batches:
             raise PrecisionError("기동 표본에 격자 검사용 유한·비영 공개 가치가 부족합니다")
 
     def submit(self, frames):
-        obs = [p.Obs(h, t, _pad(f, p.TOK_FEATS), priv if priv is not None else np.zeros((len(t), 2), np.float32),
-                     c, _pad(a, p.CAND_FEATS)) for h, t, f, priv, c, a in frames]
+        # 프레임 튜플: 6개(ADINFER1) 또는 8개(ADINFER2: 끝에 전역 블록 f32[24], 후보 블록 f32[C, 16]). 섞이면 오류
+        if len({len(fr) for fr in frames}) != 1 or len(frames[0]) not in (6, 8):
+            raise ValueError("프레임 튜플은 모두 6개(ADINFER1) 또는 모두 8개(ADINFER2) 요소여야 합니다")
+        obs = []
+        for fr in frames:
+            h, t, f, priv, c, a = fr[:6]
+            tac = {} if len(fr) == 6 else dict(tac_glob=np.asarray(fr[6], np.float32), tac_cand=np.asarray(fr[7], np.float32).reshape(-1, p.TAC_CAND))
+            obs.append(p.Obs(h, t, _pad(f, p.TOK_FEATS), priv if priv is not None else np.zeros((len(t), 2), np.float32),
+                             c, _pad(a, p.CAND_FEATS), **tac))
         self.policy._check_frames(obs, [EpisodeKind.RUN] * len(obs))
         ragged = Ragged.from_obs(obs, np.full(len(obs), int(EpisodeKind.RUN)))
         batch = collate_ragged(ragged, **self.policy.contract.collate_kwargs())
@@ -188,6 +197,7 @@ def serve(argv=None):
     parser.add_argument("--precision", choices=[p.value for p in Precision], default="fp32_strict")
     parser.add_argument("--value-mode", choices=VALUE_MODES, default="contract")
     parser.add_argument("--lcb-beta", type=float, default=0.25)
+    parser.add_argument("--tc-zero", default="", help="전술 블록 입력 절제(쉼표 구분 블록 이름, tactical_calc.BLOCKS). 평가 전용")
     parser.add_argument("--max-batch", type=int, default=128)
     parser.add_argument("--deadline-ms", type=float, default=2)
     parser.add_argument("--inflight", type=int, default=2)
@@ -203,6 +213,8 @@ def serve(argv=None):
     if torch.device(args.device).type == "cuda":
         torch.cuda.set_device(torch.device(args.device).index or 0)
     policy = PolicyRunner.from_checkpoint(args.ckpt, weights=args.weights, device=args.device, precision=args.precision)
+    if args.tc_zero:
+        policy.contract = policy.contract.with_override(reason="tc 입력 절제(--tc-zero)", tc_zero=tuple(x for x in args.tc_zero.split(",") if x))
     server = BatchPolicy(policy, value_mode=args.value_mode, lcb_beta=args.lcb_beta)
     server.warmup()
     args.dtype = args.precision

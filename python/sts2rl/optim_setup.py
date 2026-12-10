@@ -2,7 +2,7 @@
 
 두 가지를 분리해서 표로 둔다.
 
-- **그룹 배열**(layout, `LAYOUT` + `SWITCH_GROUPS`/`SWITCH_SELECT` + `PUB_HL`): 주 옵티마이저(`opt`, `opt_sf`) 파라미터 그룹의
+- **그룹 배열**(layout, `LAYOUT` + `SWITCH_GROUPS`/`SWITCH_SELECT` + `PUB_HL` + `DC_GROUP`): 주 옵티마이저(`opt`, `opt_sf`) 파라미터 그룹의
   이름·순서·그룹 안 파라미터 순서. 체크포인트 형식 그 자체다(불변식 I-2). Adam 상태는 위치 번호로 저장되므로 한 칸도 바꾸지 않는다.
 - **소유**(stepper, `STEPPER_RULES`): 그 파라미터의 스텝을 누가 밟는가. 규칙에 걸리지 않으면 Muon 자격이 있을 때 MUON, 아니면 MAIN.
   새 헤드를 어디에도 등록하지 않고 넣으면 "이중 소유"가 아니라 "주 옵티마이저 단독 소유"가 된다.
@@ -71,6 +71,10 @@ def switch_groups_of(model_cfg: dict) -> list[str]:
     groups = [n for n, k in SWITCH_GROUPS if model_cfg.get(k)]
     if all(model_cfg.get(k) for k in ("public_value_head", "value_hl", "public_value_hl")):
         groups.append("pub_hl")
+    if model_cfg.get("domain_calc"):    # Proposal 3 도메인 계산기: pub_hl 뒤 맨 끝(DC_GROUP). SWITCH_GROUPS 에 넣으면 pub_hl 앞이 되어 재개 정렬이 막힌다
+        groups.append("dc")
+    if model_cfg.get("tactical_calc"):  # Rust 전술 계산기: dc 뒤 맨 끝(TC_GROUP). 이후에 추가하는 그룹도 항상 이 뒤여야 한다(재개 정렬 align_opt_groups)
+        groups.append("tc")
     return groups
 
 
@@ -137,7 +141,7 @@ STEPPER_RULES = (
 # LEGACY_DUAL 의 phi_mlp 줄을 지운다(설계서 4.5절, 5.4절 W3-E).
 
 # Muon 이 모양 조건을 만족해도 Adam 에 남기는 Linear 모듈 경로(muon.select 의 제외 조건). STEPPER_RULES 의 접두사도 제외된다(muon_deny).
-MUON_DENY_PREFIX = ("ca_", "value_pub.", "value_pub_hl.")
+MUON_DENY_PREFIX = ("ca_", "value_pub.", "value_pub_hl.", "dc.", "tc.")       # dc.·tc.: 계산기의 0 초기화 사영(Adam 꼬리 그룹 "dc", "tc"; 폭 24·16 은 Muon 하한 64 미만이라 지금은 안 걸리지만 폭을 늘리는 날 조용한 소유권 이동을 막는다)
 MUON_DENY_SUFFIX = ("_v29",)
 
 # 알려진 이중 소유(B-2): (접두사, 추가 소유자, 그 옵티마이저가 만들어지는 조건(cfg, rank)). 계획의 소유자는 MAIN·MUON 그대로이고
@@ -216,6 +220,11 @@ SWITCH_SELECT = {
 }
 # 공개 가치 HL 헤드: 망에 value_pub_hl 이 있을 때 맨 끝 그룹. switch_groups_of 의 pub_hl 조건과 같은지는 시작 단언이 본다.
 PUB_HL = ("pub_hl", (_mods("value_pub_hl"),))
+# Proposal 3 도메인 계산기(model.domain_calc): pub_hl 뒤 맨 끝 그룹. 꺼진 검사점(v5200_full.pt·v7000_full.pt 등)에서 켜고 재개하면
+# align_opt_groups 가 기존 그룹·상태를 그대로 두고 이 그룹만 새로 붙인다(SWITCH_GROUPS 안에 두면 pub_hl 보다 앞이라 SystemExit).
+DC_GROUP = ("dc", (_prefix("dc."),))
+# Rust 전술 계산기(model.tactical_calc): dc 뒤 맨 끝 그룹. dc 앞이나 SWITCH_GROUPS 안, 또는 dc 그룹 안에 파라미터를 끼우면 v8000_dc_full.pt 재개가 막힌다(설계서 3.5절)
+TC_GROUP = ("tc", (_prefix("tc."),))
 # 따로 클립하는 그룹(own_clip, guarded_step 의 own) 순서: (원천 종류, 이름, 켜는 조건, 비어 있어도 두는가). 하나라도 켜지면 목록, 아니면 None.
 OWN_CLIP = (
     ("group", "hl", lambda cfg: cfg.head_own_clip, False),
@@ -353,6 +362,10 @@ def plan_ownership(net, cfg, rank: int = 0) -> OwnershipPlan:
             take(name, SWITCH_SELECT[name], False)
     if hasattr(net, "value_pub_hl"):
         take(PUB_HL[0], PUB_HL[1], False)
+    if getattr(mc, "domain_calc", False):
+        take(DC_GROUP[0], DC_GROUP[1], False)
+    if getattr(mc, "tactical_calc", 0):
+        take(TC_GROUP[0], TC_GROUP[1], False)
     switch_layout = tuple(g for g, _ in groups[n_fixed:])
     grouped: dict[str, str] = {}
     for g, ns in groups:

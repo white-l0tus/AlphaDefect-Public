@@ -1,0 +1,18 @@
+# 습관 개입 스위프(tools/habit_sweep.py)의 공포 모드 기준 명세. name·seeds·hooks·keep_actions·tripwire는 도구가 덮어쓴다.
+#
+#   python tools/habit_sweep.py --ckpt keep/v7800_dc_ema.pt --out runs/habit/dread_v7800_A --game-mode dread --stage A
+#
+# 계약(route_summary·한도·보조 헤드)은 체크포인트에서 유도한다(재정의 없음). 근접 동점 뒤집힘을 줄이려고 fp32_strict만 쓴다(bf16_trunk 금지).
+
+name      = "habit_base_dread"
+backend   = "rust-envd"
+seeds     = ["PLACEHOLDER"]
+ascension = 10
+game_mode = "dread"
+arms      = ["greedy"]
+weights   = "state"                 # v<버전>_ema.pt(state = sf_x 또는 EMA) 전용
+precision = "fp32_strict"
+profile   = "quiet-cpu"
+device    = "cpu"
+envs      = 4
+workers   = 6

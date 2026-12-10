@@ -18,7 +18,7 @@ import torch
 
 from sts2env.protocol import TokenKind, Zone
 from sts2eval.__main__ import Unit, resolve_expect
-from sts2eval.contract import (CAPS_CSHARP, CAPS_RUST_ENVD, CapabilityError, ContractError, EpisodeKind, EvalContract,
+from sts2eval.contract import (CAPS_CSHARP, CAPS_RUST_ENVD, Cap, CapabilityError, ContractError, EpisodeKind, EvalContract,
                                ResetSpec)
 from sts2eval.spec import SpecError, load_spec, parse_spec
 from sts2rl import actor as A
@@ -186,8 +186,9 @@ def test_reset_request_game_mode():
     assert dread == {**std, "game_mode": "dread"} and "game_mode" not in std
     combat = c.reset_request(ResetSpec(EpisodeKind.COMBAT, combat_spec={"act": 1}, game_mode="dread"), CAPS_CSHARP)
     assert combat["game_mode"] == "dread"
+    assert c.reset_request(ResetSpec(EpisodeKind.RUN, "S", game_mode="dread"), CAPS_RUST_ENVD) == dread       # rust-envd도 공포 모드를 지원한다
     with pytest.raises(CapabilityError):
-        c.reset_request(ResetSpec(EpisodeKind.RUN, "S", game_mode="dread"), CAPS_RUST_ENVD)
+        c.reset_request(ResetSpec(EpisodeKind.RUN, "S", game_mode="dread"), CAPS_CSHARP - {Cap.DREAD})
     with pytest.raises(ContractError):
         ResetSpec(EpisodeKind.RUN, "S", game_mode="hard")
     with pytest.raises(ContractError):

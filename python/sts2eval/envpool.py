@@ -74,6 +74,7 @@ class FrameGuard:
     def __init__(self, contract: "EvalContract", priv_frames: int = 100):
         self.obs_format = int(contract.obs_format)
         self.route_summary = bool(contract.route_summary)
+        self.tactical_calc = int(getattr(contract, "tactical_calc", 0))
         self._priv_left = int(priv_frames)
 
     def check(self, obs: P.Obs, kind: Any) -> None:
@@ -90,6 +91,9 @@ class FrameGuard:
         if (int(kind) == RUN and self.route_summary and d == int(P.DecisionKind.MAP) and not done and obs.num_actions > 0
                 and not bool((obs.tok_ints[:, 0] == int(P.TokenKind.ROUTE_SUMMARY)).any())):
             raise FrameGuardError("경로 요약 토큰이 없는 지도 결정 프레임: reset에 route_summary가 빠졌다(S4)")
+        if self.tactical_calc and (obs.tac_glob is None or obs.tac_cand is None or obs.tac_glob.shape != (P.TAC_GLOB,)
+                                   or obs.tac_cand.shape != (len(obs.cand_ints), P.TAC_CAND)):
+            raise FrameGuardError("tactical_calc 계약인데 프레임의 전술 확장 블록이 없거나 폭·행 수가 다르다")
         if self._priv_left > 0:
             self._priv_left -= 1
             if obs.tok_priv.any() or np.isin(obs.tok_ints[:, 0], PRIV_KINDS).any():
@@ -179,7 +183,7 @@ class CsEnvPool(_PoolBase):
         self._vec.close()
 
 
-def _decode_envd(body: bytes, expected: set[int]) -> list[tuple[int, P.Obs | EngineError]]:
+def _decode_envd(body: bytes, expected: set[int], tactical_calc: bool = False) -> list[tuple[int, P.Obs | EngineError]]:
     """`fool-envd` poll 응답(`server.rs` `poll`) 해독. `rust_collector.decode_batch`와 같은 형식이지만 슬롯 오류를
     배치 전체 예외가 아니라 그 슬롯의 `EngineError`로 돌려준다(C# 풀과 같은 의미: 오류 난 런만 끝난다)."""
     off = 0
@@ -214,7 +218,16 @@ def _decode_envd(body: bytes, expected: set[int]) -> list[tuple[int, P.Obs | Eng
     ti, tf, tp = take("<i4", nt, P.TOK_INTS), take("<f4", nt, P.TOK_FEATS_V28), take("<f4", nt, P.TOK_PRIV)
     ci, cf = take("<i4", nc, P.CAND_INTS), take("<f4", nc, P.CAND_FEATS_V28)
     extras, errors = records(), records()
-    if take("<u4", 1)[0] or off != len(body):
+    n_ext = int(take("<u4", 1)[0])
+    tac_g = tac_c = None
+    if tactical_calc:       # 전술 확장 구획(설계서 3.3절): 켠 계약은 반드시 1개, 끈 계약은 0개(예전 본문과 바이트 동일)
+        if n_ext != 1:
+            raise EngineError(f"fool-envd 확장 구획 {n_ext}개: 전술 블록이 없다(옛 바이너리?)")
+        from sts2env.rust_collector import read_tac_section
+        tac_g, tac_c, off = read_tac_section(body, off, n, nc)
+    elif n_ext:
+        raise EngineError("fool-envd 배치 끝 파손")
+    if off != len(body):
         raise EngineError("fool-envd 배치 끝 파손")
     tf = np.pad(tf, ((0, 0), (0, P.TOK_FEATS - tf.shape[1])))
     cf = np.pad(cf, ((0, 0), (0, P.CAND_FEATS - cf.shape[1])))
@@ -225,21 +238,28 @@ def _decode_envd(body: bytes, expected: set[int]) -> list[tuple[int, P.Obs | Eng
             continue
         t, c = slice(tok[k], tok[k + 1]), slice(cand[k], cand[k + 1])
         out.append((i, P.Obs(headers[k].copy(), ti[t].copy(), tf[t].copy(), tp[t].copy(), ci[c].copy(), cf[c].copy(),
-                             extra=json.loads(extras[i]) if i in extras else None)))
+                             extra=json.loads(extras[i]) if i in extras else None,
+                             tac_glob=None if tac_g is None else tac_g[k].copy(), tac_cand=None if tac_c is None else tac_c[c].copy())))
     return out
 
 
 class _Envd:
     """`fool-envd` 프로세스 하나(프로세스당 환경 여러 개, 스레드 1)."""
 
-    def __init__(self, binary: str, envs: int, game_version: str, log: Any):
+    def __init__(self, binary: str, envs: int, game_version: str, log: Any, tactical_calc: bool = False):
         self.p = subprocess.Popen([binary, "multi"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0)
+        self.tactical_calc = bool(tactical_calc)
         self.queue: dict[int, dict] = {}        # 아직 쓰지 않은 요청(로컬 슬롯 → 요청)
         self.inflight: set[int] = set()         # poll을 써 놓고 응답을 기다리는 로컬 슬롯
         self.seq = [0] * envs
         expected = {"protocol": 2, "format": RUST_FORMAT, "game_version": game_version}
+        if self.tactical_calc:      # 켰을 때만 요구한다: 옛 바이너리는 기동 단계에서 멈춘다. 꺼짐이면 요청이 예전과 같다
+            expected["tactical_calc_ver"] = P.TAC_VER
         self.write({"op": "hello"})
-        self.write({"op": "configure", "envs": envs, "threads": 1, "config": {"expected": expected}})
+        cfg_req = {"op": "configure", "envs": envs, "threads": 1, "config": {"expected": expected}}
+        if self.tactical_calc:
+            cfg_req["defaults"] = {"tactical_calc": True}
+        self.write(cfg_req)
         self.p.stdin.flush()
         self.hello = json.loads(self.read())
         if json.loads(self.read()) != {}:
@@ -302,7 +322,7 @@ class RustEnvPool(_PoolBase):
     def _spawn(self, k: int) -> _Envd:
         # 엔진 악수는 이 작업 공간의 게임 버전(engine/game_version.txt, rust_collector와 같다)을 기대한다.
         # contract.game_version은 체크포인트가 학습된 카탈로그 버전(기록용)이라 이전 버전 체크포인트에서 어긋난다
-        return _Envd(self.binary, min(self.per, self.n - k * self.per), GAME_VERSION, self._log)
+        return _Envd(self.binary, min(self.per, self.n - k * self.per), GAME_VERSION, self._log, bool(getattr(self.contract, "tactical_calc", 0)))
 
     def __len__(self) -> int:
         return self.n
@@ -339,7 +359,7 @@ class RustEnvPool(_PoolBase):
         for k in ready:
             pr, base = self._procs[k], k * self.per
             try:
-                got = _decode_envd(pr.read(), pr.inflight)
+                got = _decode_envd(pr.read(), pr.inflight, pr.tactical_calc)
             except EngineError as e:          # 프로세스 단위 실패: 재시작하고 그 프로세스의 런을 모두 끝낸다
                 out += self._restart(k, {}, "fool-envd 오류: " + str(e)[:300])
                 continue

@@ -71,7 +71,7 @@ class Trajectory:
                  "wp_last", "wp_shaped", "wp_rows", "wp_deck", "wp_up", "wp_key",
                  "pg_last", "pg_shaped", "bv_last", "bv_shaped", "pq_v", "pq_entry", "tape", "cx_key", "probe", "gid", "sig", "ms_full",
                  "co_real", "cb_first", "co_pred", "seg_fill", "det", "srch_ctx", "srch_b3", "fight0", "nv",
-                 "is_hard_case", "hc_fell_back", "hc_entry", "hc_mismatch", "temp")
+                 "is_hard_case", "hc_fell_back", "hc_entry", "hc_mismatch", "temp", "pmax")
 
     def __init__(self, mode: int, version: int, spec: dict):
         self.mode, self.version, self.spec = mode, version, spec
@@ -80,6 +80,7 @@ class Trajectory:
         self.obs, self.actions, self.logp, self.values, self.rewards = [], [], [], [], []
         self.logp_mu = []   # 每一步实际出手的概率（含强制探索，explore_logmu）的对数；logp 为策略自己的概率，只用来算 KL
         self.temp = []      # 每一步采样温度（combat_temperature；局外始终 1.0，全为 1.0 时队列不附键）
+        self.pmax = []      # 제안 5 0단계 계측(config.stage0_telemetry): 매 스텝 max_a softmax(원 로짓)(T=1, 행동 무관). 꺼져 있으면 비어 있고 큐에 키가 붙지 않는다
         self.forced = []    # 每一步是否被强制探索改过（explore_probs）：这些步是离策略的，学习端特殊处理
         self.nv = []        # 运气校正（config.luck_cv）：这一步之后“平均运气下”的下一步价值 V̄，没算的为 nan；学习端算 δ 时代替真实下一步的价值
         self.det = []       # 每一步是不是照部署方式确定性出手的（search_collect_rooms 的战斗：不犹豫取最大、犹豫时搜索；学习端不进策略梯度）
@@ -217,6 +218,12 @@ def infer_autocast(cfg, device: torch.device):
 
 
 _BF16_DEVICES = ("cuda",)       # actor_bf16 生效的设备（测试里加上 "cpu" 在 CPU 上对照 bf16 路径）
+
+
+def policy_pmax(logits: torch.Tensor) -> np.ndarray:
+    """제안 5 0단계: 행마다 max_a softmax(logits)[a] (float32, 행 수). logits는 온도 적용 전의 원 로짓(중복 행동·패딩은 이미 -inf 마스크).
+    뽑힌 행동·강제 탐색·온도와 무관하고 난수를 쓰지 않는다(표본화 이전·이후 어느 쪽에서 불러도 RNG 불변)."""
+    return torch.softmax(logits.float(), -1).max(-1).values.cpu().numpy().astype(np.float32)
 
 
 def infer_phi(net, batch: dict, cfg, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -756,6 +763,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
                         gm = torch.tensor([trajs[i].mode == MODE_RUN and is_macro(o) for i, o in zip(ids, obs)], device=logits.device)
                         acts = torch.where(gm, logits.argmax(-1), acts)
                     logp = dist.log_prob(acts)
+                    pmax_np = policy_pmax(logits) if getattr(cfg, "stage0_telemetry", False) else None
                 acts, logp, values = acts.cpu().numpy(), logp.cpu().numpy(), values.cpu().numpy()
                 if cvo:
                     j = 0
@@ -954,6 +962,8 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
                         t.stage2 = len(t.obs)
                     t.obs.append(o); t.actions.append(a); t.logp.append(float(logp[k])); t.logp_mu.append(float(logp_mu[k])); t.values.append(float(values[k])); t.rewards.append(0.0); t.vers.append(version); t.nv.append(float("nan"))
                     t.temp.append(float(row_temp_np[k]) if row_temp_np is not None else 1.0)
+                    if pmax_np is not None:
+                        t.pmax.append(float(pmax_np[k]))
                     if getattr(t, "pq_entry", None) is not None:
                         t.pq_entry["v"] = float(values[k]); t.pq_entry = None
                     t.forced.append(bool(forced[k])); t.anc.append(bool(anc_step[k])); t.det.append(bool(det[k]))
@@ -1101,6 +1111,7 @@ def _steps(t: Trajectory, boot: float, after=None) -> dict:
             "values": np.array(t.values[s:], np.float32), "rewards": np.array(t.rewards[s:], np.float32), "vers": np.array(t.vers[s:], np.int32),
             **({"nv": nv} if np.isfinite(nv := np.array(t.nv[s:], np.float32)).any() else {}),
             **({"temp": np.array(t.temp[s:], np.float32)} if any(x != 1.0 for x in t.temp[s:]) else {}),
+            **({"pmax": np.array(t.pmax[s:], np.float32)} if t.pmax and len(t.pmax) == len(t.obs) else {}),
             "len": len(t.obs) - s, "boot": float(boot), "dedup_mode": _DEDUP_MODE[0], "v_send": _cur_version[0], "t_send": time.time(), "gid": t.gid,
             "sig": np.array(t.sig[s:], np.int64), "grp": [t.spec["seed"], int(t.spec["grp"])] if t.spec.get("grp") else None,
             **({"value_probe": {"episode_id": t.probe["episode_id"], "root_id": t.probe["root_id"],

@@ -69,7 +69,20 @@ def load_resume_weights(net, blob):
         expected = set()
         if "pub_hl" not in switch_groups_of(old):
             expected = {"value_pub_hl." + key for key in net.value_pub_hl.state_dict()}
-        missing, unexpected = net.load_state_dict(blob["state"], strict=False)
+        state = blob["state"]
+        # Proposal 3 도메인 계산기: 끈 검사점(v5200_full.pt 등)을 켠 망에 실으면 0 초기화한 dc. 사영만 빠진다(출력 불변)
+        if hasattr(net, "dc") and not any(k.startswith("dc.") for k in state):
+            expected |= {"dc." + key for key in net.dc.state_dict()}
+        elif not hasattr(net, "dc") and any(k.startswith("dc.") for k in state):
+            state = {k: v for k, v in state.items() if not k.startswith("dc.")}
+            print("재개: 망에 도메인 계산기(domain_calc)가 없어 검사점의 dc. 층을 버린다", flush=True)
+        # Rust 전술 계산기: 같은 방식. 켠 망에 tc. 키가 없는 검사점(v8000_dc_full.pt 등)이면 0 초기화한 tc. 사영만 빠지고, 반대 경우(망에 없고 검사점에 있음)는 버린다
+        if hasattr(net, "tc") and not any(k.startswith("tc.") for k in state):
+            expected |= {"tc." + key for key in net.tc.state_dict()}
+        elif not hasattr(net, "tc") and any(k.startswith("tc.") for k in state):
+            state = {k: v for k, v in state.items() if not k.startswith("tc.")}
+            print("재개: 망에 전술 계산기(tactical_calc)가 없어 검사점의 tc. 층을 버린다", flush=True)
+        missing, unexpected = net.load_state_dict(state, strict=False)
         if set(missing) != expected or unexpected:
             raise RuntimeError(f"체크포인트 불일치: missing={missing}, unexpected={unexpected}")
     else:
@@ -101,11 +114,15 @@ def build_teacher(tb: dict, student_mcfg: ModelConfig, device) -> PolicyValueNet
                          "两者吃同一批数据，组批的局外注意力扩展只能有一种（决策记录 262）")
     if bool(t_mcfg.xmem_attn) and not bool(student_mcfg.xmem_attn):
         raise SystemExit("메모리 읽기(xmem_attn) 교사에 메모리 없는 학생은 지원하지 않는다: 두 망이 한 배치를 읽고 배치의 mem_* 는 학생 설정을 따른다")
-    saved, saved_x = _features.ATTEND, _features.XMEM
+    if bool(t_mcfg.domain_calc) and not bool(student_mcfg.domain_calc):
+        raise SystemExit("도메인 계산기(domain_calc) 교사에 계산기 없는 학생은 지원하지 않는다: 배치의 glob_dc·cand_dc 는 학생 설정을 따른다")
+    if bool(t_mcfg.tactical_calc) and not bool(student_mcfg.tactical_calc):
+        raise SystemExit("전술 계산기(tactical_calc) 교사에 계산기 없는 학생은 지원하지 않는다: 배치의 glob_tc·cand_tc 는 학생 설정(환경이 내는 블록)을 따른다")
+    saved, saved_x, saved_dc, saved_tc = _features.ATTEND, _features.XMEM, _features.DOMAIN_CALC, _features.TACTICAL_CALC
     try:
         teacher = PolicyValueNet(t_mcfg)
     finally:
-        _features.ATTEND, _features.XMEM = saved, saved_x
+        _features.ATTEND, _features.XMEM, _features.DOMAIN_CALC, _features.TACTICAL_CALC = saved, saved_x, saved_dc, saved_tc
     if teacher.cfg.macro_attend != student_mcfg.macro_attend:
         raise SystemExit(f"老师网络 macro_attend={teacher.cfg.macro_attend} 与学生 {student_mcfg.macro_attend} 不一致")
     ema = tb.get("ema") or tb.get("ema_state")

@@ -237,7 +237,7 @@ class Unit:
         try:
             self._restart = self._stack.enter_context(next(iter(self.rust.values())).inference_server(
                 ckpt, device=spec.device, precision=spec.precision, value_mode=rust.get("value_mode", "contract"),
-                weights=spec.weights))
+                weights=spec.weights, tc_zero=tuple(self.contract.tc_zero)))        # 전술 블록 입력 절제(명세 [override] tc_zero)는 서버가 적용한다
         except BaseException:
             self._stack.close()
             self.sink.close()
@@ -453,13 +453,13 @@ def reference_play(ckpt: str, spec: ExperimentSpec, contract, seeds) -> list[dic
                                                                         game_mode=spec.game_mode), CAPS_CSHARP), MODE_RUN, "run")
     lim = contract.limits
     caps = {k: v for k, v in (("run", lim.run_steps), ("fight", lim.fight_steps)) if v}
-    old = F.ATTEND, F.XMEM
-    F.ATTEND, F.XMEM = contract.attend, contract.xmem       # play는 조립 옵션을 전역값으로 읽는다
+    old = F.ATTEND, F.XMEM, F.DOMAIN_CALC, F.TACTICAL_CALC
+    F.ATTEND, F.XMEM, F.DOMAIN_CALC, F.TACTICAL_CALC = contract.attend, contract.xmem, contract.domain_calc, bool(contract.tactical_calc)       # play는 조립 옵션을 전역값으로 읽는다
     try:
         res = play(net, "cpu", next_task, spec.envs, threading.Event(), None, caps, None, policy={"dedup": contract.dedup},
                    time_cap=lim.time_s)
     finally:
-        F.ATTEND, F.XMEM = old
+        F.ATTEND, F.XMEM, F.DOMAIN_CALC, F.TACTICAL_CALC = old
     return [{"seed": r["tag"], "win": r["win"], "floor": r["floor"]} for r in res]
 
 

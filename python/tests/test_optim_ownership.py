@@ -53,9 +53,9 @@ SCALE = {k: tuple(v) if isinstance(v, list) else v for k, v in SCALE_MODEL.items
 @pytest.fixture(autouse=True)
 def _keep_feature_globals():
     """PolicyValueNet.__init__ 이 바꾸는 features 전역(ATTEND, XMEM)을 테스트마다 되돌린다."""
-    saved = (_features.ATTEND, _features.XMEM)
+    saved = (_features.ATTEND, _features.XMEM, _features.DOMAIN_CALC)
     yield
-    _features.ATTEND, _features.XMEM = saved
+    _features.ATTEND, _features.XMEM, _features.DOMAIN_CALC = saved
 
 
 def _mcfg(over: dict) -> ModelConfig:
@@ -156,6 +156,12 @@ def _reference(net, cfg, rank: int) -> dict:
     ns = {"net": net, "cfg": cfg, "torch": torch, "__builtins__": builtins}
     exec(_m3_code(), ns)
     muon_items = _baseline_select()(net) if cfg.optimizer == "muon" else []
+    if getattr(cfg.model, "domain_calc", False):
+        # 의도한 차이(Proposal 3, 2026-12-09): 기준선 main() 에는 dc. 층이 없어 주 그룹(나머지 전부)에 들어간다. 계획은 그것을
+        # pub_hl 뒤 맨 끝 그룹 "dc" 로 옮긴다(꺼진 검사점에서 켜고 재개할 때 align_opt_groups 가 기존 그룹을 그대로 두게). 나머지는 기준선 그대로
+        dc = [p for n, p in net.named_parameters() if n.startswith("dc.")]
+        ids = {id(p) for p in dc}
+        ns["groups"] = [[p for p in ns["groups"][0] if id(p) not in ids]] + list(ns["groups"][1:]) + [dc]
     return {"groups": ns["groups"], "own_clip": ns["own_clip"], "fh": ns["fh_params"], "ca": ns["ca_params"],
             "phi": ns["phi_params"] if cfg.phi_detach and rank == 0 else [],
             "muon": muon_items, "exclude": {id(p) for _, p, _ in muon_items} if cfg.optimizer == "muon" else None,
