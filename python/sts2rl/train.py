@@ -641,8 +641,8 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
             mb_needs = batch_needs(cfg.model, teacher.cfg if teacher_on else None)
             # L1-e：batch_counts 的计数在主机上按全局下标求和（各进程用同一份数据，判定一致：要么都走主机、要么都 all_reduce）
             host_cols = ddp.host_count_columns(data, per_step) if distributed else None
-            # L1-d：只训价值、搜索 KL（另一批也过 gain_gate）、梯度累积时不用主机判定，照原来读 flags
-            gain_any = (per_step.get("gain_any") if distributed and gain_gate is not None and not value_only and skl is None and acc_n == 1
+            # L1-d：只训价值、搜索 KL（另一批也过 gain_gate）时不用主机判定，照原来读 flags；梯度累积时按微批按位 OR 合并掩码
+            gain_any = (per_step.get("gain_any") if distributed and gain_gate is not None and not value_only and skl is None
                         else None)
             mb_host = {"gain": None}
             prof = {"fwd": 0.0, "loss_head": 0.0, "backward": 0.0, "sync": 0.0, "step": 0.0, "stats": 0.0}     # L2-c / P-1：小批各段的主机时间（只记录）
@@ -691,6 +691,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                         opt.zero_grad(set_to_none=True)
                         if fh_opt is not None:
                             fh_opt.zero_grad(set_to_none=True)
+                        mb_host["gain"] = 0 if gain_any is not None else None
                         g_size = min(acc_n, n_mb_ep - k_mb)
                     row_scale = sample_count = 1
                     if distributed:
@@ -701,7 +702,11 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                             counts = ddp.BatchCounts(*b.pop("_counts").unbind()) if b is not None else None
                         else:
                             counts = ddp.batch_counts(b, device)
-                        mb_host["gain"] = b.pop("_gain_mask", None) if b is not None else None
+                        if gain_any is not None:
+                            gm_mb = b.pop("_gain_mask", None) if b is not None else ddp.gain_rank_mask(gain_any, global_idx, world_size)
+                            mb_host["gain"] = (mb_host["gain"] | gm_mb) if (mb_host["gain"] is not None and gm_mb is not None) else None
+                        else:
+                            mb_host["gain"] = None
                     if b is None:
                         if fh_sd is not None:
                             update_future_scale(fh_sd, fh_sd.new_empty((0, len(fh_sd))), fh_sd.new_empty(0), True)
