@@ -191,7 +191,9 @@ def test_unified_packed_meta_cost(capsys):
     dt, dp = float(np.min(ts)), float(np.min(tp))      # 최솟값: 같은 호스트의 다른 부하가 판정에 섞이지 않는다
     with capsys.disabled():
         print(f"\n[unified_packed_meta] B={B} C={len(cs)} min {dt * 1e3:.3f} ms（packed_meta {dp * 1e3:.3f} ms）")
-    assert dt < 5e-3
+    # 부하가 걸린 호스트에서는 두 함수가 함께 느려진다(8코어에 xdist 6개에서 5.01 ms): 같은 조건에서 잰 packed_meta 의 4배까지는 허용한다
+    # (한가할 때 두 값은 비슷하고, 단계별 파이썬 루프로 퇴화하면 수십 배가 된다)
+    assert dt < max(5e-3, 4 * dp)
 
 
 # ================================================================ 1. 分组（_attend_grouped_uc）与打包（_attend_packed）等价
