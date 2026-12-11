@@ -344,6 +344,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
     cur = CombatCurriculum(cat, CurriculumConfig.for_character(cfg.character, game_mode=cfg.game_mode), seed=cfg.seed * 1000 + rank)
     w = np.asarray(cfg.boss_act_probs, dtype=float); cur.boss_act_probs = tuple(w / w.sum())
     cur.loss_power = cfg.boss_loss_power
+    cur.elite_loss_power = cfg.elite_loss_power
     cur.pq_weight, cur.pq_power, cur.pq_drop, cur.pq_mix = cfg.boss_pq_weight, cfg.boss_pq_power, cfg.boss_pq_drop, cfg.boss_pq_mix
     pools = SnapshotPools(cfg.snapshot_pool)
     act_pools = {1: deque(maxlen=cfg.act_start_pool), 2: deque(maxlen=cfg.act_start_pool)}   # 开幕快照（中途开局用）
@@ -545,6 +546,10 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
                   and not t.spec.get("probe") and not t.spec.get("cert")
                   and t.spec.get("act") is not None and t.spec.get("encounter")):
                 cur.record(("boss", int(t.spec["act"]), t.spec["encounter"]), win)
+            elif (t.spec.get("room") == "Elite" and t.spec.get("player_snapshot")
+                  and not t.spec.get("probe") and not t.spec.get("cert")
+                  and t.spec.get("act") is not None and t.spec.get("encounter")):
+                cur.record_elite(int(t.spec["act"]), t.spec["encounter"], win)
 
     def receive(i: int, o) -> None:
         t = trajs[i]

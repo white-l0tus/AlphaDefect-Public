@@ -375,6 +375,9 @@ class TrainConfig:
     boss_chain_share: float = 0.0
     # 各幕 Boss 真实快照（1/2 幕、第三幕单打、第二个 Boss、连打）按遭遇的输率加权抽：概率正比于 最近练习输率 ** boss_loss_power（各采集进程自己记）；0 为等概率
     boss_loss_power: float = 0.0
+    # 精英真实快照按相对输率加权抽（v5 候选 ③ 修正案）：衰减计数（半衰期约 2,000 战）+ Beta(0.5, 49.5) 先验估计输率 p_e，
+    # 权重 clip((p_e / mean_p) ** elite_loss_power, 0.25, 4.0)，避免原 _pick 下限 0.05 把低输率精英全截平；0.0 为关闭（等概率，与原行为逐位相同）
+    elite_loss_power: float = 0.0
     # 第三幕连打练习按学习潜力选题（决策记录 226，默认关，代码备好未上线）：快照入池时记下整局里第一个 Boss 开打那一步的价值估计 v；
     # 抽题时按 v 在池里的排序分位查 p̂ 的分布（curriculum.PHAT_QUANTILES，第 122,056 版可学性测量拟合），权重 ∝ [p̂(1−p̂)]^boss_pq_power，
     # 分位低于 boss_pq_drop 的不抽，另混 boss_pq_mix 的等概率；不用固定的“估值 → p”换算，价值头整体偏移不影响。

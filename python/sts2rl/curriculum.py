@@ -193,11 +193,30 @@ class CombatCurriculum:
     # 记最近练习的输率（指数平均，没数据时按 0.5），抽中的概率正比于 输率 ** loss_power；loss_power 为 0 时等概率
     loss_power = 0.0
     LOSS_EMA = 0.02
+    elite_loss_power = 0.0
+    ELITE_DECAY = 0.5 ** (1.0 / 2000.0)   # 衰减计数半衰期约 2,000 战
+    ELITE_PRIOR_A = 0.5                   # Beta 先验均值 1% (0.5 / 50.0)
+    ELITE_PRIOR_B = 49.5
+    ELITE_W_MIN = 0.25
+    ELITE_W_MAX = 4.0
 
     def record(self, key: tuple, win: bool) -> None:
         if not hasattr(self, "loss"):
             self.loss = {}
         self.loss[key] = self.loss.get(key, 0.5) * (1 - self.LOSS_EMA) + self.LOSS_EMA * (0.0 if win else 1.0)
+
+    def record_elite(self, act: int, encounter: str, win: bool) -> None:
+        if not hasattr(self, "elite_stats"):
+            self.elite_stats = {}
+        key = ("elite", int(act), encounter)
+        losses, total = self.elite_stats.get(key, (0.0, 0.0))
+        losses = losses * self.ELITE_DECAY + (0.0 if win else 1.0)
+        total = total * self.ELITE_DECAY + 1.0
+        self.elite_stats[key] = (losses, total)
+
+    def elite_loss_rate(self, act: int, encounter: str) -> float:
+        losses, total = getattr(self, "elite_stats", {}).get(("elite", int(act), encounter), (0.0, 0.0))
+        return (losses + self.ELITE_PRIOR_A) / (total + self.ELITE_PRIOR_A + self.ELITE_PRIOR_B)
 
     def _pick(self, pool, weight_key=None) -> dict:
         if weight_key is None or self.loss_power <= 0 or len(pool) < 2:
@@ -206,10 +225,20 @@ class CombatCurriculum:
         w = np.array([max(0.05, loss.get(weight_key(e), 0.5)) ** self.loss_power for e in pool])
         return pool[int(self.rng.choice(len(pool), p=w / w.sum()))]
 
-    def _real(self, pool, slot: str, encounter: str | None = None, weight_key=None, chain: bool = False) -> dict:
+    def _pick_elite(self, pool) -> dict:
+        if self.elite_loss_power <= 0 or len(pool) < 2:
+            return pool[int(self.rng.integers(len(pool)))]
+        ps = np.array([self.elite_loss_rate(e["act"], e["encounter"]) for e in pool], dtype=float)
+        mean_p = float(ps.mean())
+        if mean_p <= 0.0 or not np.isfinite(mean_p):
+            return pool[int(self.rng.integers(len(pool)))]
+        w = np.clip((ps / mean_p) ** self.elite_loss_power, self.ELITE_W_MIN, self.ELITE_W_MAX)
+        return pool[int(self.rng.choice(len(pool), p=w / w.sum()))]
+
+    def _real(self, pool, slot: str, encounter: str | None = None, weight_key=None, chain: bool = False, elite_weight: bool = False) -> dict:
         """整局里的真实局面：快照 + 当时那场战斗的遭遇；只有抽牌、敌人行动等随机数不同。
         Boss 练习带上快照那一刻的局面视图（"_view"，不发给引擎），练习结果就是这副牌的打分标签。"""
-        e = self._pick_pq(pool) if chain and self.pq_weight else self._pick(pool, weight_key)
+        e = self._pick_pq(pool) if chain and self.pq_weight else (self._pick_elite(pool) if elite_weight else self._pick(pool, weight_key))
         self.counter += 1
         spec = {"character": self.cfg.character, "ascension": self.cfg.ascension, "seed": f"S{self.counter}_{int(self.rng.integers(1 << 30))}",
                 "act": e["act"], "encounter": encounter or e["encounter"], "room": "Boss" if encounter else e["room"], "player_snapshot": e["snap"], "slot": slot}
@@ -267,7 +296,7 @@ class CombatCurriculum:
         if pools is None or not (pools.monster[act] or pools.elite[act]):
             return None
         elite = bool(pools.elite[act]) and (not pools.monster[act] or self.rng.random() < elite_share)
-        return self._real(pools.elite[act] if elite else pools.monster[act], f"act{act + 1}")
+        return self._real(pools.elite[act] if elite else pools.monster[act], f"act{act + 1}", elite_weight=elite)
 
     def _act_end_deck(self, act: int) -> tuple[list, list, list]:
         """打到这一幕结尾的正常规模：牌组、遗物、药水。"""
