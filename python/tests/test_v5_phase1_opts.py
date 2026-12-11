@@ -22,7 +22,7 @@ class _FakeCatalog:
     def relic_pool(self, pool, rarities):
         return ["SONG_BOW"]
 
-    def potion_pool(self, pool):
+    def potion_pool(self, pool, rarities=None):
         return ["FIRE_POTION"]
 
 
