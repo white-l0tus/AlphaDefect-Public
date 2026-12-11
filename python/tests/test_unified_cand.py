@@ -188,9 +188,9 @@ def test_unified_packed_meta_cost(capsys):
     for _ in range(30):
         t = time.perf_counter(); M.unified_packed_meta(core_idx, core_mask, cs); ts.append(time.perf_counter() - t)
         t = time.perf_counter(); M.packed_meta(core_idx, core_mask); tp.append(time.perf_counter() - t)
-    dt, dp = float(np.median(ts)), float(np.median(tp))
+    dt, dp = float(np.min(ts)), float(np.min(tp))      # 최솟값: 같은 호스트의 다른 부하가 판정에 섞이지 않는다
     with capsys.disabled():
-        print(f"\n[unified_packed_meta] B={B} C={len(cs)} median {dt * 1e3:.3f} ms（packed_meta {dp * 1e3:.3f} ms）")
+        print(f"\n[unified_packed_meta] B={B} C={len(cs)} min {dt * 1e3:.3f} ms（packed_meta {dp * 1e3:.3f} ms）")
     assert dt < 5e-3
 
 

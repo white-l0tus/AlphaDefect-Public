@@ -10,13 +10,26 @@ import pytest
 _FEATURE_GLOBALS = ("DEDUP", "ATTEND", "XMEM", "DOMAIN_CALC", "TACTICAL_CALC")
 
 
-@pytest.fixture(autouse=True)
-def _restore_feature_globals():
+_DEFAULTS = {"DEDUP": "off", "ATTEND": False, "XMEM": False, "DOMAIN_CALC": False, "TACTICAL_CALC": False}
+
+
+def _restore_around():
     features = sys.modules.get("sts2rl.features")
-    saved = {n: getattr(features, n) for n in _FEATURE_GLOBALS} if features else None
+    saved = {n: getattr(features, n) for n in _FEATURE_GLOBALS} if features else dict(_DEFAULTS)    # 안에서 처음 임포트되면 기본값
     yield
     features = sys.modules.get("sts2rl.features")
     if features is not None:
-        # 테스트 안에서 처음 임포트됐다면 모듈 기본값으로 되돌린다
-        for name, value in (saved or {"DEDUP": "off", "ATTEND": False, "XMEM": False, "DOMAIN_CALC": False, "TACTICAL_CALC": False}).items():
+        for name, value in saved.items():
             setattr(features, name, value)
+
+
+# 범위가 둘인 까닭: 모듈 범위 픽스처(예: test_tactical_calc.real_resume)가 바꾼 값은 함수 단위 저장 시점보다 먼저 생긴다.
+# autouse 픽스처는 같은 범위의 다른 픽스처보다 먼저 만들어지므로 모듈 쪽이 그 값까지 되돌린다.
+@pytest.fixture(scope="module", autouse=True)
+def _restore_feature_globals_per_module():
+    yield from _restore_around()
+
+
+@pytest.fixture(autouse=True)
+def _restore_feature_globals():
+    yield from _restore_around()

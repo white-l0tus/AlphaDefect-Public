@@ -885,19 +885,24 @@ def _children(pid: int) -> list[int]:
 @needs_engine
 def test_real_engine_smoke_proc(tmp_path):
     run_dir = tmp_path / "run"
-    before = set(SHM_DIR.glob(f"{T.SHM_PREFIX}_*"))
-    p = subprocess.run([sys.executable, "-m", "sts2rl.train", *SMOKE_ARGS, "--run-dir", str(run_dir), "--total-steps", str(384 * 5)],
-                       cwd=ROOT / "python", env=_smoke_env(tmp_path), capture_output=True, text=True, timeout=600)
-    tail = (p.stdout + p.stderr)[-4000:]
+    p = subprocess.Popen([sys.executable, "-m", "sts2rl.train", *SMOKE_ARGS, "--run-dir", str(run_dir), "--total-steps", str(384 * 5)],
+                         cwd=ROOT / "python", env=_smoke_env(tmp_path), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        out, err = p.communicate(timeout=600)
+    finally:
+        if p.poll() is None:
+            p.kill()
+    tail = (out + err)[-4000:]
     assert p.returncode == 0, tail
-    assert "async_prep_proc" in p.stdout, tail
+    assert "async_prep_proc" in out, tail
     recs = _log_lines(run_dir)
     assert len(recs) >= 5, tail
     assert all("t_prep_wait" in r for r in recs) and all(r["episodes"] >= 0 for r in recs)
     assert recs[-1]["version"] >= 5 and (run_dir / "latest.pt").exists()
     print("\n" + "\n".join(f"v{r['version']}: t_collect={r['t_collect']} t_prep={r['t_prep']} t_prep_wait={r['t_prep_wait']} "
                            f"t_ppo={r['t_ppo']} sps={r['sps']} lag={r['lag']}" for r in recs))
-    assert set(SHM_DIR.glob(f"{T.SHM_PREFIX}_*")) <= before      # 训练进程退出后不留共享内存块
+    # 训练进程退出后不留共享内存块. 只看它自己的块(sts2prep_<pid>_*): 并行 xdist 의 다른 작업 프로세스 블록은 제외
+    assert list(SHM_DIR.glob(f"{T.SHM_PREFIX}_{p.pid}_*")) == []
 
 
 @needs_engine

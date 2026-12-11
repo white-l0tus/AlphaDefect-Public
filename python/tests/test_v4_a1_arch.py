@@ -610,7 +610,8 @@ def test_run10_v4a_config_draft():
 @pytest.mark.parametrize("device", ["cpu"])
 def test_rust_ddp_a1_teacher_survival(tmp_path, device):
     """학습기 통합(바이너리 있을 때): Rust 수집기 + CPU DDP 3랭크로 A1 학생을 스크래치 학습, run9 구조 교사 KL(all), 생존 손실, 공개 크리틱 종단 학습.
-    2 버전 동안 NaN 건너뜀 0, 손실 유한, 생존 라벨 손실이 기록되는지 확인한다."""
+    20 버전 동안 NaN 건너뜀 0, 손실 유한, 생존 라벨 손실이 기록되는지 확인한다.
+    생존 갱신은 끝난 런 8개부터 돈다. env 8개 × 런 상한 400스텝이므로 3,200스텝을 넘겨야(192 × 20) 부하와 무관하게 8개가 끝난다."""
     from test_rust_collector import DEFAULT_BIN
     from sts2rl.config import TrainConfig
     binary = Path(os.environ.get("STS2_RUST_BIN", DEFAULT_BIN))
@@ -619,7 +620,7 @@ def test_rust_ddp_a1_teacher_survival(tmp_path, device):
     cfg = TrainConfig(run_dir=str(tmp_path / "run"), env_backend="rust", rust_bin=str(binary), character="FOOL",
                       actors=1, envs_per_actor=8, run_fraction=1.0, run_segment_steps=8, boss_fraction=0.0, solver_share=0.0,
                       route_summary=True, eval_runs=0, learner_threads=1, actor_threads=1, epochs=1, batch_steps=192, minibatch=96,
-                      total_steps=384, learner_device="cpu,cpu,cpu", pub_val_coef=0.25, survival_coef=0.1,
+                      total_steps=192 * 20, learner_device="cpu,cpu,cpu", pub_val_coef=0.25, survival_coef=0.1,
                       combat_anchor_coef=0.1, combat_anchor_rows="all", max_steps_run=400)
     for k, v in {**SMALL, **RUN9, **A1, "heads": 4, "layers": 2, "xmem_layers": (0, 1)}.items():
         setattr(cfg.model, k, v)
@@ -637,7 +638,7 @@ def test_rust_ddp_a1_teacher_survival(tmp_path, device):
                        capture_output=True, text=True, timeout=900, env=env)
     assert r.returncode == 0, (r.stdout[-3000:], r.stderr[-3000:])
     logs = [json.loads(row) for row in (tmp_path / "run" / "log.jsonl").read_text().splitlines()]
-    assert [row["version"] for row in logs] == [1, 2]
+    assert [row["version"] for row in logs] == list(range(1, 21))
     for row in logs:
         assert row["nan_skipped"] == 0
         assert all(math.isfinite(row[k]) for k in ("loss_v", "loss_pi", "loss_v_pub"))
