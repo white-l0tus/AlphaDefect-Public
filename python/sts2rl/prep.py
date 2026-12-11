@@ -181,6 +181,8 @@ class PreparedBatch:
     remote_used: int | None = None
     # 제안 5 0단계 계측(config.stage0_telemetry): log.jsonl["stage0"]에 그대로 들어가는 작은 dict. 꺼져 있으면 None. 학습 수치와 무관
     stage0: dict | None = None
+    # 제안 5 K 암(config.confident_keep < 1): 서브샘플링 통계(ck_n_total, ck_n_kept, ck_kappa, ck_kept_conf, ck_dropped_conf, ck_ipw_mean). 꺼져 있으면 None
+    ck: dict | None = None
 
     def release(self) -> None:
         """组批进程（async_prep_proc）送来的批：解除 /dev/shm 共享内存块的名字并关闭映射。同步、线程组批的批没有共享内存，什么也不做。
@@ -386,6 +388,12 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
             adv_n[grp] = (adv[grp] - adv[grp].mean()) / (adv[grp].std() + 1e-8)
     w_pi = np.where(legacy, 0.0, np.where(macro, 0.0 if cfg.combat_only_pi else cfg.macro_pi_coef, 0.0 if cfg.macro_only_pi else 1.0)).astype(np.float32)   # 旧办法：强制探索的步不进策略梯度
     w_pi[det] = 0.0
+    use_full, ipw_full, ck_stats = use, None, None
+    if getattr(cfg, "confident_keep", 1.0) < 1.0:       # 제안 5 K 암: GAE·fight_end_center·adv_n 정규화가 끝난 뒤 적격 확신 전투 행을 솎고 역확률 가중을 준다(꺼짐이면 이 블록은 없는 것과 같다)
+        from . import confident_keep as ck
+        from .stage0 import concat_pmax
+        elig = ck.eligible_rows(concat_pmax(trajs), macro, forced, det, legacy, cfg.confident_tau)
+        use, ipw_full, ck_stats = ck.subsample(use, elig, len(fresh), cfg.confident_keep, ck.ck_seed(cfg, version_ref), cfg.confident_sampling)
     det_used = int(det[use].sum())
     N = len(use)
     # 局外有效样本（决策记录 197，只统计）：按决策类型 [入训步数, 其中多选, 其中改选, 多选步 |标准化优势| 合计, 多选步 策略权重 × |优势| 合计]
@@ -438,10 +446,17 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
     vals_all = np.concatenate([t["values"] for t in trajs]).astype(np.float64)
     health_ev = {"combat": explained_variance(vals_all[fresh & ~macro], ret[fresh & ~macro].astype(np.float64)),
                  "macro": explained_variance(vals_all[fresh & macro & ~legacy], ret[fresh & macro & ~legacy].astype(np.float64))}
+    if ipw_full is not None:     # ipw_all: 모든 행별 손실에 같은 가중(설계 2.4). 마스크 열은 가중치로 쓰이는 열이라 곱하면 분모(Σ마스크)도 함께 보정된다
+        per_step["ppo_w"] = w_pi * ipw_full
+        per_step["ppo_klw"] = per_step["ppo_klw"] * ipw_full
+        for key in ("aux_m", "fh_m", "co_m"):
+            if key in per_step:
+                per_step[key] = per_step[key] * ipw_full
+        per_step["ppo_vw"] = ipw_full
     stage0 = None
     if getattr(cfg, "stage0_telemetry", False):      # 제안 5 0단계: 읽기 전용 계측(입력 배열·난수 불변)
         from .stage0 import concat_pmax, stage0_stats
-        stage0 = stage0_stats(pmax=concat_pmax(trajs), fresh=fresh, macro=macro, forced=forced, det=det, legacy=legacy, use=use,
+        stage0 = stage0_stats(pmax=concat_pmax(trajs), fresh=fresh, macro=macro, forced=forced, det=det, legacy=legacy, use=use_full,
                               adv=adv, adv_n=adv_n, ret=ret, values=vals_all, w_pi=w_pi, old_logp=old_logp, dec=dec, multi=multi,
                               act=data.header[:, 6])
     if profile is not None:
@@ -456,7 +471,7 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
         phi_fresh=phi_fresh, new_wp=new_wp, new_surv=new_surv, group_c=st.group_c, n_macro_pending=len(st.macro_pending), n_group_pending=len(st.group_pending),
         luck=luck, fight_end=fight_end, data=data, actions=actions, old_logp=old_logp, beh_logp=beh_logp, adv=adv, ret=ret, macro=macro,
         fresh=fresh, forced=forced, legacy=legacy, det=det, use=use, adv_n=adv_n, w_pi=w_pi, det_used=det_used, N=N, dec=dec, multi=multi,
-        macro_eff=macro_eff, per_step=per_step, health_ev=health_ev, t_collect=t_collect, t_prep=t_prep, stage0=stage0)
+        macro_eff=macro_eff, per_step=per_step, health_ev=health_ev, t_collect=t_collect, t_prep=t_prep, stage0=stage0, ck=ck_stats)
 
 
 class PrepPipeline:

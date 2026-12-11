@@ -39,6 +39,7 @@ from .features import Ragged, collate_ragged, dedup_mode, dedup_rows, set_dedup
 from .greedy import rep_actions
 from .catalog import Catalog
 from . import features as _features
+from . import confident_keep
 from .model import CO_POT_SLOTS, SURV_BINS, SURV_MILESTONES, CombatOutcomeHeads, ModelConfig, PolicyValueNet, batch_tensors, batch_to, cand_attn_meta, checkpoint_content_names, load_state, packed_learner_layout, packed_meta, unified_packed_meta, use_tf32, zero_new_vocab
 from .ddp_learner import public_hl_loss
 from .content import CATALOG_VERSION, remap_columns
@@ -152,6 +153,10 @@ def parse_entry(argv):
 
 def check_entry(cfg) -> str:
     """M1 검증과 동작 중복 제거 모드 설정. 돌려주는 dd 는 set_dedup 의 결과(수집·조립 쪽에 넘긴다)."""
+    try:
+        cfg.check_confident()       # 제안 5 K 암: confident_keep은 1.0 또는 1/k(k >= 2 정수), 범위 밖 손실과 동시 사용 금지(코드에서 직접 만든 cfg도 시작 시 한 번 검증)
+    except ValueError as e:
+        raise SystemExit(str(e))
     if cfg.value_probe and (cfg.value_probe_every < 1 or cfg.value_probe_grad_every < 1 or cfg.value_probe_samples < 1
                             or not 0 <= cfg.value_probe_episode_frac <= 1 or cfg.value_probe_max_gb <= 0):
         raise SystemExit("价值诊断的频率、样本数、空间上限须为正，整局抽样比例须在 [0,1]")
@@ -551,6 +556,8 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                 anc_coef = cfg.combat_anchor_coef * (max(0.0, 1.0 - version / cfg.combat_anchor_until) if cfg.combat_anchor_until else 1.0)
                 teacher_on = teacher is not None and anc_coef > 0
                 value_only = version < cfg.value_warmup_until
+                # 제안 5 K 암(설계 2.6): 솎은 만큼 미니배치를 줄여 버전당 옵티마이저 스텝 수를 대조군과 같게 둔다(꺼짐이면 cfg.minibatch 그대로)
+                mb_size = (confident_keep.scaled_minibatch(cfg.minibatch, B.ck["ck_n_total"], B.ck["ck_n_kept"], world_size) if B.ck is not None else cfg.minibatch)
                 if warmup_left > 0:
                     lr_now = lr_now * (0.1 + 0.9 * (cfg.opt_warmup - warmup_left + 1) / cfg.opt_warmup)
                     warmup_left -= 1
@@ -563,14 +570,14 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                     from multiprocessing.shared_memory import SharedMemory
                     perm_owner = SharedMemory(name=f"sts2ddp_{os.getpid()}_{version}_perm", create=True, size=max(1, len(use) * 8))
                     perm = np.ndarray(len(use), np.int64, buffer=perm_owner.buf)
-                    controls = lr_now, anc_coef, teacher_on, value_only, warmup_left
+                    controls = lr_now, anc_coef, teacher_on, value_only, warmup_left, mb_size
                     pipe.send((manifest, perm_owner.name, version, N, controls))
             else:
                 msg = pipe.recv()
                 if msg is None:
                     break
                 manifest, perm_name, update_version, N, controls = msg
-                lr_now, anc_coef, teacher_on, value_only, warmup_left = controls
+                lr_now, anc_coef, teacher_on, value_only, warmup_left, mb_size = controls
                 if update_version != version:
                     raise RuntimeError(f"expected learner version {version}, received {update_version}")
                 fields = ddp.read_fields(manifest)
@@ -606,7 +613,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
             w_scalar = 1.0 if (cfg.model.hl_detach or cfg.hl_scalar_full) else 1.0 - hl_beta_cur
             # 统计量留在显卡上累加，每遍末尾才取回一次（KL 提前停要用）；原来每个小批约 10 次 .item() / .any()，每次都让主机等显卡
             if cfg.model.public_value_head:
-                pub_metrics = torch.zeros(5 if hasattr(net, "value_pub_hl") else 3, device=device)
+                pub_metrics = torch.zeros((5 if hasattr(net, "value_pub_hl") else 3) + (2 if "ppo_vw" in per_step else 0), device=device)
             hc_pub_metrics = torch.zeros(4, device=device) if (cfg.model.public_value_head and "is_hc" in per_step) else None
             mb_kl_buf: list[torch.Tensor] = []
             acc = torch.zeros(10, device=device)      # loss_pi, loss_v, entropy, kl, clip_frac, ent_macro, v_macro, n_macro, ent_map, n_map
@@ -629,7 +636,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
             diag = torch.zeros(cfg.epochs, DIAG_N, len(DIAG_COLS), device=device)     # 每遍、每组的诊断累加量（列见 DIAG_COLS）
             acc_n = max(1, int(cfg.grad_accum))
             gd_acc = {"n": 0}
-            n_mb_ep = -(-len(use) // cfg.minibatch)    # 每遍的小批数（最后一组可能不满 acc_n 个）
+            n_mb_ep = -(-len(use) // mb_size)    # 每遍的小批数（最后一组可能不满 acc_n 个）
             # 这一版小批的读者：学生，锚定系数 > 0 时还有冻结的老师（内部 version ≥ combat_anchor_until 后老师不再前向，旧架构老师要的 pk_* 也就不附）
             mb_needs = batch_needs(cfg.model, teacher.cfg if teacher_on else None)
             # L1-e：batch_counts 的计数在主机上按全局下标求和（各进程用同一份数据，判定一致：要么都走主机、要么都 all_reduce）
@@ -676,7 +683,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                     ddp.dist.barrier()
                 else:
                     perm = np.random.permutation(use)
-                for idx, b in minibatches(data, perm, cfg.minibatch, device, timing, per_step, packed=net.fast,
+                for idx, b in minibatches(data, perm, mb_size, device, timing, per_step, packed=net.fast,
                                 workers=cfg.collate_workers, cand_attn=cfg.model.cand_attn, unified_cand=cfg.model.unified_cand, shard_rank=rank if distributed else None, world_size=world_size,
                                 host_cols=host_cols, gain_any=gain_any, **mb_needs):
                     # 梯度累积（决策记录 225）：一组 acc_n 个小批的损失按组内小批数平均后累积，组末走一步；acc_n 为 1 时与原来逐小批更新相同
@@ -687,7 +694,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                         g_size = min(acc_n, n_mb_ep - k_mb)
                     row_scale = sample_count = 1
                     if distributed:
-                        global_idx = perm[k_mb * cfg.minibatch:(k_mb + 1) * cfg.minibatch]
+                        global_idx = perm[k_mb * mb_size:(k_mb + 1) * mb_size]
                         sample_count = world_size / min(world_size, len(global_idx))
                         row_scale = world_size * len(idx) / len(global_idx)
                         if host_cols is not None:       # L1-e：主机算好、随批拷上来的计数（空分片不需要：下面直接跳过）
@@ -718,30 +725,40 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                         lp = dist.log_prob(a)
                     ratio = torch.exp(lp - olp)
                     l_pi = -(W * torch.min(ratio * A, ratio.clamp(1 - cfg.clip, 1 + cfg.clip) * A)).sum() / ((counts.weight.clamp_min(1e-8) * inv) if distributed else W.sum().clamp_min(1e-8))
-                    l_v = F.mse_loss(v, R)
+                    # 제안 5 K 암(ipw_all, 설계 2.4): ppo_vw(역확률 가중)가 있으면 정책·KL·보조·fh·co는 prep에서 이미 가중이 곱해진 열을 그대로 쓰고,
+                    # 나머지 행별 손실(V·V_pub·HL·엔트로피)은 Σ(ipw·x)/Σipw 로 계산한다(분산 학습은 전역 Σipw = counts.vw). 이 식은 이미 전역 정규화돼 있어 row_scale 을 곱하지 않는다(vrs = 1)
+                    ipw = b.get("ppo_vw")
+                    if ipw is None:
+                        vrs = row_scale
+                    else:
+                        vrs = 1.0
+                        ipw_den = (counts.vw.clamp_min(1e-8) * inv) if distributed else ipw.sum().clamp_min(1e-8)
+                        vmean = lambda x: (ipw * x).sum() / ipw_den
+                    l_v = F.mse_loss(v, R) if ipw is None else vmean((v - R).square())
                     l_vt = l_v      # 进损失的价值项；分类价值头打开时换成 (1 − β) × 数值头均方误差 + hl_coef × 交叉熵
                     if cfg.model.value_hl:
                         z = ex["hl_logits"].float(); vs = ex["v_scalar"].float()
                         logq = F.log_softmax(z, -1)
                         target_hl = hl_target(R, net.hl_edges, cfg.hl_sigma, hl_c)
-                        l_hl = -(target_hl * logq).sum(-1).mean()
-                        l_vs = F.mse_loss(vs, R)
+                        l_hl = -(target_hl * logq).sum(-1).mean() if ipw is None else vmean(-(target_hl * logq).sum(-1))
+                        l_vs = F.mse_loss(vs, R) if ipw is None else vmean((vs - R).square())
                         # 只读主干时数值头一直按全权重训练主干（交叉熵传不回主干，再按 1 − β 降数值头，主干就没有价值方面的梯度了）
                         l_vt = w_scalar * l_vs + hl_coef_cur * l_hl
-                    ent_all = dist.entropy(); ent = ent_all.mean()
+                    ent_all = dist.entropy(); ent = ent_all.mean() if ipw is None else vmean(ent_all)
                     # 熵奖励按行取系数：局外决策用 ent_coef_macro（其中地图决策用 map_coef），其余用 ent_coef
                     is_map = b["decision"] == int(DecisionKind.MAP)
                     ent_w = torch.where(is_map, map_coef, torch.where(b["macro"], cfg.ent_coef_macro, 0.0 if cfg.macro_only_pi else cfg.ent_coef))
                     if cfg.combat_only_pi:      # 战斗阶段（决策记录 270）：局外步不要熵奖励
                         ent_w = torch.where(b["macro"], 0.0, ent_w)
-                    loss = l_pi + (cfg.vf_coef * (cfg.ppg_pi_vf if cfg.ppg_every > 0 else 1.0) * l_vt) * row_scale - (ent_w * ent_all).mean() * row_scale
+                    ent_term = (ent_w * ent_all).mean() if ipw is None else vmean(ent_w * ent_all)
+                    loss = l_pi + (cfg.vf_coef * (cfg.ppg_pi_vf if cfg.ppg_every > 0 else 1.0) * l_vt) * vrs - ent_term * vrs
                     if cfg.model.public_value_head:
                         public = ex["v_pub"].float()
-                        loss = loss + cfg.pub_val_coef * F.mse_loss(public, R) * row_scale
+                        loss = loss + cfg.pub_val_coef * (F.mse_loss(public, R) if ipw is None else vmean((public - R).square())) * vrs
                     prof["loss_head"] += time.perf_counter() - t1
                     if "v_pub_hl_logits" in ex:
                         pub_ce = public_hl_loss(ex["v_pub_hl_logits"], target_hl)
-                        loss = loss + cfg.pub_val_hl_coef * pub_ce.mean() * row_scale
+                        loss = loss + cfg.pub_val_hl_coef * (pub_ce.mean() if ipw is None else vmean(pub_ce)) * vrs
                     if cfg.model.combat_aux:
                         am = b["aux_m"]
                         aux_n = counts.aux if distributed else am.sum()
@@ -840,17 +857,20 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                     bad = finish_minibatch(k_mb)
                     t_stats = time.perf_counter()
                     with torch.no_grad():
+                        # ipw_all: l_v·ent·HL 손실은 이미 전역 가중 평균이라 통계 쪽의 row_scale 곱(분산 학습의 행 비중 보정)과 겹치지 않게 미리 나눠 넘긴다(통계 누적 식은 그대로)
+                        sv = (lambda x: x.detach()) if ipw is None else (lambda x: x.detach() / float(row_scale))
                         keep_den = (counts.keep.clamp_min(1) * inv) if distributed else keep.sum().clamp(min=1)
                         n_mb = counts.macro if distributed else b["macro"].float().sum()
                         n_mm = counts.map_rows if distributed else is_map.float().sum()
                         kl, kl_buf_val, row_masked, ep_masked, cols_masked, macro_den = core_stats_fn(
-                            lp.detach(), klp, keep, ratio, A, R, v, l_pi.detach(), l_v.detach(), ent.detach(), ent_all,
+                            lp.detach(), klp, keep, ratio, A, R, v, l_pi.detach(), sv(l_v), sv(ent), ent_all,
                             b["macro"], is_map, bad, keep_den, n_mb, n_mm, inv, float(row_scale), float(sample_count), cfg.clip)
                         if cfg.model.public_value_head:
                             pub_metrics += pub_stats_fn(
                                 public, R, v, bad,
                                 pub_ce if "v_pub_hl" in ex else None,
-                                ex["v_pub_hl"] if "v_pub_hl" in ex else None)
+                                ex["v_pub_hl"] if "v_pub_hl" in ex else None,
+                                ipw)
                             if hc_pub_metrics is not None:
                                 hc_m = b["is_hc"]
                                 reg_m = 1.0 - hc_m
@@ -865,8 +885,8 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                                 net.hl_centers if cfg.model.value_hl else None,
                                 target_hl if cfg.model.value_hl else None,
                                 vs if cfg.model.value_hl else None,
-                                l_hl.detach() if cfg.model.value_hl else None,
-                                l_vs.detach() if cfg.model.value_hl else None,
+                                sv(l_hl) if cfg.model.value_hl else None,
+                                sv(l_vs) if cfg.model.value_hl else None,
                                 aux_n if cfg.model.combat_aux else None,
                                 l_aw.detach() if cfg.model.combat_aux else None,
                                 l_ah.detach() if cfg.model.combat_aux else None,
@@ -938,7 +958,11 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
             stats["entropy_macro"], stats["loss_v_macro"], stats["entropy_map"] = acc[5], acc[6], acc[8]
             for k in stats: stats[k] /= max(nb_macro if k.endswith("_macro") else nb_map if k.endswith("_map") else nb, 1)
             if cfg.model.public_value_head:
-                mse, gap, rows, *hl_metrics = pub_metrics.tolist()
+                pub_vals = pub_metrics.tolist()
+                if "ppo_vw" in per_step:      # ipw_all: 끝의 두 칸이 가중 합(Σipw·(V_pub − R)², Σipw): loss_v_pub 은 남은 행의 단순 평균, loss_v_pub_ipw 가 대조군과 비교할 가중 평균
+                    stats["loss_v_pub_ipw"] = pub_vals[-2] / max(pub_vals[-1], 1e-8)
+                    pub_vals = pub_vals[:-2]
+                mse, gap, rows, *hl_metrics = pub_vals
                 if hl_metrics:
                     stats.update(loss_v_pub_hl=hl_metrics[0] / max(rows, 1), v_pub_hl_gap=hl_metrics[1] / max(rows, 1))
                 stats.update(loss_v_pub=mse / max(rows, 1), v_pub_gap=gap / max(rows, 1))
@@ -1076,6 +1100,10 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                                   "n_tolist": (sync.n_tolist - n_tolist0) if distributed else 0}
             rec["parent_profile"] = {**{k: round(v, 4) for k, v in parent_prof.items()}, "gc2_n": _GC2[0] - gc2_seen[0], "gc2_s": round(_GC2[1] - gc2_seen[1], 4)}
             gc2_seen = list(_GC2)
+            if B.ck is not None:      # 제안 5 K 암: 서브샘플링 통계(실제 유지 비율 κ 등)와 이 버전 미니배치 크기·수집 스텝 기준 sps
+                rec.update(B.ck)
+                rec["ck_minibatch"] = mb_size; rec["ck_n_mb_ep"] = n_mb_ep
+                rec["sps_collect"] = round(sps * B.ck["ck_n_total"] / max(N, 1))      # sps 는 입훈한(솎고 남은) 행 기준이라 κ배로 찍힌다
             if B.stage0 is not None:      # 제안 5 0단계 계측(config.stage0_telemetry): 읽기 전용, 학습 수치 불변
                 rec["stage0"] = B.stage0
             if flush_cards:

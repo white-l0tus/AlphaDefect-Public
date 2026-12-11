@@ -632,6 +632,15 @@ class TrainConfig:
     # (valid 포함)를 0으로 만든다. 액터 추론과 저장되는 궤적이 같은 0 블록을 보므로 PPO 비율은 정확히 온폴리시다. 실게임에서 Rust 재구성이 실패해 0 블록이 올 때의
     # 분포 이탈 대비 + 0-마스킹 절제가 분포 안 입력이 되게 한다. 0이면 끔(기본; Arm T 는 0.05). tactical_calc 가 꺼져 있으면 의미 없음
     tac_drop_p: float = 0.0
+    # 제안 5 K 암(confident_keep, 설계 2.1–2.4): 전투 행 중 pmax >= confident_tau 인 적격 행(OOC·forced·det·legacy·pmax 없음은 면제)을 prep에서 확률 confident_keep로 솎고
+    # 남긴 행에 1/confident_keep 역확률 가중(ipw)을 준다. confident_keep == 1.0(기본)이면 꺼짐: 배치·손실·그래디언트가 기존과 비트 동일.
+    # < 1.0이면 1/k(k >= 2 정수)만 허용. confident_mode "ipw_all": 정책·엔트로피·가치·V_pub·HL·보조·fh·co·KL 모든 행별 손실에 같은 ipw를 곱하고 Σipw로 정규화 → 기댓값이 대조군과 같음.
+    # 켜면 액터가 pmax를 기록하고(stage0_telemetry 없이도), 버전당 옵티마이저 스텝 수를 대조군과 맞추려 미니배치를 실제 유지 비율 κ만큼 줄인다.
+    # confident_sampling: "bernoulli"(행마다 독립 추첨) | "systematic"(적격 행을 순서대로 놓고 무작위 오프셋 하나로 k번째마다 하나, 설계 2.1 권장)
+    confident_keep: float = 1.0
+    confident_tau: float = 0.98
+    confident_mode: str = "ipw_all"
+    confident_sampling: str = "bernoulli"
     # 액터 행동 가중치 선택: "y"(기본, 현재 온라인 파라미터 state) | "sf_x"(ema_state / Schedule-Free 평균점 x)
     acting_weights: str = "y"
 
@@ -709,6 +718,10 @@ class TrainConfig:
                 p.error("--combat-temperature != 1.0 cannot be combined with --det-greedy-rooms")
             if cfg.value_probe:
                 p.error("--combat-temperature != 1.0 cannot be combined with --value-probe")
+        try:
+            cfg.check_confident()
+        except ValueError as e:
+            p.error(str(e))
         if cfg.acting_weights not in ("y", "sf_x"):
             p.error("--acting-weights must be y or sf_x")
         if cfg.ddp_grad_dtype not in ("auto", "fp32", "bf16"):
@@ -720,6 +733,11 @@ class TrainConfig:
         except ValueError as e:
             p.error(str(e))
         return cfg
+
+    def check_confident(self) -> None:
+        """confident_keep 설정 검증(시작 시 from_args와 train.main에서 호출). 꺼짐(1.0)이면 아무것도 보지 않는다."""
+        from .confident_keep import validate_confident
+        validate_confident(self)
 
     def scheduled_lr(self, version: int) -> float:
         if not self.lr_decay_until:
