@@ -15,9 +15,19 @@ from sts2rl.curriculum import CombatCurriculum, CurriculumConfig
 from sts2rl import ddp
 
 
+class _FakeCatalog:
+    def card_pool(self, pool, rarities):
+        return ["STRIKE_FOOL"]
+
+    def relic_pool(self, pool, rarities):
+        return ["SONG_BOW"]
+
+    def potion_pool(self, pool):
+        return ["FIRE_POTION"]
+
+
 def _make_curriculum(seed: int = 123) -> CombatCurriculum:
-    cat = {"cards": {}, "relics": {}, "potions": {}}
-    return CombatCurriculum(cat, CurriculumConfig.for_character("FOOL"), seed=seed)
+    return CombatCurriculum(_FakeCatalog(), CurriculumConfig.for_character("FOOL"), seed=seed)
 
 
 def test_config_elite_loss_power_default_and_cli():
