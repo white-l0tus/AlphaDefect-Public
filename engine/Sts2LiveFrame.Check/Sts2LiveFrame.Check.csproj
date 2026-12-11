@@ -1,0 +1,40 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    실게임 프레임 키트 대조기 (설계서 6.2 L1-b 의 전투 결정 부분, Wave 0 G0 게이트).
+    헤드리스 엔진으로 런을 진행하면서 매 전투 결정마다 기준 인코딩(헤드리스 Observation.Build)과
+    키트 경로(Sts2LiveFrame FrameKit.Capture, 같은 게임 객체)를 둘 다 실행해 바이트·후보·핸들을 대조한다. 모델 추론은 없다.
+
+    키트와 헤드리스는 같은 이름의 타입(Sts2Headless.Observation 등)을 각자 갖고 있으므로 키트는 컴파일 참조하지 않고
+    실행 때 DLL 경로로 적재해 리플렉션으로 부른다(실게임 모드가 키트를 적재하는 방식과 같다).
+  -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <Sts2GameDir Condition="'$(Sts2GameDir)' == ''">$(HOME)/.local/share/sls2/game/$(Sts2GameVersion)</Sts2GameDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Sts2Headless/Sts2Headless.csproj" />
+    <!-- 빌드 순서만 맞춘다(키트 DLL 이 먼저 나와야 한다). 컴파일 참조는 하지 않는다. -->
+    <ProjectReference Include="../Sts2LiveFrame/Sts2LiveFrame.csproj" ReferenceOutputAssembly="false" />
+    <Reference Include="sts2"><HintPath>$(Sts2GameDir)/sts2.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="GodotSharp"><HintPath>$(Sts2GameDir)/GodotSharp.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="0Harmony"><HintPath>$(Sts2GameDir)/0Harmony.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="Sts2GameDir" Value="$(Sts2GameDir)" />
+    <RuntimeHostConfigurationOption Include="Sts2GameVersion" Value="$(Sts2GameVersion)" />
+    <RuntimeHostConfigurationOption Include="Sts2Vocab" Value="$(MSBuildProjectDirectory)/../catalog/vocab.txt" />
+    <RuntimeHostConfigurationOption Include="Sts2NoDownsideRelics" Value="$(MSBuildProjectDirectory)/../catalog/no_downside_relics.txt" />
+    <RuntimeHostConfigurationOption Include="Sts2LiveFrameDll" Value="$(MSBuildProjectDirectory)/../Sts2LiveFrame/bin/$(Configuration)/net9.0/Sts2LiveFrame.dll" />
+  </ItemGroup>
+
+</Project>

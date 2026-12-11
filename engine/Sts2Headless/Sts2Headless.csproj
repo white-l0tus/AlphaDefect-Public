@@ -21,6 +21,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- 实机帧套件的 L1-b 对照（engine/Sts2LiveFrame.Check）读选牌界面的已选下标、本房间失败过的选项等内部状态 -->
+    <InternalsVisibleTo Include="Sts2LiveFrame.Check" />
+  </ItemGroup>
+
+  <ItemGroup>
     <RuntimeHostConfigurationOption Include="Sts2GameDir" Value="$(Sts2GameDir)" />
     <RuntimeHostConfigurationOption Include="Sts2GameVersion" Value="$(Sts2GameVersion)" />
     <RuntimeHostConfigurationOption Include="Sts2Vocab" Value="$(MSBuildProjectDirectory)/../catalog/vocab.txt" />

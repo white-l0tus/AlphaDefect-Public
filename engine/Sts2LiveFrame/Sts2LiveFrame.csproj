@@ -1,0 +1,88 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    실게임 프레임 키트 (SimAdvisor Direct Frame Bridge 설계서 4.2.1, 4.5).
+    학습·평가가 쓰는 관측 인코더(Sts2Headless/Engine/Obs/**, Observation.cs ...)를 소스 링크로 그대로 컴파일하고,
+    헤드리스 전용 접합부 타입만 LiveSeams.cs 에서 같은 이름·같은 네임스페이스로 다시 정의한다(링크 시점 대체).
+    인코더가 접합부의 새 멤버를 쓰기 시작하면 이 프로젝트의 컴파일이 깨져 곧바로 드러난다.
+
+    게임 어셈블리(sts2 / GodotSharp / 0Harmony)는 컴파일 참조만 하고 배포에 넣지 않는다(Sts2Headless 와 같다).
+    게임 빌드는 engine/game_version.txt 한 곳(Directory.Build.props 가 읽음). 다른 경로는 -p:Sts2GameDir=... 로 지정.
+    Obs/**, Compat/**, ObservationOracle.cs 의 링크는 engine/Directory.Build.targets 가 프로젝트 이름으로 붙인다.
+  -->
+
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <AssemblyName>Sts2LiveFrame</AssemblyName>
+    <RootNamespace>Sts2LiveFrame</RootNamespace>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <Sts2GameDir Condition="'$(Sts2GameDir)' == ''">$(HOME)/.local/share/sls2/game/$(Sts2GameVersion)</Sts2GameDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="sts2"><HintPath>$(Sts2GameDir)/sts2.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="GodotSharp"><HintPath>$(Sts2GameDir)/GodotSharp.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="0Harmony"><HintPath>$(Sts2GameDir)/0Harmony.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+
+  <!--
+    Directory.Build.targets 가 붙이지 않는 나머지 인코더 소스. ObsTables.cs 는 Rust 용 정적 표 내보내기 도구(헤드리스 Pump·HeadlessRun 의존)이고
+    인코더가 참조하지 않으므로 링크하지 않는다.
+  -->
+  <ItemGroup>
+    <Compile Include="../Sts2Headless/Engine/Observation.cs" Link="Shared/Observation.cs" />
+    <Compile Include="../Sts2Headless/Engine/Decision.cs" Link="Shared/Decision.cs" />
+    <Compile Include="../Sts2Headless/Engine/Vocab.cs" Link="Shared/Vocab.cs" />
+    <!-- 후보 열거 규칙(설계서 4.2.3): 헤드리스 RunSession 과 같은 규칙 본문. 이 키트는 실행 대신 핸들을 붙인다 -->
+    <Compile Include="../Sts2Headless/Engine/DecisionRules.cs" Link="Shared/DecisionRules.cs" />
+  </ItemGroup>
+
+  <!--
+    링크된 공유 인코더 소스(Link="Shared/...")의 nullable 흐름 경고는 소유자인 Sts2Headless 의 몫이므로 이 프로젝트에서는 끈다.
+    키트 자체 파일의 경고는 그대로 남는다. 전역 분석기 설정은 절대 경로 섹션만 받으므로 빌드 때 파일 목록으로 생성한다.
+  -->
+  <Target Name="Sts2LiveFrameSharedNoWarn" BeforeTargets="CoreCompile">
+    <ItemGroup>
+      <_Sts2LiveFrameShared Include="@(Compile)" Condition="$([System.String]::Copy('%(Compile.Link)').StartsWith('Shared'))">
+        <Slashed>$([System.String]::Copy('%(FullPath)').Replace('\','/'))</Slashed>
+      </_Sts2LiveFrameShared>
+      <_Sts2LiveFrameSharedLine Include="@(_Sts2LiveFrameShared->'[%(Slashed)]%0Adotnet_diagnostic.CS8600.severity = none%0Adotnet_diagnostic.CS8601.severity = none%0Adotnet_diagnostic.CS8602.severity = none%0Adotnet_diagnostic.CS8603.severity = none%0Adotnet_diagnostic.CS8604.severity = none%0Adotnet_diagnostic.CS8618.severity = none%0Adotnet_diagnostic.CS8619.severity = none%0Adotnet_diagnostic.CS8620.severity = none%0Adotnet_diagnostic.CS8625.severity = none')" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(IntermediateOutputPath)shared_sources.globalconfig" Lines="is_global = true;@(_Sts2LiveFrameSharedLine)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <ItemGroup>
+      <EditorConfigFiles Include="$(IntermediateOutputPath)shared_sources.globalconfig" />
+    </ItemGroup>
+  </Target>
+
+  <!--
+    키트 정보(KitInfo / 와이어 frame.kit)에 실리는 빌드 스탬프: 대상 게임 빌드와 인코더 소스 리비전.
+    git 이 없는 곳(Windows 직접 빌드 등)에서는 리비전이 빈 문자열이 되고 빌드는 계속된다.
+  -->
+  <Target Name="Sts2LiveFrameStamp" BeforeTargets="GetAssemblyAttributes">
+    <Exec Command="git -C &quot;$(MSBuildProjectDirectory)&quot; rev-parse --short=7 HEAD" ConsoleToMSBuild="true" IgnoreExitCode="true"
+          StandardOutputImportance="low" StandardErrorImportance="low" ContinueOnError="true">
+      <Output TaskParameter="ConsoleOutput" PropertyName="Sts2LiveFrameEncoderRev" />
+      <Output TaskParameter="ExitCode" PropertyName="Sts2LiveFrameGitExit" />
+    </Exec>
+    <PropertyGroup>
+      <Sts2LiveFrameEncoderRev Condition="'$(Sts2LiveFrameGitExit)' != '0'"></Sts2LiveFrameEncoderRev>
+    </PropertyGroup>
+    <ItemGroup>
+      <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+        <_Parameter1>Sts2GameVersion</_Parameter1>
+        <_Parameter2>$(Sts2GameVersion)</_Parameter2>
+      </AssemblyAttribute>
+      <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+        <_Parameter1>EncoderRev</_Parameter1>
+        <_Parameter2>$(Sts2LiveFrameEncoderRev)</_Parameter2>
+      </AssemblyAttribute>
+    </ItemGroup>
+  </Target>
+
+</Project>

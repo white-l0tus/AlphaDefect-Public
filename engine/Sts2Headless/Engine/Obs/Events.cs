@@ -353,7 +353,7 @@ public sealed partial class Observation
     }
 
     /// <summary>
-    /// 休息处选项（版本 8 起带数值，见 RunSession.RestHealInfo）：休息为 2 实际能回的血 / 最大生命、3 名义回血量 / 最大生命、
+    /// 休息处选项（版本 8 起带数值，见 DecisionRules.RestHealInfo）：休息为 2 实际能回的血 / 最大生命、3 名义回血量 / 最大生命、
     /// 4 附带的其他效果条数；升级为 2 可升级的牌数 / 牌组张数。其余选项全为 0。
     /// </summary>
     void AddRestOption(RestSiteOption ro)
@@ -363,7 +363,7 @@ public sealed partial class Observation
         int max = Math.Max(1, me.Creature.MaxHp);
         if (ro is HealRestSiteOption)
         {
-            var (actual, nominal, extra) = RunSession.RestHealInfo(me);
+            var (actual, nominal, extra) = DecisionRules.RestHealInfo(me);
             _f[2] = (float)actual / max; _f[3] = (float)nominal / max; _f[4] = extra;
             // 版本 16（第十二份外部评审，决策记录 205）：到下一场战斗第一个行动之前确定会回的血（小血瓶、假血瓶第 1 回合回血；
             // 缩放仪在下一个房间是 Boss 时开打前回血，遗物状态为激活），12 为它占最大生命的比例，13 为这次休息实际让入场生命多出来的比例
