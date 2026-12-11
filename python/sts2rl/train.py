@@ -327,12 +327,19 @@ def start_runtime(cfg, run_dir: Path, weights_path: Path, version: int, dd: str,
     # local_queue_items 给出时这一级只留这么多条，本机轨迹基本只在缓冲里排队
     q_items = max(64, int(cfg.queue_steps * cfg.batch_steps / cfg.queue_item_steps))
     out_q = ctx.Queue(maxsize=cfg.local_queue_items if cfg.bridge_port and cfg.local_queue_items else q_items); stop = ctx.Event()
-    actors = [ctx.Process(target=run_actor, args=(r, cfg, str(weights_path), out_q, stop), daemon=True) for r in range(cfg.actors)]
+    # 采集进程共用的推理进程（config.actor_infer_server）：先开、等都在监听，采集进程 rank 连第 rank % 个数 个；不开时采集进程的参数与原来相同
+    infer_procs, infer_socks = [], []
+    if cfg.actor_infer_server and cfg.actors > 0:
+        from .actor_infer_server import start_servers
+        infer_procs, infer_socks = start_servers(cfg, ctx, weights_path, stop)
+    actors = [ctx.Process(target=run_actor, args=(r, cfg, str(weights_path), out_q, stop) + ((infer_socks[r % len(infer_socks)],) if infer_socks else ()),
+                          daemon=True) for r in range(cfg.actors)]
     if cfg.eval_runs > 0 and cfg.eval_envs > 0:
         # 评测进程要开自己的工作进程，所以不能是守护进程；它在本进程退出后自行退出（退出时也会被强制结束）
         actors.append(ctx.Process(target=run_evaluator, args=(cfg, str(weights_path), str(run_dir), stop), daemon=False))
     for p in actors:
         p.start()
+    actors += infer_procs       # 推理进程排在最后：收尾时先等采集进程退出（它们可能还在等最后一批推理），再等推理进程
     prefetch_items = int(cfg.prefetch_steps * cfg.batch_steps / cfg.queue_item_steps) if cfg.prefetch_steps > 0 else 0
     # 组批进程（async_prep_proc）直接读采集队列；prefetch_steps 时取数线程开在组批进程里，主进程这边不开
     feeder = Feeder(out_q, prefetch_items) if prefetch_items > 0 and not cfg.async_prep_proc else None
@@ -1174,6 +1181,9 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                 if p.is_alive(): p.kill()
             try: weights_path.unlink()
             except OSError: pass
+            for s in weights_path.parent.glob(weights_path.stem + "_ais*.sock"):     # 推理进程被强行结束时留下的套接字文件
+                with contextlib.suppress(OSError):
+                    s.unlink()
 
 
 if __name__ == "__main__":

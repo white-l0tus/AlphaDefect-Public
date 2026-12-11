@@ -618,6 +618,12 @@ class TrainConfig:
     actor_compile: bool = False
     actor_cudagraph: bool = False
     actor_fast: bool = False
+    # 采集进程共用的推理进程（sts2rl/actor_infer_server.py，2026-12-11）：打开时按 actor_device 每块卡开一个推理进程（"cuda:2,3" 两个，"cpu" 一个），
+    # 只有它持有网络；采集进程不占显存、不建 CUDA 上下文，经 Unix 套接字把整批帧发过去。凑批最多等 actor_infer_wait_ms 毫秒、最多 actor_infer_max_rows 帧。
+    # 默认关，关时与原来相同。还不支持 skip_easy、wp_shaping > 0、search_collect_rooms（start_runtime 报错）
+    actor_infer_server: bool = False
+    actor_infer_wait_ms: float = 1.5
+    actor_infer_max_rows: int = 1024
     pub_val_hl_coef: float = 0.1
     # 어려운 사례 재시작(sts2rl/hard_case.py): 전체 런 reset 중 이 비율을 은행(tools/hard_case_scout.py 산출)의 패배 런 중간 지도 결정에서 다시 시작한다.
     # 상한 0.5(전체 런의 절반 이상은 항상 새 시드). 0이면 요청·큐 항목·난수 소비가 이전과 같다. rust 백엔드 전용
@@ -655,7 +661,7 @@ class TrainConfig:
         for f in dataclasses.fields(TrainConfig):
             if f.name == "model":
                 continue
-            arg_type = int if f.name in ("lr_decay_until", "combat_temp_from") else _parse_bool if f.name in ("action_dedup", "async_prep", "async_prep_proc", "actor_bf16", "actor_compile", "actor_cudagraph", "actor_fast", "learner_compile", "stage0_telemetry") else type(getattr(cfg, f.name))
+            arg_type = int if f.name in ("lr_decay_until", "combat_temp_from") else _parse_bool if f.name in ("action_dedup", "async_prep", "async_prep_proc", "actor_bf16", "actor_compile", "actor_cudagraph", "actor_fast", "actor_infer_server", "learner_compile", "stage0_telemetry") else type(getattr(cfg, f.name))
             p.add_argument("--" + f.name.replace("_", "-"), type=arg_type, default=None)
         for f in dataclasses.fields(ModelConfig):
             arg_type = (_parse_bool if f.name in ("public_value_head", "pub_val_stop_grad", "public_value_hl") or isinstance(getattr(cfg.model, f.name), bool)

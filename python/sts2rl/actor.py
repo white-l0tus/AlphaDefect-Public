@@ -168,7 +168,9 @@ class Trajectory:
 _STOP = None
 
 
-def run_actor(rank: int, cfg, weights_path: str, out_queue, stop_event) -> None:
+def run_actor(rank: int, cfg, weights_path: str, out_queue, stop_event, infer_sock: str | None = None) -> None:
+    """infer_sock：config.actor_infer_server 时推理进程的套接字（sts2rl/actor_infer_server.py）；这时采集进程不建网络、不读权重文件、
+    不碰显卡，整批帧发给推理进程。None（默认）时与原来相同，本进程自己持有网络推理。"""
     global _STOP
     _STOP = stop_event
     # 采集进程（连同之后创建的线程和引擎子进程，nice 按线程继承）让学习进程优先用 CPU：
@@ -188,9 +190,9 @@ def run_actor(rank: int, cfg, weights_path: str, out_queue, stop_event) -> None:
             signal.signal(signal.SIGTERM, terminate)
             with open(os.path.join(cfg.run_dir, "engine.log"), "ab") as log:
                 with contextlib.closing(RustCollector(cfg, log)) as env:
-                    _actor_loop(rank, cfg, weights_path, out_queue, stop_event, env)
+                    _actor_loop(rank, cfg, weights_path, out_queue, stop_event, env, infer_sock=infer_sock)
         else:
-            _actor_loop(rank, cfg, weights_path, out_queue, stop_event)
+            _actor_loop(rank, cfg, weights_path, out_queue, stop_event, infer_sock=infer_sock)
     except Exception:
         out_queue.put(("error", rank, traceback.format_exc()))
     finally:
@@ -317,14 +319,23 @@ def luck_ended(o) -> bool:
     return bool(o.done or o.stuck or o.num_actions == 0 or not o.in_combat)
 
 
-def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=None) -> None:
-    torch.set_num_threads(cfg.actor_threads); use_tf32()
+def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=None, infer_sock: str | None = None) -> None:
+    torch.set_num_threads(cfg.actor_threads)
+    client = None
+    if infer_sock is not None:
+        # 共用推理进程（config.actor_infer_server）：本进程只在 CPU 上抽样，不建网络、不读权重文件、不碰显卡（不 use_tf32，免得碰 CUDA）
+        from .actor_infer_server import ActorInferClient, unsupported_reason
+        if (why := unsupported_reason(cfg)) is not None:
+            raise ValueError(f"actor_infer_server 还不支持：{why}")
+        dev = "cpu"
+    else:
+        use_tf32()
+        # actor_device "cuda:1,2,3" spreads actor processes over several GPUs round-robin by rank (multi-GPU rental hosts, 2026-11-25)
+        dev = cfg.actor_device
+        if dev.startswith("cuda:") and "," in dev:
+            ids = dev[5:].split(",")
+            dev = f"cuda:{ids[rank % len(ids)]}"
     parent = os.getppid()
-    # actor_device "cuda:1,2,3" spreads actor processes over several GPUs round-robin by rank (multi-GPU rental hosts, 2026-11-25)
-    dev = cfg.actor_device
-    if dev.startswith("cuda:") and "," in dev:
-        ids = dev[5:].split(",")
-        dev = f"cuda:{ids[rank % len(ids)]}"
     device = torch.device(dev)
     wp = {"net": None, "coef": 0.0, "device": device}     # 胜率势能的模型与系数（随权重换，决策记录 189）
     prog_on = cfg.prog_floor > 0 or any(float(x) > 0 for x in cfg.prog_boss)     # 进度势能（决策记录 191）
@@ -356,7 +367,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
     tape_rng = np.random.default_rng(cfg.seed * 1000 + rank + 9999)     # 整局回放的抽样，同样单独用一份随机数
     tape_dir = os.path.join(cfg.run_dir, "run_replays")
     value_probe = ActorProbe(cfg, rank) if cfg.value_probe else None
-    net = PolicyValueNet(cfg.model).eval()
+    net = PolicyValueNet(cfg.model).eval() if infer_sock is None else None
     # 动作去重（config.action_dedup）：本进程的组批默认值与学习端同一个设置；采集推理的组批另外显式传
     dd = set_dedup(dedup_mode(cfg.action_dedup, cfg.action_dedup_scope))
     _DEDUP_MODE[0] = dd     # 本进程所有动作（采样、取最大、强制探索、搜索出手）都只落在 dd 下的代表候选上，随轨迹标注
@@ -373,8 +384,14 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
     use_ema_act = getattr(cfg, "acting_weights", "y") == "sf_x"
     w_extra: dict = {}
     combat_temp = float(getattr(cfg, "combat_temperature", 1.0)) if getattr(cfg, "combat_temp_ramp", 0) <= 0 else 1.0
+    if infer_sock is not None:
+        client = ActorInferClient(infer_sock, stop_event=stop_event)
     while version < 0 and not stop_event.is_set():
-        version, p, sh = load_weights(net, weights_path, version, wp, use_ema=use_ema_act, co=co, extra_out=w_extra)
+        if client is not None:      # 权重版本、progress、shaping、combat_temp 都问推理进程
+            client.meta()
+            version, p, sh = client.apply_meta(w_extra)
+        else:
+            version, p, sh = load_weights(net, weights_path, version, wp, use_ema=use_ema_act, co=co, extra_out=w_extra)
         _cur_version[0] = version
         if p >= 0:
             progress, shaping = p, sh
@@ -382,8 +399,9 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
             combat_temp = float(w_extra["combat_temp"])
         if version < 0:
             time.sleep(0.2)
-    net.to(device)
-    net.fast = bool(getattr(cfg, "actor_fast", False)) and not bool(getattr(cfg, "actor_cudagraph", False)) and device.type == "cuda"
+    if net is not None:
+        net.to(device)
+        net.fast = bool(getattr(cfg, "actor_fast", False)) and not bool(getattr(cfg, "actor_cudagraph", False)) and device.type == "cuda"
     if co is not None:
         co["mod"].to(device)
     det_rooms = {r for r in cfg.det_greedy_rooms.split(",") if r}     # 整局里按贪心确定性出手的房间（det），默认空
@@ -743,14 +761,33 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
                 # 运气校正的推演帧（config.luck_cv）拼在局面视图之后，同一遍前向得到它们的价值
                 cvo = [b for e in cv_ready for b in e[2]]
                 cvm = np.array([e[0].mode for e in cv_ready for _ in e[2]], dtype=modes.dtype)
-                bt = collate_ragged(Ragged.from_obs(obs + views + cvo, np.concatenate([modes, np.full(len(views), MODE_RUN), cvm])), dedup=dd)
-                batch = bt.to("cpu") if getattr(cfg, "actor_cudagraph", False) else bt.to(device)
-                if net.fast and net.cfg.unified_cand:
-                    upk = unified_packed_meta(bt.core_idx, bt.core_mask, bt.cand_step)
-                    batch.update({k: (torch.from_numpy(v).to(device, non_blocking=True) if isinstance(v, np.ndarray) else v)
-                                  for k, v in upk.items()})
+                r_all = Ragged.from_obs(obs + views + cvo, np.concatenate([modes, np.full(len(views), MODE_RUN), cvm]))
+                if client is not None:
+                    # 共用推理进程：组批、前向都在那边（同一个 collate_ragged + infer_phi），回复带这一批实际用的权重版本
+                    try:
+                        lg_np, vl_np, z_np, sv = client.infer(r_all)
+                    except (ConnectionError, OSError):
+                        if stop_event.is_set():     # 学习进程收尾时推理进程先退了
+                            break
+                        raise
+                    logits, values, z = torch.from_numpy(lg_np), torch.from_numpy(vl_np), torch.from_numpy(z_np)
+                    if sv != version:
+                        version = sv; _cur_version[0] = sv
+                    _, p, sh = client.apply_meta(w_extra)
+                    if p >= 0:
+                        progress, shaping = p, sh
+                    if "combat_temp" in w_extra:
+                        combat_temp = float(w_extra["combat_temp"])
+                else:
+                    bt = collate_ragged(r_all, dedup=dd)
+                    batch = bt.to("cpu") if getattr(cfg, "actor_cudagraph", False) else bt.to(device)
+                    if net.fast and net.cfg.unified_cand:
+                        upk = unified_packed_meta(bt.core_idx, bt.core_mask, bt.cand_step)
+                        batch.update({k: (torch.from_numpy(v).to(device, non_blocking=True) if isinstance(v, np.ndarray) else v)
+                                      for k, v in upk.items()})
                 with torch.no_grad():
-                    logits, values, z = infer_phi(net, batch, cfg, device)     # actor_bf16：前向 bf16，输出转回 fp32
+                    if client is None:
+                        logits, values, z = infer_phi(net, batch, cfg, device)     # actor_bf16：前向 bf16，输出转回 fp32
                     values_cv = values[len(ids) + len(views):].float().cpu().numpy() if cvo else None
                     logits, values = logits[:len(ids)], values[:len(ids)]
                     if combat_temp != 1.0:
@@ -1029,6 +1066,8 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
                     solver.refresh()
                 if os.getppid() != parent:       # 学习进程已退出（含被强行终止），不再空转
                     break
+                if client is not None:      # 共用推理进程：版本等随每次推理回复更新
+                    continue
                 v, p, sh = load_weights(net, weights_path, version, wp, use_ema=use_ema_act, co=co, extra_out=w_extra)
                 if v != version:
                     version = v; _cur_version[0] = v
@@ -1040,6 +1079,8 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
                 if p >= 0:
                     progress, shaping = p, sh
     finally:
+        if client is not None:
+            client.close()
         if cfg.env_backend != "rust":
             env.close()
         if srch is not None:

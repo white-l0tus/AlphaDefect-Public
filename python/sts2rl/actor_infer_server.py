@@ -1,0 +1,548 @@
+"""采集进程共用的显卡推理进程（config.actor_infer_server，2026-12-11）。
+
+为什么：4×4090 机上每个采集进程各开一个 CUDA 上下文、各放一份网络（每个 1.2–1.8 GiB 显存），显存只够 14–18 个采集进程，
+上百个 CPU 核闲着，采集只有约 15k 步/秒，而 3 卡 DDP 的学习端能吃 35k+。打开 actor_infer_server 后：
+  - 每块推理卡一个推理进程（actor_device "cuda:3" 一个，"cuda:2,3" 两个，"cpu" 一个 CPU 推理进程，单元测试用），只有它持有网络；
+  - 采集进程只管引擎、抽样与轨迹，不碰显卡（不建 PolicyValueNet、不读权重文件、不建 CUDA 上下文），经 Unix 套接字把整批帧
+    （Ragged）发给第 rank % 推理进程数 个推理进程，收回 (对数几率, 价值, 牌组打分对数几率, 权重版本)。
+推理进程的凑批同 sts2rl.infer.serve：收到第一个请求后，等到所有已连接的采集进程都在等（采集进程同步，一次一个请求在途），
+或等满 actor_infer_wait_ms，或凑满 actor_infer_max_rows 帧，就合成一批（Ragged.concat → collate_ragged → actor.infer_phi，
+与采集进程本地推理同一个函数，actor_bf16 / actor_fast / actor_compile / actor_cudagraph 照旧生效），再按请求切开回复。
+权重热换：两批之间按 actor.load_weights 的办法（修改时间没变不读，读时 mmap）查权重文件，换在原网络上（编译图、CUDA Graph 照常可用）；
+每个回复都带这一批实际用的权重版本，采集进程据此记轨迹的 vers、v_send，学习端的落后版本统计照旧准确。
+还不支持（start_runtime 直接报错）：skip_easy（结果头）、wp_shaping > 0（胜率模型随权重换）、search_collect_rooms（采集端搜索要本地网络）。
+
+线上协议（小端；外层帧同 sts2rl.infer：u32 长度（不含这 4 字节）+ u8 类型 + 内容；不用 pickle）：
+  类型 1 推理请求：u32 N、u32 数组个数 K，再 K 段，每段 = u8 键号、u8 数据类型号、u8 维数 D、u8 0、u32 各维[D]、数据（补 0 到 8 字节对齐）。
+    键号：0 header [N, H]、1 每帧记录数 [N]、2 每帧候选数 [N]、3 tok_ints、4 tok_feats、5 tok_priv、6 cand_ints、7 cand_feats、8 mode [N]、
+    9 tac_glob、10 tac_cand（后两段只在 Rust 战术计算扩展块存在时有）。各数组按原数据类型、原列数原样发送，推理进程还原的 Ragged 与采集端逐位相同。
+    回复类型 1：u32 N、u32 宽度 W、u32 z 列数（0 为 [N]）、u32 0、i64 权重版本、f64 progress、f64 shaping、f64 combat_temp（没有为 NaN），
+    接着对数几率 f32[N, W]（W 为本请求的最大候选数，同本地组批的宽度）、价值 f32[N]、牌组打分对数几率 f32[N]。
+  类型 3 权重信息：回复类型 3：i64 版本（还没有权重为 −1）、f64 progress、f64 shaping、f64 combat_temp。
+  类型 2 统计：回复类型 2，JSON。类型 9 出错：回复内容为 UTF-8 错误文本（推理进程不退出）。
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+import math
+import os
+import selectors
+import socket
+import struct
+import time
+import traceback
+
+import numpy as np
+
+from .features import Ragged
+from .infer import _recv_msg, _send
+
+T_INFER, T_STATS, T_META, T_ERROR = 1, 2, 3, 9
+_KEYS = ("header", "tok_counts", "cand_counts", "tok_ints", "tok_feats", "tok_priv", "cand_ints", "cand_feats", "mode",
+         "tac_glob", "tac_cand")
+_DTYPES = tuple(np.dtype(x) for x in ("<i4", "<i8", "<f4", "<f8", "|b1", "|u1", "|i1", "<i2", "<u2", "<f2", "<u4", "<u8"))
+_DT_ID = {d.str: i for i, d in enumerate(_DTYPES)}
+_HEAD = struct.Struct("<II")
+_RESP = struct.Struct("<IIIIqddd")
+_META = struct.Struct("<qddd")
+
+
+def _pad8(n: int) -> int:
+    return (-n) % 8
+
+
+# ---------------------------------------------------------------- 线上编码
+
+def encode_request(r: Ragged) -> list:
+    """Ragged → 推理请求的内容（若干段，直接交给 infer._send）。"""
+    arrs = [("header", r.header), ("tok_counts", np.diff(r.tok_off)), ("cand_counts", np.diff(r.cand_off)),
+            ("tok_ints", r.tok_ints), ("tok_feats", r.tok_feats), ("tok_priv", r.tok_priv), ("cand_ints", r.cand_ints),
+            ("cand_feats", r.cand_feats), ("mode", r.modes())]
+    if r.tac_glob is not None:
+        arrs += [("tac_glob", r.tac_glob), ("tac_cand", r.tac_cand)]
+    parts: list = [_HEAD.pack(len(r), len(arrs))]
+    for k, a in arrs:
+        a = np.ascontiguousarray(a)
+        if a.dtype.str not in _DT_ID:
+            raise TypeError(f"推理请求不支持数据类型 {a.dtype}（{k}）")
+        parts.append(struct.pack(f"<BBBB{a.ndim}I", _KEYS.index(k), _DT_ID[a.dtype.str], a.ndim, 0, *a.shape))
+        parts.append(b"\0" * _pad8(4 + 4 * a.ndim))
+        if a.nbytes:
+            parts.append(a)
+        if (p := _pad8(a.nbytes)):
+            parts.append(b"\0" * p)
+    return parts
+
+
+def decode_request(buf) -> Ragged:
+    N, K = _HEAD.unpack_from(buf, 0)
+    off = _HEAD.size + _pad8(_HEAD.size)
+    got: dict = {}
+    for _ in range(K):
+        key, dt, nd, _z = struct.unpack_from("<BBBB", buf, off)
+        shape = struct.unpack_from(f"<{nd}I", buf, off + 4)
+        off += 4 + 4 * nd
+        off += _pad8(4 + 4 * nd)
+        dtype = _DTYPES[dt]
+        count = int(np.prod(shape)) if nd else 1
+        a = np.frombuffer(buf, dtype=dtype, count=count, offset=off).reshape(shape)
+        off += a.nbytes + _pad8(a.nbytes)
+        got[_KEYS[key]] = a
+    tok_off = np.concatenate([[0], np.cumsum(got["tok_counts"])]).astype(np.int64)
+    cand_off = np.concatenate([[0], np.cumsum(got["cand_counts"])]).astype(np.int64)
+    tac = {k: got[k] for k in ("tac_glob", "tac_cand") if k in got}
+    r = Ragged(got["header"], got["tok_ints"], got["tok_feats"], got["tok_priv"], tok_off, got["cand_ints"], got["cand_feats"],
+               cand_off, got["mode"].astype(np.int64, copy=False), **tac)
+    if len(r) != N:
+        raise ValueError(f"推理请求帧数不符：头部 {N}，数组 {len(r)}")
+    return r
+
+
+def server_devices(spec: str) -> list[str]:
+    """actor_device → 推理进程的设备表："cpu" → ["cpu"]；"cuda" → ["cuda"]；"cuda:3" → ["cuda:3"]；
+    "cuda:2,3"（或 "cuda:2,cuda:3"）→ ["cuda:2", "cuda:3"]（同一块卡写两遍就开两个推理进程）。采集进程 rank 连第 rank % 个数 个。"""
+    spec = str(spec).strip()
+    if not spec.startswith("cuda"):
+        return [spec]
+    out = []
+    for p in spec.split(","):
+        p = p.strip()
+        if not p:
+            continue
+        out.append(p if p.startswith("cuda") else f"cuda:{p}")
+    return out
+
+
+def unsupported_reason(cfg) -> str | None:
+    """actor_infer_server 还没接上的功能（要采集进程本地持有网络或随权重换的辅助模型）：有就返回说明，没有返回 None。"""
+    bad = []
+    if cfg.skip_easy:
+        bad.append("skip_easy（跳过稳赢战斗要本地的结果头 CombatOutcomeHeads 与 net.forward_all）")
+    if cfg.wp_shaping > 0:
+        bad.append("wp_shaping > 0（胜率势能模型随权重文件换，采集进程不读权重文件）")
+    if cfg.search_collect_rooms:
+        bad.append("search_collect_rooms（采集端搜索要本地网络）")
+    return "；".join(bad) if bad else None
+
+
+# ---------------------------------------------------------------- 推理进程
+
+class _Conn:
+    __slots__ = ("sock", "name")
+
+    def __init__(self, sock, name):
+        self.sock, self.name = sock, name
+
+
+class ActorInferServer:
+    """一个推理进程的全部状态：网络、权重版本、套接字、凑批与统计。serve() 跑主循环。见模块说明。"""
+
+    def __init__(self, cfg, device: str, weights_path: str, sock_path: str, wait_ms: float | None = None,
+                 max_rows: int | None = None, log=print):
+        import torch
+
+        from .features import dedup_mode, set_dedup
+        from .model import PolicyValueNet, use_tf32
+        self.torch = torch
+        self.cfg = cfg
+        self.device = torch.device(device)
+        self.cuda = self.device.type == "cuda"
+        self.weights_path, self.sock_path = str(weights_path), str(sock_path)
+        self.wait = (cfg.actor_infer_wait_ms if wait_ms is None else wait_ms) / 1000.0
+        self.max_rows = max(1, int(cfg.actor_infer_max_rows if max_rows is None else max_rows))
+        self.log = log
+        if self.cuda:
+            if self.device.index is not None:
+                torch.cuda.set_device(self.device)
+            use_tf32()
+        else:
+            torch.set_num_threads(max(1, int(cfg.actor_threads)))
+        if getattr(cfg, "actor_compile", False):
+            if hasattr(torch._dynamo.config, "recompile_limit"):
+                torch._dynamo.config.recompile_limit = 8
+            if hasattr(torch._inductor.config.triton, "mix_order_reduction"):
+                torch._inductor.config.triton.mix_order_reduction = False
+        # 组批的动作去重与采集进程相同（采集进程按同一个配置算 dd，抽样只落在 dd 的代表候选上）
+        self.dd = set_dedup(dedup_mode(cfg.action_dedup, cfg.action_dedup_scope))
+        self.net = PolicyValueNet(cfg.model).eval()     # 建网顺带设好 features 的组批开关（ATTEND、XMEM 等），同采集进程
+        self.use_ema = getattr(cfg, "acting_weights", "y") == "sf_x"
+        self.version, self.progress, self.shaping, self.combat_temp = -1, float(cfg.progress_init), 0.0, float("nan")
+        self.extra: dict = {}
+        self.poll_weights(force=True)
+        self.net.to(self.device)
+        self.net.fast = bool(getattr(cfg, "actor_fast", False)) and not bool(getattr(cfg, "actor_cudagraph", False)) and self.cuda
+        self.lis = None
+        self.st = {"batches": 0, "rows": 0, "reqs": 0, "t_wait": 0.0, "t_recv": 0.0, "t_collate": 0.0, "t_fwd": 0.0, "t_send": 0.0,
+                   "reloads": 0, "errors": 0, "clients": 0, "t0": time.time(), "device": str(self.device), "max_rows": self.max_rows,
+                   "wait_ms": self.wait * 1000.0, "rows_hist": {}}
+        self._last_poll = time.perf_counter()
+
+    # -- 权重
+    def poll_weights(self, force: bool = False) -> bool:
+        """查权重文件（同 actor.load_weights：修改时间没变不读）；换了返回真。force：不按时间节流。"""
+        from .actor import load_weights
+        now = time.perf_counter()
+        if not force and now - getattr(self, "_last_poll", 0.0) < 0.05:
+            return False
+        self._last_poll = now
+        v, p, sh = load_weights(self.net, self.weights_path, self.version, None, use_ema=self.use_ema, co=None, extra_out=self.extra)
+        if p >= 0:
+            self.progress, self.shaping = float(p), float(sh)
+        self.combat_temp = float(self.extra.get("combat_temp", float("nan")))
+        if v != self.version:
+            changed = self.version >= 0
+            self.version = v
+            self.net.to(self.device)        # 权重载入在原参数上（load_state 原地拷贝），编译图、CUDA Graph 照常可用；这里只是保险
+            if changed and hasattr(self, "st"):
+                self.st["reloads"] += 1
+            return True
+        return False
+
+    def meta(self) -> tuple[int, float, float, float]:
+        return self.version, self.progress, self.shaping, self.combat_temp
+
+    # -- 前向
+    def _to_device(self, bt) -> dict:
+        torch = self.torch
+        if getattr(self.cfg, "actor_cudagraph", False):
+            batch = bt.to("cpu")        # CUDAGraphActorRunner 自己在 CPU 上补齐再按数据类型一次拷
+        elif self.cuda:
+            from .infer import batch_to_packed
+            batch = batch_to_packed(bt, self.device, pin=True)      # 按数据类型拼块，每种一次拷到显卡
+            if len(bt.groups) == 1 and np.array_equal(bt.groups[0][0], np.arange(len(bt.core_idx))):
+                batch["identity_group_idx"] = batch["groups"][0][0]     # 同 Batch.to：单组恒等顺序免得前向里等显卡
+        else:
+            batch = bt.to(self.device)
+        if self.net.fast and self.net.cfg.unified_cand:
+            from .model import unified_packed_meta
+            upk = unified_packed_meta(bt.core_idx, bt.core_mask, bt.cand_step)
+            batch.update({k: (torch.from_numpy(v).to(self.device, non_blocking=True) if isinstance(v, np.ndarray) else v)
+                          for k, v in upk.items()})
+        return batch
+
+    def forward(self, r: Ragged) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """一批 Ragged → (对数几率 f32[N, W], 价值 f32[N], 牌组打分对数几率 f32[N])，同采集进程本地的组批与 infer_phi。"""
+        from .actor import infer_phi
+        from .features import collate_ragged
+        torch = self.torch
+        t0 = time.perf_counter()
+        bt = collate_ragged(r, dedup=self.dd)
+        batch = self._to_device(bt)
+        t1 = time.perf_counter()
+        with torch.no_grad():
+            logits, values, z = infer_phi(self.net, batch, self.cfg, self.device)
+            out = logits.float().cpu().numpy(), values.float().cpu().numpy(), z.float().cpu().numpy()
+        self.st["t_collate"] += t1 - t0
+        self.st["t_fwd"] += time.perf_counter() - t1
+        return out
+
+    # -- 套接字
+    def bind(self) -> None:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.sock_path)
+        lis = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        lis.bind(self.sock_path)
+        lis.listen(512)
+        lis.setblocking(False)
+        self.lis = lis
+
+    def stats(self) -> dict:
+        s = dict(self.st)
+        b = max(1, s["batches"])
+        s.update(version=self.version, uptime=time.time() - s["t0"], avg_batch_rows=s["rows"] / b, avg_batch_reqs=s["reqs"] / b,
+                 collate_ms=1000 * s["t_collate"] / b, fwd_ms=1000 * s["t_fwd"] / b, send_ms=1000 * s["t_send"] / b)
+        return s
+
+    def stats_line(self) -> str:
+        s = self.stats()
+        return (f"推理进程 {s['device']}：第 {s['version']} 版，{s['clients']} 个采集进程，{s['batches']} 批 {s['rows']} 帧"
+                f"（每批 {s['avg_batch_rows']:.1f} 帧 / {s['avg_batch_reqs']:.1f} 个请求），组批 {s['collate_ms']:.2f} 毫秒、"
+                f"前向 {s['fwd_ms']:.2f} 毫秒、回复 {s['send_ms']:.2f} 毫秒每批，等请求共 {s['t_wait']:.1f} 秒，换权重 {s['reloads']} 次，出错 {s['errors']} 次")
+
+    def serve(self, stop=None, stats_every: float = 60.0) -> dict:
+        """主循环，直到 stop() 为真或学习进程退出。凑批规则见模块说明。返回统计。"""
+        if self.lis is None:
+            self.bind()
+        parent = os.getppid()
+        sel = selectors.DefaultSelector()
+        sel.register(self.lis, selectors.EVENT_READ, None)
+        conns: dict[int, _Conn] = {}
+        pending: list[tuple[_Conn, Ragged, float]] = []
+        st = self.st
+        last_log = time.time()
+
+        def close(c: _Conn):
+            with contextlib.suppress(Exception):
+                sel.unregister(c.sock)
+            with contextlib.suppress(Exception):
+                c.sock.close()
+            conns.pop(id(c), None)
+            st["clients"] = len(conns)
+
+        def meta_bytes() -> bytes:
+            return _META.pack(*self.meta())
+
+        def launch():
+            nonlocal pending
+            take, rows = 0, 0
+            while take < len(pending) and (take == 0 or rows + len(pending[take][1]) <= self.max_rows):
+                rows += len(pending[take][1]); take += 1
+            reqs, pending = pending[:take], pending[take:]
+            self.poll_weights()     # 两批之间换权重：这一批整批用同一个版本
+            err = None
+            try:
+                r = reqs[0][1] if len(reqs) == 1 else Ragged.concat([q for _, q, _ in reqs])
+                logits, values, z = self.forward(r)
+            except Exception:
+                err = traceback.format_exc()
+                st["errors"] += 1
+                self.log(f"推理进程出错：{err}")
+            t2 = time.perf_counter()
+            i = 0
+            hdr_meta = self.meta()
+            for c, q, _ in reqs:
+                n = len(q)
+                try:
+                    if err is not None:
+                        _send(c.sock, T_ERROR, [err.encode()])
+                    else:
+                        w = max(1, int(np.diff(q.cand_off).max(initial=0)))
+                        zz = z[i:i + n]
+                        zk = 0 if zz.ndim == 1 else int(np.prod(zz.shape[1:]))
+                        _send(c.sock, T_INFER, [_RESP.pack(n, w, zk, 0, *hdr_meta), np.ascontiguousarray(logits[i:i + n, :w], np.float32),
+                                                np.ascontiguousarray(values[i:i + n], np.float32), np.ascontiguousarray(zz, np.float32)])
+                except OSError:
+                    close(c)
+                i += n
+            st["t_send"] += time.perf_counter() - t2
+            st["batches"] += 1; st["rows"] += i; st["reqs"] += len(reqs)
+            k = str(1 << max(0, (i - 1).bit_length()))
+            st["rows_hist"][k] = st["rows_hist"].get(k, 0) + 1
+
+        try:
+            while stop is None or not stop():
+                now = time.perf_counter()
+                if pending and self.version >= 0:
+                    timeout = max(0.0, pending[0][2] + self.wait - now)
+                else:
+                    timeout = 0.05 if pending else 0.2
+                tw = time.perf_counter()
+                events = sel.select(timeout)
+                st["t_wait"] += time.perf_counter() - tw
+                for key, _ in events:
+                    if key.data is None:
+                        while True:
+                            try:
+                                s, _ = self.lis.accept()
+                            except (BlockingIOError, InterruptedError):
+                                break
+                            s.setblocking(True)
+                            c = _Conn(s, f"c{len(conns)}")
+                            conns[id(c)] = c
+                            sel.register(s, selectors.EVENT_READ, c)
+                            st["clients"] = len(conns)
+                        continue
+                    c = key.data
+                    tr = time.perf_counter()
+                    try:
+                        typ, body = _recv_msg(c.sock)
+                    except (ConnectionError, OSError):
+                        close(c)
+                        continue
+                    try:
+                        if typ == T_INFER:
+                            pending.append((c, decode_request(body), time.perf_counter()))
+                        elif typ == T_META:
+                            if self.version < 0:
+                                self.poll_weights(force=True)
+                            _send(c.sock, T_META, [meta_bytes()])
+                        elif typ == T_STATS:
+                            _send(c.sock, T_STATS, [json.dumps(self.stats()).encode()])
+                        else:
+                            _send(c.sock, T_ERROR, [f"不认识的消息类型 {typ}".encode()])
+                    except OSError:
+                        close(c)
+                    except Exception:
+                        st["errors"] += 1
+                        with contextlib.suppress(OSError):
+                            _send(c.sock, T_ERROR, [traceback.format_exc().encode()])
+                    st["t_recv"] += time.perf_counter() - tr
+                if self.version < 0:
+                    self.poll_weights()
+                if pending and self.version >= 0:
+                    # 凑批：所有已连接的采集进程都在等（各自一个请求在途），或凑满最大帧数，或最早的请求等满 wait
+                    while pending and (len(pending) >= len(conns) or sum(len(q) for _, q, _ in pending) >= self.max_rows
+                                       or time.perf_counter() >= pending[0][2] + self.wait):
+                        launch()
+                elif not pending:
+                    self.poll_weights()     # 空闲时也换，下一批不用等读文件
+                if stats_every and time.time() - last_log >= stats_every:
+                    last_log = time.time()
+                    self.log(self.stats_line())
+                if os.getppid() != parent:      # 学习进程已退出（含被强行终止）
+                    break
+        finally:
+            sel.close()
+            for c in list(conns.values()):
+                with contextlib.suppress(Exception):
+                    c.sock.close()
+            self.close()
+        return self.stats()
+
+    def close(self) -> None:
+        if self.lis is not None:
+            with contextlib.suppress(Exception):
+                self.lis.close()
+            self.lis = None
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.sock_path)
+
+
+def run_actor_infer_server(server_idx: int, device_str: str, cfg, weights_path: str, sock_path: str, ready_conn, stop_event) -> None:
+    """推理进程入口（spawn 子进程）：建网、载入权重、监听 sock_path，就绪后经 ready_conn 回 ("ok", sock_path)（出错回 ("error", 堆栈)），
+    一直服务到 stop_event 置位或学习进程退出；退出时删掉套接字文件。"""
+    def log(msg):
+        print(f"[推理进程 {server_idx}] {msg}", flush=True)
+    srv = None
+    try:
+        srv = ActorInferServer(cfg, device_str, weights_path, sock_path, log=log)
+        srv.bind()
+        log(f"就绪：{sock_path}（{device_str}，第 {srv.version} 版，凑批最多等 {srv.wait * 1000:.2f} 毫秒、最多 {srv.max_rows} 帧，"
+            f"bf16={bool(cfg.actor_bf16)} fast={srv.net.fast} compile={bool(cfg.actor_compile)} cudagraph={bool(cfg.actor_cudagraph)}）")
+        ready_conn.send(("ok", sock_path))
+        ready_conn.close()
+        srv.serve(stop=stop_event.is_set)
+        log("退出：" + srv.stats_line())
+    except Exception:
+        tb = traceback.format_exc()
+        log(f"出错退出：{tb}")
+        with contextlib.suppress(Exception):
+            ready_conn.send(("error", tb))
+    finally:
+        if srv is not None:
+            srv.close()
+        else:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(sock_path)
+
+
+def start_servers(cfg, ctx, weights_path, stop_event, timeout: float = 600.0) -> tuple[list, list[str]]:
+    """按 actor_device 开推理进程（spawn），等它们都在监听。返回 (进程表, 套接字路径表)；采集进程 rank 用第 rank % 个数 个套接字。
+    套接字放在权重文件旁边：<权重文件名去后缀>_ais<i>.sock（/dev/shm 下，学习进程退出时按这个名字清理）。"""
+    if (why := unsupported_reason(cfg)) is not None:
+        raise ValueError(f"actor_infer_server 还不支持：{why}")
+    devs = server_devices(cfg.actor_device)
+    wp = str(weights_path)
+    base = os.path.splitext(wp)[0]
+    procs, socks, conns = [], [], []
+    try:
+        for i, dev in enumerate(devs):
+            path = f"{base}_ais{i}.sock"
+            rx, tx = ctx.Pipe(duplex=False)
+            p = ctx.Process(target=run_actor_infer_server, args=(i, dev, cfg, wp, path, tx, stop_event), daemon=True,
+                            name=f"actor-infer-{i}")
+            p.start()
+            tx.close()
+            procs.append(p); socks.append(path); conns.append(rx)
+        t_end = time.time() + timeout
+        for i, (p, rx) in enumerate(zip(procs, conns)):
+            while not rx.poll(0.5):
+                if not p.is_alive():
+                    raise RuntimeError(f"推理进程 {i}（{devs[i]}）启动时退出了（退出码 {p.exitcode}）")
+                if time.time() > t_end:
+                    raise RuntimeError(f"推理进程 {i}（{devs[i]}）{timeout:.0f} 秒内没有就绪")
+            try:
+                status, info = rx.recv()
+            except EOFError:
+                raise RuntimeError(f"推理进程 {i}（{devs[i]}）启动时退出了（退出码 {p.exitcode}）") from None
+            if status != "ok":
+                raise RuntimeError(f"推理进程 {i}（{devs[i]}）启动失败：\n{info}")
+    except BaseException:
+        for p in procs:
+            with contextlib.suppress(Exception):
+                p.kill()
+        for s in socks:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(s)
+        raise
+    finally:
+        for rx in conns:
+            with contextlib.suppress(Exception):
+                rx.close()
+    print(f"采集推理：{len(procs)} 个推理进程（{', '.join(devs)}），采集进程不占显卡、不建 CUDA 上下文", flush=True)
+    return procs, socks
+
+
+# ---------------------------------------------------------------- 客户端（采集进程）
+
+class ActorInferClient:
+    """采集进程的客户端（同步：一次一个请求）。不建网络、不读权重文件、不碰 CUDA（只用 numpy 与套接字）。
+    infer(r) → (对数几率 f32[N, W], 价值 f32[N], 牌组打分对数几率 f32[N], 权重版本)；last_meta 为这次回复带的
+    (版本, progress, shaping, combat_temp)。"""
+
+    def __init__(self, path: str, timeout: float = 120.0, stop_event=None):
+        self.path = path
+        t_end = time.time() + timeout
+        while True:
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                self.sock.connect(path)
+                break
+            except (FileNotFoundError, ConnectionRefusedError):
+                self.sock.close()
+                if time.time() > t_end or (stop_event is not None and stop_event.is_set()):
+                    raise
+                time.sleep(0.1)
+        self.last_meta: tuple[int, float, float, float] = (-1, -1.0, 0.0, float("nan"))
+        self.n_req = self.n_rows = 0
+        self.t_wait = 0.0
+
+    def _call(self, typ: int, parts: list) -> tuple[int, bytearray]:
+        _send(self.sock, typ, parts)
+        rt, body = _recv_msg(self.sock)
+        if rt == T_ERROR:
+            raise RuntimeError("采集推理进程出错：" + bytes(body).decode("utf-8", "replace"))
+        if rt != typ:
+            raise RuntimeError(f"采集推理进程回复类型 {rt}，应为 {typ}")
+        return rt, body
+
+    def infer(self, r: Ragged) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+        t0 = time.perf_counter()
+        _, body = self._call(T_INFER, encode_request(r))
+        n, w, zk, _z, version, progress, shaping, ctemp = _RESP.unpack_from(body, 0)
+        off = _RESP.size
+        logits = np.frombuffer(body, np.float32, n * w, off).reshape(n, w); off += 4 * n * w
+        values = np.frombuffer(body, np.float32, n, off); off += 4 * n
+        zc = max(1, zk)
+        z = np.frombuffer(body, np.float32, n * zc, off)
+        z = z if zk == 0 else z.reshape(n, zk)
+        self.last_meta = (int(version), float(progress), float(shaping), float(ctemp))
+        self.t_wait += time.perf_counter() - t0
+        self.n_req += 1; self.n_rows += n
+        return logits, values, z, int(version)
+
+    def meta(self) -> tuple[int, float, float, float]:
+        """(权重版本（还没有为 −1）, progress, shaping, combat_temp（没有为 NaN）)。"""
+        _, body = self._call(T_META, [])
+        self.last_meta = tuple(_META.unpack_from(body, 0))
+        self.last_meta = (int(self.last_meta[0]), *map(float, self.last_meta[1:]))
+        return self.last_meta
+
+    def apply_meta(self, extra_out: dict | None = None) -> tuple[int, float, float]:
+        """last_meta → (版本, progress, shaping)，combat_temp 有就写进 extra_out（同 actor.load_weights 的 extra_out）。"""
+        v, p, sh, ct = self.last_meta
+        if extra_out is not None:
+            if math.isnan(ct):
+                extra_out.pop("combat_temp", None)
+            else:
+                extra_out["combat_temp"] = ct
+        return v, p, sh
+
+    def stats(self) -> dict:
+        _, body = self._call(T_STATS, [])
+        return json.loads(bytes(body))
+
+    def close(self) -> None:
+        with contextlib.suppress(Exception):
+            self.sock.close()
