@@ -34,6 +34,10 @@ if TYPE_CHECKING:
 
 CHECK_EVERY_S = 5.0     # 무응답 엔진 점검 주기(evaluator.play와 같다)
 GATHER_S = 0.002        # 프레임 모아 받기(evaluator.play와 같다)
+# STS2EVAL_LOCKSTEP=1: 살아 있는 슬롯의 프레임이 모두 올 때까지 모으고 슬롯 순으로 조립한다. 배치 모양이 로짓의 마지막 비트를
+# 바꾸므로(CPU에서 약 2e-5) 기본 모드는 동점에 가까운 후보가 타이밍에 따라 갈린다. 실행끼리 비트 단위로 대조할 때만 켠다(느려진다).
+LOCKSTEP_ENV = "STS2EVAL_LOCKSTEP"
+LOCKSTEP_GATHER_S = 120.0       # 응답 없는 슬롯이 있어도 바깥 루프의 시간 한도 검사로 돌아간다
 POLL_S = 1.0
 
 
@@ -201,6 +205,7 @@ class PyDriver:
         for slot in range(len(pool)):
             launch(slot)
         next_check = clock() + CHECK_EVERY_S
+        gather = LOCKSTEP_GATHER_S if os.environ.get(LOCKSTEP_ENV) == "1" else GATHER_S
         while (inflight or ready) and not (stop is not None and stop.is_set()):
             for f in pool.poll(timeout=POLL_S):
                 receive(f)
@@ -211,7 +216,7 @@ class PyDriver:
                     if run is not None and s not in killed and clock() - run.t0 > lim.time_s + lim.kill_grace_s:
                         killed.add(s)
                         pool.kill(s, f"{lim.time_s:.0f}초 초과({run.steps}스텝), 엔진 무응답으로 프로세스 종료")
-            deadline = clock() + GATHER_S
+            deadline = clock() + gather
             while ready and inflight and clock() < deadline:
                 for f in pool.poll(timeout=max(0.0, deadline - clock())):
                     receive(f)
@@ -220,7 +225,7 @@ class PyDriver:
         return out
 
     def _act(self, live: dict[int, RunCtx], ready: dict[int, Frame], inflight: set[int]) -> None:
-        slots = list(ready)
+        slots = sorted(ready) if os.environ.get(LOCKSTEP_ENV) == "1" else list(ready)
         frames = [ready[s] for s in slots]
         kw = {"want": self.want} if self.select is None else {"select": self.select, "want": self.want}
         acts, pout = self.runner.act([f.obs for f in frames], [f.kind for f in frames], **kw)
