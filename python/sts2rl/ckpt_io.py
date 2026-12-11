@@ -35,6 +35,7 @@ from .content import CATALOG_VERSION, remap_columns
 from .model import ModelConfig, PolicyValueNet
 from .model_state import checkpoint_content_names, load_state, zero_new_vocab
 from .optim_setup import align_opt_groups, switch_groups_of
+from .vocab_compat import checkpoint_vocab_size, expand_checkpoint, pad_optimizer_rows
 
 # 检查点开始记录词表大小（vocab_n）之前，词表都是 v0.107.1 的 1,873 项
 VOCAB_N_LEGACY = 1873
@@ -103,12 +104,21 @@ def teacher_model_config(tb: dict, student_mcfg: ModelConfig) -> ModelConfig:
     return ModelConfig(**{k: v for k, v in mc.items() if k in names})
 
 
+def expand_teacher(tb: dict, t_mcfg: ModelConfig, vocab_size: int) -> tuple[dict, ModelConfig]:
+    """교사 검사점의 어휘 표가 학생보다 작으면 학생 크기로 늘린다(안 늘리면 새 ID 가 마지막 행으로 눌린다)."""
+    old = checkpoint_vocab_size(tb, t_mcfg.vocab_size)
+    if old >= vocab_size:
+        return tb, t_mcfg
+    return expand_checkpoint(tb, vocab_size, old), dataclasses.replace(t_mcfg, vocab_size=vocab_size)
+
+
 def build_teacher(tb: dict, student_mcfg: ModelConfig, device) -> PolicyValueNet:
     """战斗锚定 / 跨架构老师 KL 的冻结老师网络：按老师检查点自己的配置建网（teacher_model_config），
     建网前后保存、恢复 features.ATTEND（PolicyValueNet.__init__ 会改这个全局开关，不能让老师改了学生的组批）；
     局外注意力扩展（macro_attend）必须与学生相同（同一批数据喂两个网络，组批的 attend 只有一个）。
     权重取滑动平均（ema / ema_state，盖在 state 上：滑动平均里没有的 hl_beta 等取 state 的），没有滑动平均时取 state。"""
     t_mcfg = teacher_model_config(tb, student_mcfg)
+    tb, t_mcfg = expand_teacher(tb, t_mcfg, student_mcfg.vocab_size)
     if bool(t_mcfg.macro_attend) != bool(student_mcfg.macro_attend):
         raise SystemExit(f"老师检查点的 macro_attend={t_mcfg.macro_attend} 与学生的 macro_attend={student_mcfg.macro_attend} 不同："
                          "两者吃同一批数据，组批的局外注意力扩展只能有一种（决策记录 262）")
@@ -154,6 +164,11 @@ def load_resume(net, opt, groups: list, cfg, ckpt: Path, device, vocab_n: int) -
     if not ckpt.exists():
         return rs
     blob = torch.load(ckpt, map_location=device, weights_only=False)
+    # 어휘 표를 늘려 이어 학습(웜스타트): 가중치·EMA 는 여기서, 옵티마이저 모멘트는 적재 뒤에 늘린다. 줄이면 ValueError
+    old_size = checkpoint_vocab_size(blob, net.cfg.vocab_size)
+    if old_size != net.cfg.vocab_size:
+        blob = expand_checkpoint(blob, net.cfg.vocab_size, old_size)
+        print(f"어휘 표 확장 {old_size} → {net.cfg.vocab_size} 행: 기존 행은 그대로, 새 행은 0", flush=True)
     # 换了游戏版本（内容目录）时，内容先验的列按特征名对齐（content.remap_columns）；权重、Adam 的矩、Muon 的动量、滑动平均都要对齐
     cn_old = checkpoint_content_names(net, blob["state"].get("content_proj.weight"), blob.get("content_names"))
     cn_remap = (lambda t: remap_columns(t, cn_old, net.content_names)[0]) if cn_old is not None and cn_old != net.content_names else None
@@ -202,6 +217,7 @@ def load_resume(net, opt, groups: list, cfg, ckpt: Path, device, vocab_n: int) -
         new_x = switch_groups_of(cfg.model.__dict__)
         sd = align_opt_groups(blob["opt"], old_x, new_x, [len(g) for g in groups])
         opt.load_state_dict(sd)
+        pad_optimizer_rows(opt, net)
         # 参数比检查点里的宽（内容先验追加了特征列，决策记录 180）：Adam 的一、二阶矩按新形状补 0；
         # 换了游戏版本时内容先验的列按特征名对齐（cn_remap，v0.113.0 起）
         for p in net.parameters():

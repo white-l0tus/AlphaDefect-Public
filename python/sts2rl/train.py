@@ -36,6 +36,7 @@ from .solver_pool import LabelStats
 from .config import TrainConfig
 from .distill import DistillBuffer
 from .features import Ragged, collate_ragged, dedup_mode, dedup_rows, set_dedup
+from .vocab_compat import vocab_target_size
 from .greedy import rep_actions
 from .catalog import Catalog
 from . import features as _features
@@ -413,6 +414,10 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
     else:
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     run_dir = Path(cfg.run_dir); run_dir.mkdir(parents=True, exist_ok=True)
+    vocab_n = Catalog().vocab_size
+    if vocab_n > cfg.model.vocab_size:      # 어휘가 표보다 커졌다: config.json·망·액터를 만들기 전에 늘린다(가중치는 load_resume 이 맞춘다)
+        old_size, cfg.model.vocab_size = cfg.model.vocab_size, vocab_target_size(cfg.model.vocab_size, vocab_n)
+        print(f"어휘 {vocab_n} 항목이 vocab_size {old_size} 를 넘어 {cfg.model.vocab_size} 로 늘립니다", flush=True)
     if rank == 0:
         (run_dir / "config.json").write_text(json.dumps(cfg.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
     torch.manual_seed(cfg.seed); torch.set_num_threads(cfg.learner_threads); use_tf32()
@@ -430,7 +435,6 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
     opt, opt_phi = build_adam(net, cfg, plan, device)       # 1단계: 재개 적재가 읽을 주 Adam(SF-Adam 전환은 finish_optimizers)
     value_params, nonvalue_params, decay_params, decay_value = value_side_params(net)     # 专项日程（决策记录 287）
     lr_now, anc_coef, teacher_on, value_only = cfg.lr, cfg.combat_anchor_coef, teacher is not None, False
-    vocab_n = Catalog().vocab_size
     ckpt = run_dir / "latest.pt"
     rs = load_resume(net, opt, groups, cfg, ckpt, device, vocab_n)             # M4 재개 수술(체크포인트가 없으면 기본값)
     blob, cn_remap, ema_loaded = rs.blob, rs.cn_remap, rs.ema_loaded

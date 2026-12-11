@@ -60,16 +60,27 @@ def parse_spec(spec: str) -> dict:
     return opt
 
 
-def load_net(ckpt: str, device: str = "cpu", ema: bool = False):
+def load_net(ckpt: str, device: str = "cpu", ema: bool = False, vocab_size: int | None = None):
     """按 boss_pimc.Runner 的办法载入检查点（ema 时有滑动平均权重就用它）。
     检查点训练配置里的动作去重（action_dedup / action_dedup_scope）记在 net.action_dedup（组批模式），InferEngine 默认照它组批。
-    net.forward / forward_infer 据此核对批次的 dedup，对不上就报错（W1-7；InferEngine 显式给 dedup 时按给的值核对）。"""
+    net.forward / forward_infer 据此核对批次的 dedup，对不上就报错（W1-7；InferEngine 显式给 dedup 时按给的值核对）。
+    vocab_size: 어휘 표 행 수. 안 주면 검사점의 크기, 지금 어휘가 그보다 크면 자동 확장(vocab_compat). 줄이면 ValueError."""
     import torch
-    from .model import ModelConfig, PolicyValueNet, load_state
+    from .catalog import Catalog
+    from .model import ModelConfig, PolicyValueNet, load_state, zero_new_vocab
+    from .vocab_compat import checkpoint_vocab_size, expand_checkpoint, vocab_target_size
     blob = torch.load(ckpt, map_location="cpu", weights_only=False)
-    net = PolicyValueNet(ModelConfig(**blob["config"]["model"])).eval()
+    mcfg = ModelConfig(**blob["config"]["model"])
+    vocab_n = Catalog().vocab_size
+    old_size = checkpoint_vocab_size(blob, mcfg.vocab_size)
+    mcfg.vocab_size = vocab_target_size(old_size, vocab_n) if vocab_size is None else vocab_size
+    blob = expand_checkpoint(blob, mcfg.vocab_size, old_size)
+    net = PolicyValueNet(mcfg).eval()
     state = blob.get("ema_state") if ema and blob.get("ema_state") else blob["state"]
-    load_state(net, state)
+    load_state(net, state, blob.get("content_names"))     # 확장하면 새 ID 의 내용 특징이 늘 수 있어 이름으로 맞춘다
+    old_n = blob.get("vocab_n")
+    if old_n and old_n < vocab_n:       # 검사점 이후에 덧붙은 ID 의 행(표 안이든 확장분이든)은 학습된 적이 없다
+        zero_new_vocab(net, old_n, vocab_n)
     net.action_dedup = dedup_from_config(blob.get("config"))
     return net.to(device)
 
