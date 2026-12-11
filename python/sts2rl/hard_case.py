@@ -8,6 +8,8 @@ fool-envd는 reset의 seed에 actions를 재생한 뒤 reseed_ooc로 숨은 정�
 첫 프레임의 extra["hard_case"]["ok"]를 false로 보낸다.
 
 평가 시드는 은행에 들어갈 수 없다: 평가 접두사와 저장소의 고정 시드 풀(seeds/)을 쓸 때와 읽을 때 모두 거부한다.
+판정은 sts2trace.seedguard 한 구현이다(닫힘 실패): 풀을 읽을 수 없으면 통과가 아니라 HardCaseError다.
+python/만 배포한 장비에서는 seeds/를 함께 두거나 STS2_SEED_POOL_DIR로 가리킨다.
 """
 from __future__ import annotations
 
@@ -16,11 +18,13 @@ import os
 from functools import lru_cache
 from pathlib import Path
 
+from sts2trace import seedguard
+
 BANK_VERSION = 1
 ASCENSION = 10
 COMPAT_KEYS = ("engine_commit", "adapter_source_sha256", "game_mode", "ascension", "character", "route_summary")
-EVAL_SEED_PREFIXES = ("W1", "RV1", "VAL", "CANARY", "EVAL")      # EVAL: 학습 중 평가(evaluator.py)의 시드
-SEED_POOL_DIR = Path(__file__).resolve().parents[2] / "seeds"      # W1·RV1 등의 실제 시드는 접두사가 없는 임의 10글자다
+EVAL_SEED_PREFIXES = seedguard.EVAL_SEED_PREFIXES      # EVAL: 학습 중 평가(evaluator.py)의 시드
+SEED_POOL_DIR = seedguard.DEFAULT_POOL_DIR              # W1·RV1 등의 실제 시드는 접두사가 없는 임의 10글자다
 
 
 class HardCaseError(RuntimeError):
@@ -28,20 +32,21 @@ class HardCaseError(RuntimeError):
 
 
 @lru_cache(maxsize=None)
-def eval_pool_seeds(pool_dir: Path = SEED_POOL_DIR) -> frozenset:
-    """저장소의 고정 평가 시드 전부(seeds/*.json, *.txt). 디렉터리가 없으면 빈 집합."""
-    out: set[str] = set()
-    for p in sorted(Path(pool_dir).glob("*.json")):
-        raw = json.loads(p.read_text(encoding="utf-8"))
-        out.update(str(s) for s in (raw.get("seeds", []) if isinstance(raw, dict) else raw))
-    for p in sorted(Path(pool_dir).glob("*.txt")):
-        out.update(s for s in p.read_text(encoding="utf-8").split())
-    return frozenset(out)
+def _load_pool(pool_dir: str) -> frozenset:
+    try:
+        return seedguard.load_pool(pool_dir)
+    except seedguard.SeedPoolUnavailable as e:      # 예외는 캐시되지 않는다
+        raise HardCaseError(f"{e} (평가 시드를 판정할 수 없다. {seedguard.ENV_POOL_DIR}로 seeds/를 가리킬 것)") from e
+
+
+def eval_pool_seeds(pool_dir: str | os.PathLike | None = None) -> frozenset:
+    """저장소의 고정 평가 시드 전부(seeds/*.json, *.txt, 대문자). 디렉터리가 없거나 비었거나 깨졌으면 HardCaseError."""
+    return _load_pool(str(pool_dir or os.environ.get(seedguard.ENV_POOL_DIR) or SEED_POOL_DIR))
 
 
 def check_not_eval_seed(seed: str) -> None:
     up = seed.upper()
-    if up.startswith(EVAL_SEED_PREFIXES):
+    if seedguard.has_eval_prefix(seed):
         raise HardCaseError(f"평가 시드 접두사는 hard-case 은행에 쓸 수 없다: {seed!r} (금지: {', '.join(EVAL_SEED_PREFIXES)})")
     if up in eval_pool_seeds():
         raise HardCaseError(f"고정 평가 시드 풀(seeds/)의 시드는 hard-case 은행에 쓸 수 없다: {seed!r}")

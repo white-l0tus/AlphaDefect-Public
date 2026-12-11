@@ -1,6 +1,6 @@
 """`python -m sts2eval` 명령줄(설계서 4.7·4.8·4.11절, W2-2·W2-4).
 
-  run SPEC --ckpt FILE --out DIR [--workers N] [--detach] [--dry-run] [--no-canary]
+  run SPEC --ckpt FILE --out DIR [--workers N] [--detach] [--dry-run] [--no-canary] [--trace-out DIR]
   worker DIR --shard wNNN          (내부: 발사기·join이 띄운다)
   join DIR --workers N · yield DIR --workers K · stop DIR · status DIR [--json]
   diff DIR_A DIR_B [--arm-a A] [--arm-b B] [--json] · canary SPEC --ckpt FILE --out DIR · doctor
@@ -180,7 +180,7 @@ class Unit:
         from .driver_py import PyDriver, run_identity
         from .envpool import open_pool
         from .policy import MERGED, PolicyRunner, load_policy
-        from .sink import ShardSink
+        from .sink import ShardSink, TraceSink
         lp = load_policy(ckpt, weights=spec.weights, device=spec.device)
         self.lp, self.contract = lp, spec.apply(lp.contract)
         if expect_fp is not None and self.contract.fingerprint() != expect_fp:
@@ -192,8 +192,15 @@ class Unit:
             ident = run_identity(self.runner, self.pool, self.contract.limits, hooks, arm="+".join(spec.arms))
             if spec.game_mode != "standard":    # 표준 모드 샤드에 이어 쓰지 못하게 한다(키에는 모드가 없다)
                 ident["game_mode"] = spec.game_mode
-            self.sink = ShardSink(out, ident, shard=shard, manifest={"spec": spec.as_dict(), "contract": self.contract.as_dict(),
-                                                                       "contract_fp": self.contract.fingerprint()})
+            manifest = {"spec": spec.as_dict(), "contract": self.contract.as_dict(), "contract_fp": self.contract.fingerprint()}
+            if spec.trace == "off":
+                self.sink = ShardSink(out, ident, shard=shard, manifest=manifest)
+            else:       # 프로브는 identity를 만든 뒤에 붙인다: JSONL 기록(prov.spec 포함)이 트레이스를 끈 것과 같다
+                from .hooks import TraceProbeHook
+                probe = TraceProbeHook()
+                self.sink = TraceSink(out, ident, trace_dir=spec.trace_dir(out), probe=probe, mode=spec.trace, shard=shard,
+                                      manifest=manifest)
+                hooks = [*hooks, probe]
         except BaseException:
             self.pool.close()
             raise
@@ -274,6 +281,8 @@ class Unit:
                 return
             self.drivers[arm].run([ResetSpec(EpisodeKind.RUN, t["seed"], ascension=int(t["asc"]), game_mode=self.spec.game_mode)
                                    for t in grp], stop=stop)
+        if flush := getattr(getattr(self, "sink", None), "flush", None):    # 트레이스 블록은 청크를 끝냈다고 알리기 전에 쓴다
+            flush()
 
     def close(self) -> None:
         if self.rust is not None:
@@ -465,7 +474,7 @@ def reference_play(ckpt: str, spec: ExperimentSpec, contract, seeds) -> list[dic
 
 def run_canary(spec: ExperimentSpec, ckpt: str, out: Path, *, contract_fp: str | None = None) -> dict:
     arms = ("greedy",) + tuple(a for a in spec.arms if a != "greedy")
-    cspec = dataclasses.replace(spec, seeds=CANARY_SEEDS, arms=arms, hooks=())
+    cspec = dataclasses.replace(spec, seeds=CANARY_SEEDS, arms=arms, hooks=(), trace="off", trace_out=None)
     cdir = out / "canary"
     u = Unit(cspec, ckpt, cdir, "w000", contract_fp)
     try:
@@ -489,7 +498,7 @@ def run_canary(spec: ExperimentSpec, ckpt: str, out: Path, *, contract_fp: str |
 
 
 def cmd_run(a) -> int:
-    spec = load_spec(a.spec)
+    spec = load_spec(a.spec).with_trace(None if a.trace_out is None else str(Path(a.trace_out).resolve()))
     ckpt = a.ckpt or spec.ckpt
     if not ckpt:
         raise SpecError("체크포인트가 없다(--ckpt 또는 명세 ckpt)")
@@ -817,6 +826,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--detach", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--no-canary", action="store_true")
+    p.add_argument("--trace-out", help="S2T 트레이스 데이터셋 디렉터리(기본 꺼짐)")
     p = sub.add_parser("worker")
     p.add_argument("dir")
     p.add_argument("--shard", required=True)

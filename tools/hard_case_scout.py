@@ -4,6 +4,8 @@
 학습의 --hard-case-bank가 읽는 JSONL(형식: python/sts2rl/hard_case.py)을 만든다. 행동은 항상 argmax이고 비전투 강제 탐색은 없다.
 국면 재시작이 학습 환경과 같아야 하므로 절단 규칙(loop_cut, stall_turns)은 체크포인트의 학습 설정(평가용 eval_stall_turns 아님)을 쓴다.
 은행은 끝날 때 --out에 원자적으로 쓴다(진행 중에는 <out>.partial). 평가 시드(W1, RV1, VAL, CANARY, EVAL, seeds/ 풀)는 거부한다.
+--trace-out DIR(기본 꺼짐)은 승·패·정체 런 전부를 S2T 트레이스로도 쓴다. 그 데이터셋의 `python -m sts2trace.bank export`는
+--out과 같은 은행이다.
 
   OMP_NUM_THREADS=1 nice -n 10 python tools/hard_case_scout.py --ckpt v36500_full.pt --rust-bin <fool-envd> \
       --out bank.jsonl --num-runs 5000 --workers 8 --envs-per-worker 16 --device cuda:0
@@ -12,7 +14,9 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import json
 import os
+import platform
 import queue
 import sys
 import time
@@ -25,8 +29,10 @@ import numpy as np  # noqa: E402
 
 from sts2env.protocol import DecisionKind  # noqa: E402
 from sts2rl import hard_case  # noqa: E402
+from sts2trace.bank import HEADER_KEY, select_snapshots  # noqa: E402
 
 CHARACTER = "FOOL"
+TRACE_ARM = "hard_case_scout"
 MAX_ENGINE_FAILURES = 5      # 성공한 응답 없이 연달아 이만큼 엔진이 죽으면 그만둔다
 
 
@@ -41,27 +47,20 @@ def scout_seeds(prefix: str, start: int, count: int) -> list[str]:
     return seeds
 
 
-def select_snapshots(cands: list, max_per_run: int) -> list:
-    """층 순서의 후보에서 고르게 최대 max_per_run개(첫째와 마지막 포함, 1개면 가운데)."""
-    n = len(cands)
-    if n <= max_per_run:
-        return list(cands)
-    if max_per_run == 1:
-        return [cands[n // 2]]
-    return [cands[int(i)] for i in np.unique(np.linspace(0, n - 1, max_per_run).round().astype(int))]
-
-
 class RunRecord:
     """한 런의 행동 기록과 지도 결정 후보."""
 
-    def __init__(self, seed: str, floor_min: int, floor_max: int):
+    def __init__(self, seed: str, floor_min: int, floor_max: int, probe=None):
         self.seed, self.floor_min, self.floor_max = seed, floor_min, floor_max
+        self.probe = probe          # 트레이스를 켰을 때의 `sts2eval.hooks.TraceProbe`
         self.actions: list[int] = []
         self.cands: list[tuple[int, int, int]] = []     # (이 지도 결정까지의 행동 수, 층, 막)
 
     def decide(self, obs, action: int) -> None:
         if obs.decision == DecisionKind.MAP and self.floor_min <= obs.floor <= self.floor_max:
             self.cands.append((len(self.actions), obs.floor, obs.act))
+        if self.probe is not None:
+            self.probe.act(obs, int(action))
         self.actions.append(int(action))
 
     def finish(self, final, max_per_run: int, stuck: bool = False) -> dict:
@@ -71,11 +70,22 @@ class RunRecord:
         entries = [] if win or stuck else [
             {"seed": self.seed, "actions": self.actions[:k], "floor": int(floor), "act": int(act), "death_floor": int(final.floor)}
             for k, floor, act in select_snapshots(self.cands, max_per_run)]
-        return {"seed": self.seed, "win": win, "stuck": stuck, "floor": int(final.floor), "entries": entries}
+        res = {"seed": self.seed, "win": win, "stuck": stuck, "floor": int(final.floor), "entries": entries}
+        if self.probe is not None:
+            res["trace"] = {**self.probe.finish(final, win=win, stuck=stuck), "actions": self.actions,
+                            "stuck_frame": bool(final.stuck), "done": bool(final.done)}
+        return res
+
+    def failed(self, error: str) -> dict:
+        """엔진이 죽어 끝나지 못한 런."""
+        res = {"seed": self.seed, "error": error}
+        if self.probe is not None:
+            res["trace"] = {"core": {}, "ext": {}, "actions": self.actions}
+        return res
 
 
 def scout_loop(make_env, act, seeds, n_envs: int, make_req, on_result, *, floor_min: int, floor_max: int, max_per_run: int,
-               max_steps: int) -> None:
+               max_steps: int, make_probe=None) -> None:
     """엔진 슬롯 n_envs개로 seeds를 모두 돌린다.
     make_env() → send / send_step / recv_ready / close, act(obs 목록) → 행동, make_req(seed) → reset 요청, on_result(RunRecord.finish 결과).
     엔진 묶음이 죽으면 진행 중이던 런을 {"error"}로 알리고 새 엔진으로 이어 간다."""
@@ -88,7 +98,7 @@ def scout_loop(make_env, act, seeds, n_envs: int, make_req, on_result, *, floor_
         if seed is None:
             runs.pop(i, None)
             return
-        runs[i] = RunRecord(seed, floor_min, floor_max)
+        runs[i] = RunRecord(seed, floor_min, floor_max, make_probe() if make_probe else None)
         env.send(i, make_req(seed))
 
     try:
@@ -101,7 +111,7 @@ def scout_loop(make_env, act, seeds, n_envs: int, make_req, on_result, *, floor_
             except (EngineError, OSError) as e:      # OSError: 죽은 엔진 프로세스에 쓰기(BrokenPipe)
                 failures += 1
                 for r in runs.values():
-                    on_result({"seed": r.seed, "error": str(e).splitlines()[0][:300]})
+                    on_result(r.failed(str(e).splitlines()[0][:300]))
                 if failures >= MAX_ENGINE_FAILURES:
                     raise
                 runs.clear()
@@ -166,15 +176,63 @@ def _worker(wid: int, opts: dict, seeds, results) -> None:
             act_fn = lambda obs: runner.act(obs, [EpisodeKind.RUN] * len(obs))[0]
         cfg = TrainConfig(character=CHARACTER, env_backend="rust", rust_bin=opts["rust_bin"], envs_per_actor=opts["envs"],
                           game_mode=opts["game_mode"], solver_share=0.0)
+        make_probe = None
+        if opts.get("trace"):
+            from sts2eval.hooks import TraceProbe
+            from sts2rl.catalog import Catalog
+            vocab = Catalog().vocab
+            make_probe = lambda: TraceProbe(vocab)  # noqa: E731
         with open(opts["engine_log"], "ab") as log:
             scout_loop(lambda: RustCollector(cfg, log),
                        act_fn,
                        iter(seeds.get, None), opts["envs"], lambda seed: {**opts["req"], "seed": seed},
                        lambda res: results.put(("run", res)), floor_min=opts["floor_min"], floor_max=opts["floor_max"],
-                       max_per_run=opts["max_per_run"], max_steps=opts["max_steps"])
+                       max_per_run=opts["max_per_run"], max_steps=opts["max_steps"], make_probe=make_probe)
         results.put(("done", wid))
     except BaseException:
         results.put(("error", f"worker {wid}:\n{traceback.format_exc()}"))
+
+
+class ScoutTrace:
+    """승·패·정체·오류 런 전부를 S2T 데이터셋에 쓴다(목적 scout: 평가 시드는 쓰는 순간 예외다)."""
+
+    def __init__(self, out_dir, header: dict, *, hello: dict, obs_format: int, max_steps: int):
+        from sts2trace import dataset
+        cut = header["cut_flags"]
+        self.max_steps, self.game_mode = max_steps, header["game_mode"]
+        engine = {k: hello[k] for k in ("engine_commit", "adapter_source_sha256", "vocab_sha256", "tables_sha256",
+                                        "game_version") if hello.get(k) is not None}
+        if sys.platform == "linux":
+            engine["target"] = f"{platform.machine()}-unknown-linux-gnu"
+        iface = {"engine": 0, "kind": "ad_host/2", "character": header["character"], "ascension": header["ascension"],
+                 "game_mode": header["game_mode"], "loop_cut": bool(cut.get("loop_cut", False)),
+                 "stall_turns": int(cut.get("stall_turns") or 0), "auto_gold": True, "auto_relics": True, "bonus_hp": 0}
+        scout = header["scout"]
+        self.writer = dataset.Writer(
+            out_dir, purpose="scout", engines=[{"impl": "rust", **engine}], ifaces=[iface],
+            obs=[{"obs_format": obs_format, "route_summary": header["route_summary"]}],
+            producers=[{"arm": TRACE_ARM, "policy": {"sha256": scout["ckpt_sha256"], "weights": scout["weights"],
+                                                     "precision": scout["precision"]}}],
+            extra={HEADER_KEY: json.dumps(header, ensure_ascii=False, separators=(",", ":"))})
+
+    def add(self, res: dict) -> None:
+        from sts2trace import schema
+        data = res["trace"]
+        core = schema.RunCore(**data["core"])
+        core.game_mode = schema.GAME_MODES.index(self.game_mode)
+        if "error" in res:
+            core.result, core.cause = int(schema.Result.ERROR), int(schema.Cause.ENGINE_ERROR)
+            core.err = res["error"]
+        elif res["stuck"]:
+            if data["stuck_frame"] or len(data["actions"]) < self.max_steps:
+                core.result, core.cause = int(schema.Result.STUCK), int(schema.Cause.ENGINE_STUCK)
+            else:
+                core.result, core.cause = int(schema.Result.TRUNCATED), int(schema.Cause.STEP_CAP)
+        self.writer.add(key={"arm": TRACE_ARM, "seed": res["seed"], "asc": hard_case.ASCENSION, "character": CHARACTER},
+                        actions=data["actions"], core=core, ext=data["ext"])
+
+    def close(self) -> None:
+        self.writer.close()
 
 
 class Tally:
@@ -224,6 +282,7 @@ def parse_args(argv=None):
     p.add_argument("--floor-max", type=int, default=46)
     p.add_argument("--max-per-run", type=int, default=3)
     p.add_argument("--route-summary", type=_parse_bool, default=True)
+    p.add_argument("--trace-out", default="", help="S2T 트레이스 데이터셋(새 디렉터리, 기본 꺼짐)")
     a = p.parse_args(argv)
     if a.workers < 1 or a.envs_per_worker < 1 or a.max_per_run < 1 or not 0 <= a.floor_min <= a.floor_max:
         p.error("--workers, --envs-per-worker, --max-per-run ≥ 1, 0 ≤ --floor-min ≤ --floor-max")
@@ -236,6 +295,8 @@ def main(argv=None) -> int:
         seeds = scout_seeds(a.seeds_prefix, a.start_seed, a.num_runs)      # 평가 시드면 체크포인트를 읽기 전에 멈춘다
     except (ValueError, hard_case.HardCaseError) as e:
         raise SystemExit(str(e))
+    if a.trace_out and os.path.exists(a.trace_out) and (not os.path.isdir(a.trace_out) or os.listdir(a.trace_out)):
+        raise SystemExit(f"--trace-out {a.trace_out}: 이미 있다. 은행 뷰가 섞이지 않게 새 디렉터리를 쓴다")
     import multiprocessing as mp
 
     import torch
@@ -256,9 +317,9 @@ def main(argv=None) -> int:
     del blob
     rust_bin = str(find_rust_envd(a.rust_bin or None))
     mode_flags = TrainConfig(game_mode=a.game_mode).mode_flags()
+    hello = hard_case.engine_hello(rust_bin)
     header = {"type": "header", "version": hard_case.BANK_VERSION,
-              **hard_case.run_meta(hard_case.engine_hello(rust_bin), game_mode=a.game_mode, character=CHARACTER,
-                                   route_summary=a.route_summary),
+              **hard_case.run_meta(hello, game_mode=a.game_mode, character=CHARACTER, route_summary=a.route_summary),
               "cut_flags": cut,
               "scout": {"ckpt": os.path.abspath(a.ckpt), "ckpt_sha256": _file_sha256(Path(a.ckpt)),
                         "weights": "state" if weights == "auto" else weights, "precision": a.precision, "dedup": contract.dedup,
@@ -273,6 +334,11 @@ def main(argv=None) -> int:
             "max_steps": contract.limits.run_steps, "engine_log": str(out.with_name(out.name + ".engine.log")),
             "req": {"op": "reset", "mode": "run", "character": CHARACTER, "ascension": hard_case.ASCENSION,
                     "route_summary": a.route_summary, **cut, **mode_flags}}
+    trace = None
+    if a.trace_out:       # snapshots는 관측 부가 정보(전투 시작 요약)만 더한다: 행동과 은행은 같다
+        opts["trace"], opts["req"]["snapshots"] = True, True
+        trace = ScoutTrace(a.trace_out, header, hello=hello, obs_format=contract.obs_format,
+                           max_steps=contract.limits.run_steps)
     print(f"scout: {a.num_runs}런, 워커 {a.workers} × 슬롯 {a.envs_per_worker}, {a.device}, weights={header['scout']['weights']}, "
           f"cut_flags={cut}, game_mode={a.game_mode}", flush=True)
 
@@ -306,6 +372,8 @@ def main(argv=None) -> int:
                     raise RuntimeError(f"scout 워커가 비정상 종료: exit {dead}")
             if kind == "run":
                 tally.add(payload)
+                if trace is not None:
+                    trace.add(payload)
             elif kind == "done":
                 done += 1
             elif kind == "error":
@@ -317,6 +385,8 @@ def main(argv=None) -> int:
                 last_flush = time.time()
                 flush(partial)
     finally:
+        if trace is not None:
+            trace.close()
         seed_q.cancel_join_thread()
         for p in (p for p in procs if p.pid is not None):
             p.join(timeout=10)
