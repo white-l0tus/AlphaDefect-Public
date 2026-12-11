@@ -14,7 +14,7 @@ nice -n 10 $PY tools/refactor_gate/check_all.py --root <후보 트리> --ref-roo
 | :--- | :--- | :--- | :--- |
 | F0-a | `fingerprints.py` | 동결 구역(§4.3 등급 C): 함수 56개(바이트코드 + AST + 기본값 + 전역 이름 해석), 그 함수들이 읽는 상수 36개(값 지문, 읽는 집합 자체도 36개 그대로), 구역 부속 `_install_ca_eager`·`ModelConfig`, `__module__ == "sts2rl.model"` | `baseline/f0.json` |
 | F0-b | `fingerprints.py` | `PolicyValueNet` 파라미터·버퍼·state_dict 순서와 `seed=0` 초기값 해시. 격자: run10_v4a 운영 모델(296 텐서 · 8 버퍼 · 297 키), 전부 끔, 기본값, bool 스위치 하나씩(14개 스위치 그룹 포함), pub_hl 그룹 | `baseline/f0.json` |
-| F0-c | `fingerprints.py` | `TrainConfig` 316개·`ModelConfig` 52개 필드 이름·순서·기본값·주석 타입, 기본값과 run10_v4a(`from_args --config`)의 `to_dict()` JSON 바이트 | `baseline/f0.json` |
+| F0-c | `fingerprints.py` | `TrainConfig` 319개·`ModelConfig` 52개 필드 이름·순서·기본값·주석 타입, 기본값과 run10_v4a(`from_args --config`)의 `to_dict()` JSON 바이트 | `baseline/f0.json` |
 | F0-d | `fingerprints.py` | `train`/`model`/`actor` 이름공간(159·92·110개, 같은 객체 정체성으로 해석), 모든 `sts2rl` 모듈의 새 인터프리터 단독 임포트(순환 임포트) | `baseline/f0.json` |
 | F0-e | `fingerprints.py` | `train`/`model`/`actor`/`config`/`ddp`/`ddp_learner` 함수 인벤토리. 옮긴 함수는 위치와 무관하게 바이트코드·AST·기본값·전역 해석이 같아야 한다(자유 이름 닫힘) | `baseline/f0.json` |
 | F1 | `replay.py matrix/check` | 실제 `train.main` CLI 경로, 고정 아이템 3버전 × 2에폭, 장치 `cpu`·`cpu,cpu`·`cpu,cpu,cpu`(gloo) × 변형 V-A–V-F. `latest.pt` 내용 지문. `nan_skipped = 0`(V-D만 `> 0`) | `baseline/f1f2f3.json` |
