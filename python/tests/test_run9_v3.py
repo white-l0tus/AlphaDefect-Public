@@ -67,6 +67,8 @@ def test_public_value(detach):
 
 
 def test_onnx(tmp_path):
+    for name in ("onnx", "onnxruntime"):        # 내보내기·대조 스크립트의 선택 의존성(학습 venv 에는 없다)
+        pytest.importorskip(name, reason=f"{name} 가 설치돼 있지 않아 ONNX 대조를 건너뜀")
     net = make_net(layers=8, public_value_head=True, unified_cand=True, combat_aux=True, future_head=True,
                    obs_v16=True, obs_v17=True, obs_v18=True, obs_v19=True, obs_v26=True, obs_v27=True, n_zones=19)
     path = tmp_path / "model.pt"
