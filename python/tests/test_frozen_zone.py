@@ -1,6 +1,6 @@
 """F0-a: sts2rl/model.py 동결 구역(설계서 4.3절 등급 C) 대조.
 
-함수 55개의 바이트코드·AST·기본값·전역 해석 지문, 그 함수들이 읽는 모듈 상수 36개의 값, `__module__ == "sts2rl.model"` 을
+함수 56개의 바이트코드·AST·기본값·전역 해석 지문, 그 함수들이 읽는 모듈 상수 36개의 값, `__module__ == "sts2rl.model"` 을
 tools/refactor_gate/baseline/f0.json 과 맞춰 본다. 지문 계산과 구역 정의는 tools/refactor_gate/fingerprints.py 하나만 쓴다.
 
 여기서 실패하면 컴파일 그래프의 원본이 바뀐 것이다. 의도한 아키텍처 변경일 때만 그 커밋에서 기준선을 다시 찍는다(설계서 8.3절):
@@ -17,7 +17,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 BASELINE = ROOT / "tools" / "refactor_gate" / "baseline" / "f0.json"
-N_FUNCS, N_CONSTS = 55, 36
+N_FUNCS, N_CONSTS = 56, 36
 
 # 새 인터프리터에서 계산한다: 같은 pytest 작업 프로세스의 몽키패치나 실행 중 전역 변경이 섞이지 않게
 CHILD = """
@@ -75,7 +75,7 @@ def test_frozen_zone_function_fingerprints(baseline, current):
         pytest.skip(f"바이트코드·AST 지문은 Python 부 버전에 묶인다(기준선 {baseline['python']})")
     base = baseline["F0-a"]
     diff = {}
-    for group in ("funcs", "extras"):      # extras: _install_ca_eager(55개 밖의 동결 부속)
+    for group in ("funcs", "extras"):      # extras: _install_ca_eager(56개 밖의 동결 부속)
         assert sorted(current[group]) == sorted(base[group])
         for q, rec in base[group].items():
             fields = [k for k, v in rec.items() if current[group][q].get(k) != v]

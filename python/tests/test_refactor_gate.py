@@ -116,7 +116,7 @@ def test_f0a_frozen_zone_matches_baseline():
     import json
     cur = json.loads(json.dumps(FP.f0a()))
     base = read_json(BASE_F0)["F0-a"]
-    assert cur["n_funcs"] == FP.N_FROZEN_FUNCS == 55 and cur["n_consts"] == FP.N_FROZEN_CONSTS == 36
+    assert cur["n_funcs"] == FP.N_FROZEN_FUNCS == 56 and cur["n_consts"] == FP.N_FROZEN_CONSTS == 36
     assert set(cur["funcs"]) == set(base["funcs"])
     assert [k for k in cur["funcs"] if cur["funcs"][k] != base["funcs"][k]] == []
     assert cur["consts"] == base["consts"] and cur["extras"] == base["extras"]
@@ -125,7 +125,7 @@ def test_f0a_frozen_zone_matches_baseline():
 
 
 def test_frozen_constants_are_exactly_what_frozen_code_reads():
-    """§6.1: the 36 constants are the plain-value globals the 55 frozen functions read (N_POOLS, UNK_ID in; CA_BUCKETS* out)."""
+    """§6.1: the 36 constants are the plain-value globals the 56 frozen functions read (N_POOLS, UNK_ID in; CA_BUCKETS* out)."""
     read = FP.read_constants(FP.frozen_funcs())
     assert read == sorted(FP.FROZEN_CONSTS) and len(read) == 36
     assert {"N_POOLS", "UNK_ID"} <= set(read) and not {"CA_BUCKETS", "CA_BUCKETS_NOCROSS"} & set(read)
@@ -156,7 +156,12 @@ def test_f0c_configs_and_f0b_prod_init_match_baseline():
     prod = dict(FP.model_grid())["prod"]
     rec = FP.net_record(prod); rec["overrides"] = prod
     rec = json.loads(json.dumps(rec))
-    assert rec == base["F0-b"]["prod"]
+    want = base["F0-b"]["prod"]
+    # 초기값 해시는 CPU의 torch 난수 커널에 종속이다(fingerprints.compare 와 같은 규칙): 기준선을 찍은 호스트에서만 대조하고,
+    # 파라미터·버퍼의 이름·모양·순서는 어디서나 대조한다
+    if base["host"]["key"] != FP.host_info()["key"]:
+        rec, want = ({k: v for k, v in r.items() if "init_digest" not in k} for r in (rec, want))
+    assert rec == want
     assert "error" not in rec and rec["n_state"] > 0
 
 

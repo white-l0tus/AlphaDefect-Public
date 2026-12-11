@@ -1,6 +1,6 @@
 """F0 static fingerprints for the sts2rl core refactor (Wave 0A).
 
-  F0-a  frozen zone of sts2rl/model.py (§4.3 grade C): 55 functions (bytecode + AST + defaults + global-name closure),
+  F0-a  frozen zone of sts2rl/model.py (§4.3 grade C): 56 functions (bytecode + AST + defaults + global-name closure),
         the 36 module constants they read (value digests; the read set itself must stay exactly these 36),
         zone extras _install_ca_eager / ModelConfig, and ``__module__ == "sts2rl.model"`` for every frozen function and class.
   F0-b  PolicyValueNet parameter / buffer / state_dict order + ``seed=0`` initial-state hash over a config grid
@@ -50,12 +50,12 @@ if __package__ in (None, ""):
 from refactor_gate.common import BASELINE_DIR, child_env, digest, host_info, read_json, use_root, write_json  # noqa: E402
 
 # ---------------------------------------------------------------- frozen zone definition (F0-a, design §4.3 grade C / §6.1)
-# 55 functions = _mha + CandAttnBlock (2) + XRead (3) + PolicyValueNet (39) + _split_v11.._split_v13 (8) + _split + _zero_sum.
-# 36 constants = exactly the module globals those 55 functions read that are not callables / modules / classes
+# 56 functions = _mha + CandAttnBlock (2) + XRead (3) + PolicyValueNet (40, incl. forward_actor) + _split_v11.._split_v13 (8) + _split + _zero_sum.
+# 36 constants = exactly the module globals those 56 functions read that are not callables / modules / classes
 # (§6.1 "그 함수들이 읽는 모듈 상수 36개"): 34 defined in model.py + N_POOLS (from features) + UNK_ID (read by _vemb; §4.3 moves
 # its definition to model_state.py in Wave 1, the value read by the frozen bytecode must stay). CA_BUCKETS / CA_BUCKETS_NOCROSS
 # are NOT read by frozen code (grade B, batch layout) and are tracked by F0-e through their readers.
-# Zone extras (§4.3 grade C, outside the 55 count): _install_ca_eager (patches PolicyValueNet._ca_stack_eager) and ModelConfig
+# Zone extras (§4.3 grade C, outside the 56 count): _install_ca_eager (patches PolicyValueNet._ca_stack_eager) and ModelConfig
 # (fields / defaults are F0-c; its module must stay sts2rl.model).
 # Batch/layout helpers (packed_meta, cand_attn_meta, batch_to, ...) and checkpoint/vocab helpers (load_state, zero_new_vocab, ...)
 # are movable: they are tracked by the F0-e inventory instead.
@@ -68,7 +68,7 @@ FROZEN_CONSTS = ("BUY", "CARD", "COMBAT_STAT", "CREATURE", "FUT_CODES", "GLOBAL"
                  "SURV_MILESTONES", "UNK_ID", "V29_CF", "V29_KINDS", "V29_TF", "XM_OWNERS", "XM_ROLES", "XM_SUBS")
 FROZEN_EXTRA_FUNCS = ("_install_ca_eager",)
 FROZEN_EXTRA_CLASSES = ("ModelConfig",)
-N_FROZEN_FUNCS, N_FROZEN_CONSTS = 55, 36
+N_FROZEN_FUNCS, N_FROZEN_CONSTS = 56, 36
 # Design §4.7 namespace counts at a743fdb (module globals without dunders); F0-d records and checks the live counts.
 DESIGN_NAMESPACE_COUNTS = {"sts2rl.train": 159, "sts2rl.model": 92, "sts2rl.actor": 110}
 
