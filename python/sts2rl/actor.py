@@ -242,7 +242,8 @@ def infer_phi(net, batch: dict, cfg, device: torch.device) -> tuple[torch.Tensor
         forward = getattr(net, "_compiled_actor_phi", None)
         if forward is None:
             torch.fx.experimental._config.use_duck_shape = False
-            torch._inductor.config.triton.mix_order_reduction = False
+            if hasattr(torch._inductor.config.triton, "mix_order_reduction"):
+                torch._inductor.config.triton.mix_order_reduction = False
             # 원본 모듈에 가중치를 적재하므로 버전이 바뀌어도 같은 함수를 사용한다.
             forward = torch.compile(net.forward_phi, mode="default", dynamic=True)
             net._compiled_actor_phi = forward

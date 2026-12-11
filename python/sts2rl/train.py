@@ -180,9 +180,10 @@ def build_net(cfg, device):
     # forward_all 多给分类价值头、辅助头的输出（决策记录 261）
     if cfg.learner_compile and device.type == "cuda":
         if hasattr(torch._dynamo.config, "recompile_limit"):
-            torch._dynamo.config.recompile_limit = 32
+            torch._dynamo.config.recompile_limit = 8       # 32 在 torch 2.11+ 上会连环重编译（每次新形状都编），8 足够覆盖实际的形状种类
         torch.fx.experimental._config.use_duck_shape = False
-        torch._inductor.config.triton.mix_order_reduction = False
+        if hasattr(torch._inductor.config.triton, "mix_order_reduction"):
+            torch._inductor.config.triton.mix_order_reduction = False
     fwd = torch.compile(net.forward_all, dynamic=True) if cfg.learner_compile and device.type == "cuda" else net.forward_all
     return net, fwd
 
