@@ -55,6 +55,7 @@ from typing import Callable
 import torch
 
 from . import muon as _muon
+from .model_state import zero_new_vocab_state
 from .muon import Muon
 from .schedulefree import AdamScheduleFree
 from .vocab_compat import pad_optimizer_rows
@@ -498,6 +499,8 @@ def finish_optimizers(net, opt, cfg, plan: OwnershipPlan, groups: list, ca_param
                                         [len(g) for g in groups], fresh={"k": 0, "weight_sum": 0.0, "lr_max": -1.0}, tag="免调度 Adam")
         opt, sf_msg = build_sf_adam(net, opt, cfg, plan, sf_state)      # exclude（Muon 管的参数）取自计划
         pad_optimizer_rows(opt, net)        # 어휘 표를 늘려 이어 학습할 때 검사점의 작은 z·모멘트를 맞춘다
+        if blob is not None and "new_vocab_rows" in blob:     # 0 으로 만든 새 어휘 행의 z·모멘트(sf_restart 보다 먼저)
+            zero_new_vocab_state(opt, net, *blob["new_vocab_rows"])
         print(f"免调度 Adam（Adam 部分，Muon 不变）：学习率 {cfg.sf_lr or cfg.lr}，β {cfg.sf_beta1} / {cfg.sf_beta2}，预热 {cfg.sf_warmup} 步，"
               f"平均权重 lr_max^{cfg.sf_power}·k^{cfg.sf_r}；{sf_msg}", flush=True)
     ca_group = next((pg for pg in opt.param_groups if any(q is ca_params[0] for q in pg["params"])), None) if ca_params else None     # uc 组排在它后面

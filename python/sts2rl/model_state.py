@@ -71,6 +71,29 @@ def zero_new_vocab(net: nn.Module | dict, lo: int, hi: int, was_unk: list[int] |
     return len(ids)
 
 
+@torch.no_grad()
+def zero_new_vocab_state(opt: torch.optim.Optimizer, net: nn.Module, lo: int, hi: int, was_unk: list[int] | None = None) -> int:
+    """zero_new_vocab 의 옵티마이저 짝: 그 행들의 z(SF-Adam)·모멘트를 가중치와 같은 규칙으로 맞춘다(새 행 0, was_unk 는 <unk> 행).
+    안 맞추면 SF-Adam 의 y ← (1−c)·y + c·z 가 0 으로 만든 행을 몇 걸음 만에 옛 값으로 되돌린다. 행을 고친 텐서 수를 돌려준다."""
+    ids = [i for i in (was_unk_ids() if was_unk is None else was_unk) if lo <= i < hi]
+    params = dict(net.named_parameters())
+    n = 0
+    for name in _VOCAB_TABLES:
+        p = params.get(name)
+        st = opt.state.get(p) if p is not None else None
+        if not st:
+            continue
+        ids_k = [i for i in ids if i < p.shape[0]]
+        for k in ("z", "exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+            v = st.get(k)
+            if torch.is_tensor(v) and v.shape == p.shape:
+                v[lo:hi] = 0
+                if ids_k:
+                    v[ids_k] = v[UNK_ID].clone()
+                n += 1
+    return n
+
+
 _REMAP_SEEN: set = set()
 
 

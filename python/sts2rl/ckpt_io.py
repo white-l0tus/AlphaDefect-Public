@@ -33,7 +33,7 @@ from sts2env.protocol import TokenKind, Zone, format_for
 from . import features as _features
 from .content import CATALOG_VERSION, remap_columns
 from .model import ModelConfig, PolicyValueNet
-from .model_state import checkpoint_content_names, load_state, zero_new_vocab
+from .model_state import checkpoint_content_names, load_state, zero_new_vocab, zero_new_vocab_state
 from .optim_setup import align_opt_groups, switch_groups_of
 from .vocab_compat import checkpoint_vocab_size, expand_checkpoint, pad_optimizer_rows
 
@@ -180,6 +180,7 @@ def load_resume(net, opt, groups: list, cfg, ckpt: Path, device, vocab_n: int) -
     old_n = blob.get("vocab_n") or VOCAB_N_LEGACY
     if old_n < vocab_n:
         n_unk = zero_new_vocab(net, old_n, vocab_n)
+        blob["new_vocab_rows"] = (old_n, vocab_n)     # 옵티마이저 상태의 같은 행은 적재 뒤에(여기와 finish_optimizers)
         # 滑动平均权重同样处理（2026-11-13 补：原来只清了当前参数，滑动平均里这些行还是建网时的随机值，要约 1/(1−衰减) 版才衰减掉）
         if ema_loaded is not None:
             zero_new_vocab(ema_loaded, old_n, vocab_n)
@@ -218,6 +219,8 @@ def load_resume(net, opt, groups: list, cfg, ckpt: Path, device, vocab_n: int) -
         sd = align_opt_groups(blob["opt"], old_x, new_x, [len(g) for g in groups])
         opt.load_state_dict(sd)
         pad_optimizer_rows(opt, net)
+        if "new_vocab_rows" in blob:
+            zero_new_vocab_state(opt, net, *blob["new_vocab_rows"])
         # 参数比检查点里的宽（内容先验追加了特征列，决策记录 180）：Adam 的一、二阶矩按新形状补 0；
         # 换了游戏版本时内容先验的列按特征名对齐（cn_remap，v0.113.0 起）
         for p in net.parameters():

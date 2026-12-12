@@ -308,6 +308,54 @@ def test_resume_expands_weights_ema_and_optimizer(tmp_path, sf, shared):
         _prep(cfg, 6, ckpt)
 
 
+@pytest.mark.parametrize("sf, shared, restart", [(True, False, False), (True, False, True), (True, True, False), (False, False, False)],
+                         ids=["sf_adam", "sf_adam_restart", "shared_id", "adam"])
+def test_zeroed_new_rows_stay_zero_after_warmstart(tmp_path, sf, shared, restart):
+    """zero_new_vocab 으로 0 이 된 행은 옵티마이저의 z·모멘트도 0 이어야 한다. 아니면 기울기가 0 이어도 옛 값으로 되돌아간다."""
+    cfg = _cfg(tmp_path, sf, shared)
+    ckpt = tmp_path / "latest.pt"
+    n = Catalog().vocab_size
+    unk_ids = was_unk_ids()
+    lo = max(unk_ids) - 2        # <unk> 행을 받는 ID 와 0 이 되는 ID 를 모두 포함
+    unk = [i for i in unk_ids if i >= lo]
+    zeroed = [i for i in range(lo, n) if i not in unk]
+    assert unk and zeroed
+    net, plan, opt, muon, _ = _prep(cfg, 0, ckpt)
+    for seed in range(3):       # 새 행에도 0 이 아닌 z·모멘트를 만든다
+        _step(net, plan, opt, cfg, seed)
+    save_checkpoint(ckpt, net, opt, cfg, 7, 0.25, 1234, 3, lo,
+                    {"ema": {k: v.detach().clone() for k, v in net.state_dict().items() if torch.is_floating_point(v)},
+                     "sf_restart": "before" if restart else cfg.sf_restart,
+                     **({"muon": muon.state_dict()} if muon is not None else {}), **({"opt_sf": opt.state_dict()} if sf else {})})
+    assert not restart or cfg.sf_restart != "before" and cfg.sf_restart
+
+    net2, plan2, opt2, _, rs = _prep(cfg, 5, ckpt)
+    tables = [name for name, _ in net2.named_parameters() if name in ("sid_emb.weight", *VOCAB_PARAM_NAMES)
+              and name.split(".")[0] in ("sid_emb", "id_emb", "aux_emb", "cand_id_emb", "fut_emb", "orc_emb")]
+    assert tables
+    keys = ("z", "exp_avg_sq") if sf else ("exp_avg", "exp_avg_sq")
+    for name in tables:
+        p = net2.get_parameter(name)
+        assert not p[zeroed].any() and torch.equal(p[unk], p[[UNK_ID] * len(unk)]), name
+        assert not rs.ema_loaded[name][zeroed].any(), name
+        for k in keys:
+            v = opt2.state[p][k]
+            assert not v[zeroed].any() and torch.equal(v[unk], v[[UNK_ID] * len(unk)]), (name, k)
+            assert v[:lo].any(), (name, k)      # 옛 행의 상태는 그대로
+
+    rows = zeroed + unk
+    for seed in range(15):
+        g = torch.Generator().manual_seed(seed)
+        for name, p in net2.named_parameters():
+            if p.requires_grad:
+                p.grad = torch.randn(p.shape, generator=g) * 1e-2
+                if name in tables:
+                    p.grad[rows] = 0
+        guarded_step(net2, opt2, cfg.max_grad_norm, plan2.clip_groups(net2))
+    for name in tables:
+        assert not net2.get_parameter(name)[zeroed].any(), name
+
+
 def test_resume_same_size_is_noop(tmp_path, capsys):
     cfg = _cfg(tmp_path, True)
     ckpt = tmp_path / "latest.pt"
