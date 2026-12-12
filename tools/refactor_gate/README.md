@@ -81,12 +81,22 @@ $PY tools/refactor_gate/check_all.py                                # 두 번째
 
 ## F7(pytest)
 
-```text
-cd python && $PY -m pytest tests -n 12 -m "not slow"     # 빠른 회귀(약 2분, sts2-builder 16 vCPU)
-cd python && $PY -m pytest tests -n 12                   # 전체(느린 CPU torch.compile 테스트 포함)
+8 vCPU 빌더에서는 다음과 같이 실행한다. 공용 헬퍼는 `tests/support`에서 가져온다. 테스트 경로와 계층 마커가 일치하지 않거나 계층 마커가 여러 개면 수집 단계에서 실패한다.
+
+```bash
+cd python
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 TORCH_NUM_THREADS=1 RAYON_NUM_THREADS=1
+export STS2_BIN_DIR=/home/bluearan/sts2/spire-mentor/sts2-rs/target/release
+export STS2_RUST_BIN="$STS2_BIN_DIR/fool-envd"
+nice -n 10 ionice -c 2 -n 7 python -m pytest tests/unit -m "not slow" -n 4
+nice -n 10 ionice -c 2 -n 7 python -m pytest tests/integration -m "not slow and not perf and not experimental" -n 6 --dist=worksteal
+nice -n 10 ionice -c 2 -n 7 python -m pytest tests -m "not slow and not perf and not experimental" -n 6 --dist=worksteal
+nice -n 10 ionice -c 2 -n 7 python -m pytest tests -n 6 -m "not slow" --dist=worksteal
 ```
 
-`slow` 마커는 `python/pytest.ini`에 등록되어 있다. 기준선의 원래 실패·불안정 목록은 `baseline/f7_known_failures.json`이다. 후보 트리의 실패 목록이 `known_failures`와 같으면(불안정 목록은 무시) 통과다. 엔진 의존 테스트는 `STS2_HEADLESS_DLL`, `STS2_BIN_DIR`, `STS2_RUST_BIN`을 지정하고, worktree에는 `engine/Sts2Headless/bin` 심볼릭 링크와 `<worktree 부모>/experiments → /home/bluearan/sts2/experiments` 링크를 둔다(`test_actor_cg.py`가 `experiments/advisor`를 찾는다).
+마지막 명령이 F7 호환 검사다. 성능 한도(`perf`)와 고비용 실험(`experimental`)을 포함한다. 느린 CPU 컴파일 등까지 실행하려면 마지막 명령에서 `-m "not slow"`를 뺀다. `baseline/f7_known_failures.json`에 경로 변경과 건너뜀 건수를 기록한다. 허용된 실패와 불안정 예외는 없다.
+
+엔진 의존 테스트는 `STS2_HEADLESS_DLL`, `STS2_BIN_DIR`, `STS2_RUST_BIN`을 지정하고, worktree에는 `engine/Sts2Headless/bin` 심볼릭 링크와 `<worktree 부모>/experiments → /home/bluearan/sts2/experiments` 링크를 둔다(`test_actor_cg.py`가 `experiments/advisor`를 찾는다).
 
 ## Wave 1 사용법
 
