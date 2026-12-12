@@ -76,9 +76,35 @@ def _row_ids(*cols: np.ndarray) -> np.ndarray:
     if n == 0:
         return np.zeros(0, np.int64)
     parts = [np.ascontiguousarray(np.asarray(c).reshape(n, -1)).view(np.uint8).reshape(n, -1) for c in cols]
-    m = np.ascontiguousarray(np.concatenate(parts, 1))
+    w = sum(p.shape[1] for p in parts)
+    if n >= _HASH_MIN_ROWS:
+        # 先按 64 位散列分组，再逐字节核对（2026-12-12）：按字节串排序的 np.unique 在几千行 × 一百多字节时占动作去重的大半。
+        # 每行散列相同的归一组，组内每行都与本组第一行逐字节相同才算数（单射照旧成立）；有一行对不上（散列碰撞）就退回按字节串排序。
+        # 编号的大小顺序与按字节串排序的不同，但调用方只用“相同 ⇔ 编号相同”（equivalence_classes_ragged 的结果与编号怎么排无关）
+        m = np.zeros((n, -(-w // 8) * 8), np.uint8)
+        np.concatenate(parts, 1, out=m[:, :w])
+        q = m.view(np.uint64)
+        h = q @ _hash_mult(q.shape[1])       # 无符号 64 位回绕的乘加
+        _, first, inv = np.unique(h, return_index=True, return_inverse=True)
+        inv = inv.reshape(-1)
+        if bool((q == q[first[inv]]).all()):
+            return inv.astype(np.int64)
+        m = np.ascontiguousarray(m[:, :w])
+    else:
+        m = np.ascontiguousarray(np.concatenate(parts, 1))
     v = m.view(np.dtype((np.void, m.shape[1]))).ravel()
     return np.unique(v, return_inverse=True)[1].reshape(-1).astype(np.int64)
+
+
+_HASH_MIN_ROWS = 64     # _row_ids 走散列分组的最少行数（更少时按字节串排序本来就快）
+_HASH_MULT: list = [np.zeros(0, np.uint64)]
+
+
+def _hash_mult(k: int) -> np.ndarray:
+    """_row_ids 的散列系数：k 个固定的 64 位奇数（固定种子，进程间一致；只影响分组的快慢，不影响结果）。"""
+    if len(_HASH_MULT[0]) < k:
+        _HASH_MULT[0] = np.random.default_rng(0x5EED).integers(0, 1 << 63, size=max(k, 64), dtype=np.uint64) * np.uint64(2) + np.uint64(1)
+    return _HASH_MULT[0][:k]
 
 
 def equivalence_classes_ragged(r, on: np.ndarray | None = None) -> np.ndarray:

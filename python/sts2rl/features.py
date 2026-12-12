@@ -160,6 +160,15 @@ def deck_view(o: Obs) -> Obs:
 def token_role(kind: np.ndarray, zone: np.ndarray) -> np.ndarray:
     """每条记录的角色：-5 整局预生成内容（特权，只进价值头），-4 出怪池（加到全局记录，不进注意力），-3 招式预告（加到所属怪物），
     -2 能力与战斗计数（加到所属生物），0..4 汇总槽，-1 核心。"""
+    if kind.ndim == 1 and len(kind) >= 256 and kind.dtype.kind in "iu" and zone.dtype.kind in "iu":
+        # 查表（2026-12-12）：逐项比较要扫十几遍，这里一遍；类型或区域出了表的范围（正常的帧不会）就照原来的写法
+        code = kind.astype(np.int64) * _ROLE_ZONES + zone
+        if int(kind.min()) >= 0 and int(kind.max()) < _ROLE_KINDS and int(zone.min()) >= 0 and int(zone.max()) < _ROLE_ZONES:
+            return _role_lut().reshape(-1)[code]
+    return _token_role_slow(kind, zone)
+
+
+def _token_role_slow(kind: np.ndarray, zone: np.ndarray) -> np.ndarray:
     role = np.full(kind.shape, -1, dtype=np.int64)
     card = kind == TokenKind.CARD
     for z, slot in POOL_OF_ZONE.items():
@@ -191,7 +200,32 @@ def _pad_cf(cf: np.ndarray) -> np.ndarray:
 def squash(x: np.ndarray) -> np.ndarray:
     """数值特征统一做符号对数压缩，避免生命值、伤害等大数值主导。"""
     # 先截到 ±1e4（R2-编码第五节：瀑布巨兽倒地时生命 999,999,999，压缩后约 20.7，正常最大约 7；只影响这类离谱的值）
+    # 大的浮点数组只算非零元素（2026-12-12）：记录特征约 87% 是 0，log1p 没有向量化、整块临时数组还要缺页。0（含 −0.0）照原式得 +0.0，
+    # 非零元素（含 NaN、无穷）逐个走同一个式子，结果与整块计算逐位相同；小数组、非浮点数组照原式
+    if isinstance(x, np.ndarray) and x.size >= _SQUASH_SPARSE_MIN and x.dtype.kind == "f" and x.flags.c_contiguous:
+        flat = x.reshape(-1)
+        nz = np.flatnonzero(flat != 0)
+        if 2 * len(nz) <= flat.size:
+            v = flat[nz]
+            out = np.zeros(x.shape, x.dtype)
+            out.reshape(-1)[nz] = np.sign(v) * np.log1p(np.minimum(np.abs(v), 1e4))
+            return out
     return np.sign(x) * np.log1p(np.minimum(np.abs(x), 1e4))
+
+
+_SQUASH_SPARSE_MIN = 2048       # squash 只算非零元素的最小数组大小（元素个数）
+
+
+# 记录角色的查表（token_role）：[类型, 区域] → 角色。类型、区域都在表内（正常的帧）时一次取值，否则照逐项比较的写法（_token_role_slow）
+_ROLE_KINDS, _ROLE_ZONES = 64, 64
+_ROLE_LUT: list = [None]
+
+
+def _role_lut() -> np.ndarray:
+    if _ROLE_LUT[0] is None:
+        k, z = np.meshgrid(np.arange(_ROLE_KINDS), np.arange(_ROLE_ZONES), indexing="ij")
+        _ROLE_LUT[0] = _token_role_slow(k.reshape(-1), z.reshape(-1)).reshape(_ROLE_KINDS, _ROLE_ZONES)
+    return _ROLE_LUT[0]
 
 
 @dataclass
@@ -536,8 +570,9 @@ def collate_ragged(r: Ragged, attend: bool | None = None, dedup: str | None = No
             from .tactical_calc import zero_blocks
             tg, tcn = zero_blocks(tg, tcn, ci_k[:, 0], tc_zero)
         mem["glob_tc"], mem["cand_tc"] = np.ascontiguousarray(tg, np.float32), np.ascontiguousarray(tcn, np.float32)
-    return Batch(r.tok_ints.astype(np.int64), squash(r.tok_feats).astype(np.float32), pw, pw_dst, mv, mv_dst, pool_tok, pool_dst, pool_cnt,
-                 core_idx, core_mask, ci_k.astype(np.int64), squash(cf_k).astype(np.float32), step_c, loc_c,
+    # squash 的结果是新数组：已是 float32 时不再多拷一遍（copy=False；别的类型照常转换）
+    return Batch(r.tok_ints.astype(np.int64), squash(r.tok_feats).astype(np.float32, copy=False), pw, pw_dst, mv, mv_dst, pool_tok, pool_dst, pool_cnt,
+                 core_idx, core_mask, ci_k.astype(np.int64), squash(cf_k).astype(np.float32, copy=False), step_c, loc_c,
                  ref(1), ref(2), n_cand > 0, draw, step_t[draw], draw_w, draw_wsum,
                  r.header[:, 1].astype(np.int64), r.modes().astype(np.int64), macro_rows(r.header, r.modes()),
                  glob_tok, r.header[step_t[glob_tok], 16:18].astype(np.int64), M, _groups(n_core, K),

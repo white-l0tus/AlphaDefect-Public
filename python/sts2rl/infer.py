@@ -119,6 +119,56 @@ def batch_to_packed(b: Batch, device, pin: bool = True) -> dict:
     return out
 
 
+def pack_host(b: Batch, pin: bool = False, extra: dict | None = None) -> tuple[dict, list, dict]:
+    """batch_to_packed 的前一半（只在主机内存里做，不碰设备；2026-12-12 采集推理进程的组批线程用）：按数据类型把所有数组直接拼进
+    一块张量（pin 时是锁页内存；np.concatenate(out=…) 一次拷到位，不像 batch_to_packed 先拼成普通数组再整块拷进锁页内存）。
+    extra：另外要一起拷的数组（{名: numpy 数组}，如 unified_packed_meta 的 upk_*）。
+    返回 (blocks {数据类型: 张量}, layout [(名, 数据类型, 起点, 形状)], rest {名: 非数组的值})，交给 unpack_device。"""
+    import torch
+    arrs = {k: v for k, v in b.__dict__.items() if isinstance(v, np.ndarray)}
+    for j, (idx, kg) in enumerate(b.groups):
+        arrs[f"__group{j}"] = idx
+    rest = {k: v for k, v in b.__dict__.items() if not isinstance(v, np.ndarray) and k != "groups"}
+    rest["__groups"] = [kg for _, kg in b.groups]
+    for k, v in (extra or {}).items():
+        if isinstance(v, np.ndarray):
+            arrs[k] = v
+        else:
+            rest[k] = v
+    by: dict = {}
+    for k, v in arrs.items():
+        by.setdefault(v.dtype.str, []).append(k)
+    blocks, layout = {}, []
+    for dt, keys in by.items():
+        total = sum(arrs[k].size for k in keys)
+        t = torch.empty(total, dtype=torch.from_numpy(np.empty(0, np.dtype(dt))).dtype, pin_memory=bool(pin))
+        if total:
+            np.concatenate([arrs[k].reshape(-1) for k in keys], out=t.numpy())
+        off = 0
+        for k in keys:
+            layout.append((k, dt, off, arrs[k].shape))
+            off += arrs[k].size
+        blocks[dt] = t
+    return blocks, layout, rest
+
+
+def unpack_device(blocks: dict, layout: list, rest: dict, device) -> dict:
+    """pack_host 的后一半：每种数据类型一次拷到 device（锁页内存时不等），再切回原来的形状。结果与 batch_to_packed / Batch.to 数值相同
+    （"groups" 同样是 [(下标张量, 宽), ...]；pack_host 的 extra 原名放进结果）。"""
+    dev = {dt: t.to(device, non_blocking=True) for dt, t in blocks.items()}
+    out = {}
+    for k, dt, off, shape in layout:
+        n = 1
+        for x in shape:
+            n *= x
+        out[k] = dev[dt][off: off + n].view(shape)
+    for k, v in rest.items():
+        if k != "__groups":
+            out[k] = v
+    out["groups"] = [(out.pop(f"__group{j}"), kg) for j, kg in enumerate(rest["__groups"])]
+    return out
+
+
 # ---------------------------------------------------------------- 推理入口
 
 class InferEngine:
