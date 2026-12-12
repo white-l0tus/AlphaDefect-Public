@@ -100,8 +100,11 @@ def test_engine_ddp_a1_teacher_survival_resume(tmp_path):
     config.write_text(json.dumps(cfg))
     run_dir = tmp_path / "run"
     env = _smoke_env(tmp_path)
-    for total in (384 * 2, 384 * 3):
-        p = subprocess.run([sys.executable, "-m", "sts2rl.train", "--config", str(config), *SMOKE_ARGS, "--async-prep-proc", "false",
+    # 재개 시 생존 버퍼가 비므로 각 첫 배치에도 완료 런 8개 이상이 필요하다.
+    batch_steps = 768
+    for total in (batch_steps * 2, batch_steps * 3):
+        p = subprocess.run([sys.executable, "-m", "sts2rl.train", "--config", str(config), *SMOKE_ARGS, "--batch-steps", str(batch_steps),
+                            "--async-prep-proc", "false",
                             "--run-dir", str(run_dir), "--total-steps", str(total)],
                            cwd=ROOT / "python", env=env, capture_output=True, text=True, timeout=900)
         assert p.returncode == 0, (p.stdout + p.stderr)[-6000:]

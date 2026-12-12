@@ -19,6 +19,8 @@ import dread_exit_gate0 as g0  # noqa: E402
 from sts2env import runtime  # noqa: E402
 from sts2env.protocol import ActionKind, DecisionKind  # noqa: E402
 
+pytestmark = pytest.mark.experimental
+
 ENVD = os.environ.get("STS2_RUST_BIN") or "/home/bluearan/wt/hardcase_rust/release/fool-envd"
 DREAD_CKPT = os.environ.get("STS2_DREAD_CKPT") or "/home/bluearan/v5000_export/ckpt/dread_v6000_ema.pt"
 
@@ -26,7 +28,6 @@ DREAD_CKPT = os.environ.get("STS2_DREAD_CKPT") or "/home/bluearan/v5000_export/c
 # ---------------------------------------------------------------- 실엔진
 
 @pytest.mark.e2e
-@pytest.mark.experimental
 def test_fool_envd_snapshot_probe():
     """현재 fool-envd에는 snapshot/restore가 없다. 생기면 사유가 None이 되고 --engine auto가 그것을 쓴다."""
     if not os.access(ENVD, os.X_OK):
@@ -78,7 +79,6 @@ def _play(engine, game_of, tmp_path):
 
 
 @pytest.mark.e2e
-@pytest.mark.experimental
 def test_engine_dread_crn_rollout_end_to_end(tmp_path):
     """공포 모드 첫 전투: 같은 reseed는 같은 롤아웃, 다른 reseed는 다른 뽑기, 감사 뒤의 본 런은 감사 없는 런과 같다."""
     engine = _engine()
@@ -135,7 +135,6 @@ def test_engine_dread_crn_rollout_end_to_end(tmp_path):
 
 
 @pytest.mark.e2e
-@pytest.mark.experimental
 def test_cli_with_dread_checkpoint(tmp_path):
     """실제 공포 체크포인트로 CLI 전체(spawn 워커, 기록, 요약). 문턱을 낮춰 1단계를 넘은 국면은 모두 방출한다."""
     if not os.path.isfile(DREAD_CKPT):
@@ -215,7 +214,6 @@ def _play2(engine, game_of, tmp_path, log_reqs=None):
 
 
 @pytest.mark.e2e
-@pytest.mark.experimental
 @pytest.mark.parametrize("kind", ["csharp", "rust"])
 def test_engine_v2_rollouts_use_rewards_true_and_audit_matches_plain_run(tmp_path, kind):
     """v2 롤아웃은 restore에 rewards: true, keep_top: true를 보내고, 같은 reseed는 같은 롤아웃이며, 감사 뒤의 본 런은 감사 없는 런과 같다."""
@@ -263,7 +261,6 @@ def test_engine_v2_rollouts_use_rewards_true_and_audit_matches_plain_run(tmp_pat
 
 
 @pytest.mark.e2e
-@pytest.mark.experimental
 @pytest.mark.parametrize("kind", ["csharp", "rust"])
 def test_engine_v2_probe_and_calib_game(tmp_path, kind):
     engine = _adapter_cmd(kind)
@@ -291,7 +288,6 @@ def _write_calibration(out, ckpt):
 
 
 @pytest.mark.e2e
-@pytest.mark.experimental
 def test_cli_v2_calibration_gate_blocks_audit(tmp_path):
     """보정 사전 패스를 아주 작게 돌리면 표본이 모자라 게이트가 막고, 감사는 시작하지 않는다(INVALID)."""
     if not os.path.isfile(DREAD_CKPT):
@@ -309,7 +305,6 @@ def test_cli_v2_calibration_gate_blocks_audit(tmp_path):
 
 
 @pytest.mark.e2e
-@pytest.mark.experimental
 def test_cli_v2_wrong_checkpoint_calibrator_rejected(tmp_path):
     if not os.path.isfile(DREAD_CKPT):
         pytest.skip("공포 체크포인트 없음(STS2_DREAD_CKPT)")
@@ -321,7 +316,6 @@ def test_cli_v2_wrong_checkpoint_calibrator_rejected(tmp_path):
 
 
 @pytest.mark.e2e
-@pytest.mark.experimental
 def test_cli_v2_audit_smoke_with_abort(tmp_path):
     """항등 보정기로 감사까지: 안전 차단기(--abort-roots 2)가 작동하면 truncated, 판정 INVALID이고 시작한 런은 모두 완주한다."""
     if not os.path.isfile(DREAD_CKPT):

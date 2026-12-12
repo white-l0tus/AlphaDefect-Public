@@ -1,6 +1,7 @@
 """합성 궤적으로 동기·스레드·프로세스 준비 결과와 공유 메모리 수명, 예외 전달을 검증한다."""
 from __future__ import annotations
 
+import gc
 import os
 import textwrap
 import time
@@ -380,6 +381,9 @@ def test_ipc_payload_and_roundtrip_262k(steps):
     raw = pickle.dumps(("ok", 0, meta), protocol=5)
     P = None
     try:
+        if steps == 262_144:
+            # 대형 배치 생성 중 누적된 2세대 수집 비용을 복원 시간과 분리한다.
+            gc.collect()
         t0 = time.perf_counter()
         P = T.unpack_batch(pickle.loads(raw)[2])
         t_unpack = time.perf_counter() - t0

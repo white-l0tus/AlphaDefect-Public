@@ -24,20 +24,22 @@
     "traj_transport": "test_clean_shutdown_under_two_seconds와 test_prep_process_identical_to_queue에 기능(False)과 시간 한도(True) 매개변수를 추가했다."
   },
   "collection": {
-    "total": 1648,
+    "total": 1649,
     "tiers": {
       "e2e": 58,
       "integration": 958,
-      "unit": 632
+      "unit": 633
     },
-    "slow": 33
+    "slow": 33,
+    "experimental": 11,
+    "perf": 23
   },
   "counts": {
     "fast_n6_not_slow": {
-      "passed": 1590,
+      "passed": 1591,
       "skipped": 25,
       "failed": 0,
-      "wall_seconds": 271.84
+      "wall_seconds": 272.39
     }
   }
 }

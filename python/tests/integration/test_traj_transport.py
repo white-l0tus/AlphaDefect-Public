@@ -291,8 +291,11 @@ def test_killed_actor_process_does_not_disturb_others():
     sock, stop = TT.TrajSock(), ctx.Event()
     n, big = 400, 1 << 19
     resume = ctx.Event()
+    # 강제 종료할 생산자가 Event.is_set()의 잠금을 쥔 채 죽어도 다른 생산자와
+    # 부모의 정리 경로가 막히지 않도록 종료 이벤트를 분리한다.
+    victim_stop = ctx.Event()
     procs = [ctx.Process(target=_producer, args=(0, sock, stop, n, big, resume), daemon=True),
-             ctx.Process(target=_producer, args=(1, sock, stop, 10 ** 9, big), daemon=True)]
+             ctx.Process(target=_producer, args=(1, sock, victim_stop, 10 ** 9, big), daemon=True)]
     feeder = Feeder(sock, 4)
     try:
         for p in procs:

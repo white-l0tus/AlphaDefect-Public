@@ -81,20 +81,30 @@ $PY tools/refactor_gate/check_all.py                                # 두 번째
 
 ## F7(pytest)
 
-8 vCPU 빌더에서는 다음과 같이 실행한다. 공용 헬퍼는 `tests/support`에서 가져온다. 테스트 경로와 계층 마커가 일치하지 않거나 계층 마커가 여러 개면 수집 단계에서 실패한다.
+저장소 루트에서 다음과 같이 실행한다. 빌더의 가상 환경을 쓰려면 `PY`에 인터프리터 경로를 지정한다. 기본값은 현재 환경의 `python3`이다.
 
 ```bash
-cd python
-export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 TORCH_NUM_THREADS=1 RAYON_NUM_THREADS=1
-export STS2_BIN_DIR=/home/bluearan/sts2/spire-mentor/sts2-rs/target/release
-export STS2_RUST_BIN="$STS2_BIN_DIR/fool-envd"
-nice -n 10 ionice -c 2 -n 7 python -m pytest tests/unit -m "not slow" -n 4
-nice -n 10 ionice -c 2 -n 7 python -m pytest tests/integration -m "not slow and not perf and not experimental" -n 6 --dist=worksteal
-nice -n 10 ionice -c 2 -n 7 python -m pytest tests -m "not slow and not perf and not experimental" -n 6 --dist=worksteal
-nice -n 10 ionice -c 2 -n 7 python -m pytest tests -n 6 -m "not slow" --dist=worksteal
+export PY=/home/bluearan/fable_opt_test/.venv/bin/python
+tools/refactor_gate/run_tests.sh unit
+tools/refactor_gate/run_tests.sh integration
+tools/refactor_gate/run_tests.sh core
+tools/refactor_gate/run_tests.sh experimental
+tools/refactor_gate/run_tests.sh f7
 ```
 
-마지막 명령이 F7 호환 검사다. 성능 한도(`perf`)와 고비용 실험(`experimental`)을 포함한다. 느린 CPU 컴파일 등까지 실행하려면 마지막 명령에서 `-m "not slow"`를 뺀다. `baseline/f7_known_failures.json`에 경로 변경과 건너뜀 건수를 기록한다. 허용된 실패와 불안정 예외는 없다.
+| 모드 | 경로 | 마커 선택식 | 워커 |
+| :--- | :--- | :--- | :--- |
+| `unit` (Fast Unit) | `tests/unit` | `not slow` | 4 |
+| `integration` | `tests/integration` | `not slow and not perf and not experimental` | 6 |
+| `core` (Core Full) | `tests` | `not slow and not perf and not experimental` | 6 |
+| `experimental` (정기 검사) | `tests` | `experimental or perf` | 6 |
+| `f7` (F7 호환) | `tests` | `not slow` | 6 |
+
+실행기는 `python/`에서 pytest를 시작한다. 6워커 모드는 `--dist=worksteal`을 사용한다. 모든 모드에 `nice -n 10`, `ionice -c 2 -n 7`을 적용하고 OMP·MKL·OpenBLAS·Torch·Rayon 스레드를 각각 1개로 제한한다. `STS2_BIN_DIR` 기본값은 `/home/bluearan/sts2/spire-mentor/sts2-rs/target/release`이고 `STS2_RUST_BIN` 기본값은 그 안의 `fool-envd`다. 모드 뒤에 `-q -rs` 같은 pytest 옵션을 붙일 수 있다.
+
+실험 마커는 실엔진을 쓰는 `tests/e2e/test_dread_exit_gate0.py` 전체와 `tests/integration/test_prop5_arm_k.py`의 대조군 1회·추출 64회 반복 학습에 적용한다. 실험만 실행하려면 `tools/refactor_gate/run_tests.sh experimental -m experimental`을 쓴다. K 암 재개 검사는 합성 궤적으로 학습기 저장·복원을 검증하므로 Core에 포함한다. 통계·판정·표본 추출 수학과 기본 설정은 단위 검사에 유지한다.
+
+공용 헬퍼는 `tests/support`에서 가져온다. 테스트 경로와 계층 마커가 일치하지 않거나 계층 마커가 여러 개면 수집 단계에서 실패한다. `baseline/f7_known_failures.json`에 경로 변경과 건너뜀 건수를 기록한다. 허용된 실패와 불안정 예외는 없다.
 
 엔진 의존 테스트는 `STS2_HEADLESS_DLL`, `STS2_BIN_DIR`, `STS2_RUST_BIN`을 지정하고, worktree에는 `engine/Sts2Headless/bin` 심볼릭 링크와 `<worktree 부모>/experiments → /home/bluearan/sts2/experiments` 링크를 둔다(`test_actor_cg.py`가 `experiments/advisor`를 찾는다).
 

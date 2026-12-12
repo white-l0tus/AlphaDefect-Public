@@ -56,6 +56,7 @@ def test_validation_rejects_non_inverse_integers(keep):
 def test_validation_defaults_and_other_fields():
     cfg = TrainConfig()
     assert (cfg.confident_keep, cfg.confident_tau, cfg.confident_mode) == (1.0, 0.98, "ipw_all")
+    assert cfg.confident_sampling == "bernoulli"
     cfg.check_confident()                       # 기본값(꺼짐)은 통과
     for k, v in (("confident_mode", "pi_only_mask"), ("confident_mode", "drop"), ("confident_sampling", "stratified"),
                  ("confident_tau", 0.0), ("confident_tau", 1.5), ("confident_tau", float("nan"))):
