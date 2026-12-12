@@ -68,6 +68,9 @@ SWITCH_GROUPS = (("fut", "future_content"), ("hl", "value_hl"), ("aux", "combat_
                  ("uc", "unified_cand"), ("xm", "xmem_attn"), ("ts", "typed_stem"), ("surv", "survival_head"))
 
 
+V5_GROUPS = (("aux_v5", "combat_aux_v5", "value_aux_v5."), ("cand_room", "cand_room_head", "cand_room."))
+
+
 def switch_groups_of(model_cfg: dict) -> list[str]:
     """模型配置（字典）里打开了的可开关参数组名，按组的顺序。"""
     groups = [n for n, k in SWITCH_GROUPS if model_cfg.get(k)]
@@ -77,6 +80,7 @@ def switch_groups_of(model_cfg: dict) -> list[str]:
         groups.append("dc")
     if model_cfg.get("tactical_calc"):  # Rust 전술 계산기: dc 뒤 맨 끝(TC_GROUP). 이후에 추가하는 그룹도 항상 이 뒤여야 한다(재개 정렬 align_opt_groups)
         groups.append("tc")
+    groups.extend(name for name, flag, _ in V5_GROUPS if model_cfg.get(flag))
     return groups
 
 
@@ -143,7 +147,7 @@ STEPPER_RULES = (
 # LEGACY_DUAL 의 phi_mlp 줄을 지운다(설계서 4.5절, 5.4절 W3-E).
 
 # Muon 이 모양 조건을 만족해도 Adam 에 남기는 Linear 모듈 경로(muon.select 의 제외 조건). STEPPER_RULES 의 접두사도 제외된다(muon_deny).
-MUON_DENY_PREFIX = ("ca_", "value_pub.", "value_pub_hl.", "dc.", "tc.")       # dc.·tc.: 계산기의 0 초기화 사영(Adam 꼬리 그룹 "dc", "tc"; 폭 24·16 은 Muon 하한 64 미만이라 지금은 안 걸리지만 폭을 늘리는 날 조용한 소유권 이동을 막는다)
+MUON_DENY_PREFIX = ("ca_", "value_pub.", "value_pub_hl.", "dc.", "tc.", "value_aux_v5.", "cand_room.")       # dc.·tc.: 계산기의 0 초기화 사영(Adam 꼬리 그룹 "dc", "tc"; 폭 24·16 은 Muon 하한 64 미만이라 지금은 안 걸리지만 폭을 늘리는 날 조용한 소유권 이동을 막는다)
 MUON_DENY_SUFFIX = ("_v29",)
 
 # 알려진 이중 소유(B-2): (접두사, 추가 소유자, 그 옵티마이저가 만들어지는 조건(cfg, rank)). 계획의 소유자는 MAIN·MUON 그대로이고
@@ -234,6 +238,9 @@ OWN_CLIP = (
     ("mods", "value_pub", lambda cfg: cfg.model.public_value_head, True),
     ("group", "pub_hl", lambda cfg: True, False),
     ("owner", FH, lambda cfg: True, False),
+    # 분리된 헤드의 큰 기울기가 전역 클리핑으로 정책 업데이트를 줄이지 않게 한다.
+    ("group", "aux_v5", lambda cfg: cfg.model.combat_aux_v5, False),
+    ("group", "cand_room", lambda cfg: cfg.model.cand_room_head, False),
 )
 
 if tuple(SWITCH_SELECT) != tuple(n for n, _ in SWITCH_GROUPS):     # 표끼리의 일치는 임포트 때 확정
@@ -368,6 +375,9 @@ def plan_ownership(net, cfg, rank: int = 0) -> OwnershipPlan:
         take(DC_GROUP[0], DC_GROUP[1], False)
     if getattr(mc, "tactical_calc", 0):
         take(TC_GROUP[0], TC_GROUP[1], False)
+    for name, flag, prefix in V5_GROUPS:
+        if getattr(mc, flag, False):
+            take(name, (_prefix(prefix),), False)
     switch_layout = tuple(g for g, _ in groups[n_fixed:])
     grouped: dict[str, str] = {}
     for g, ns in groups:
@@ -531,7 +541,23 @@ def finish_optimizers(net, opt, cfg, plan: OwnershipPlan, groups: list, ca_param
         print(f"免调度平均重新开始（标记 {cfg.sf_restart!r}，检查点里原为 {sf_restart_tag!r}）：参数与 z 都换成平均点 x、累计权重清零；"
               f"Adam 部分 {na} 个参数，Muon {nm} 个", flush=True)
         sf_restart_tag = cfg.sf_restart
+    if blob is not None and cfg.opt_warmup:
+        old = switch_groups_of(blob.get("config", {}).get("model", {}))
+        for name, group in zip(plan.group_names(), opt.param_groups):
+            if name in ("aux_v5", "cand_room") and name not in old:
+                group["v5_start"] = blob.get("version", 0)
     return opt, muon, ca_group, sf_restart_tag
+
+
+def warmup_v5(opt, cfg, version, lr_now):
+    """새 그룹의 시작 버전은 옵티마이저와 함께 저장한다."""
+    for group in opt.param_groups:
+        if "v5_start" in group:
+            step = version - group["v5_start"] + 1
+            base = lr_now * ((cfg.sf_lr or cfg.lr) / cfg.lr if cfg.sf_adam else 1.0)
+            group["lr"] = base * (0.1 + 0.9 * min(step / max(cfg.opt_warmup, 1), 1.0))
+            if step >= cfg.opt_warmup:
+                del group["v5_start"]
 
 
 def restore_fh_opt(net, cfg, plan: OwnershipPlan, blob: dict | None, device) -> tuple:

@@ -175,9 +175,9 @@ class Sample:
 
 GREEDY, MERGED = Greedy(), Merged()
 
-WANTS = ("v", "v_pub", "v_pub_hl", "surv", "aux", "probs", "g")
+WANTS = ("v", "v_pub", "v_pub_hl", "surv", "aux", "probs", "g", "aux_v5", "cand_room")
 _SCALARS = ("v", "v_pub", "v_pub_hl", "surv", "aux")
-_HEAD_OF = {"v": "v", "v_pub": "v_pub", "v_pub_hl": "v_pub_hl", "surv": "surv", "aux": "aux"}
+_HEAD_OF = {name: name for name in (*_SCALARS, "aux_v5", "cand_room")}
 GRID_EVERY = 1000       # 첫 검사 뒤 이 배치마다 한 번 격자 검사
 
 
@@ -263,7 +263,8 @@ class PolicyRunner:
         with self._ctx():
             bd = b.to(self.device)
             with torch.autocast(self.dev_type, dtype=torch.bfloat16, enabled=bf16):
-                logits, v_priv, _, extra = net.forward_all(bd, private_value=True)
+                need_risk = "aux_v5" in want or "cand_room" in want
+                logits, v_priv, _, extra = net.forward_all(bd, private_value=True, skip_aux=not need_risk)
             out = {}
             if bf16:        # 스칼라 헤드는 autocast 밖에서 g.float()로 다시 계산한다
                 with torch.autocast(self.dev_type, enabled=False):
@@ -276,6 +277,8 @@ class PolicyRunner:
             else:
                 out = {k: extra[k] for k in ("v_pub", "v_pub_hl", "surv", "aux") if k in extra}
                 out["v"] = v_priv
+            if need_risk:
+                out.update({k: extra[k] for k in ("aux_v5", "cand_room") if k in want})
             value = out["v_pub"] if self.contract.value_head == "v_pub" else out["v"]
             self._grid_guard(value, {w: out[w] for w in want if w in _SCALARS})
             lg = logits.float()

@@ -46,6 +46,7 @@ class BucketNet(CUDAGraphActorRunner):
         has_surv = bool(getattr(net.cfg, "survival_head", False))
         if surv and not has_surv:
             raise ValueError("surv=True: 이 체크포인트에는 생존 헤드(model.survival_head)가 없습니다")
+        self.skip_v5 = bool(getattr(net.cfg, "combat_aux_v5", False) or getattr(net.cfg, "cand_room_head", False))
         self.surv = has_surv if surv is None else bool(surv)
         self.bf16 = policy.precision == Precision.BF16_TRUNK
         self.value_mode = policy.contract.value_head if value_mode == "contract" else value_mode
@@ -64,7 +65,7 @@ class BucketNet(CUDAGraphActorRunner):
         super().__init__(net, buckets)
 
     def forward(self, b):
-        logits, value, _, extra = self.net.forward_all(b, private_value=self.value_mode == "v")
+        logits, value, _, extra = self.net.forward_all(b, private_value=self.value_mode == "v", **({"skip_aux": True} if self.skip_v5 else {}))
         with torch.autocast(self.device.type, enabled=False):
             if self.value_mode in ("v_pub_hl", "v_pub_blend", "v_pub_lcb"):
                 prob = extra["v_pub_hl_logits"].float().softmax(-1)

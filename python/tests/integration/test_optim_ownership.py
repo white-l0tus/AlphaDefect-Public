@@ -123,6 +123,14 @@ def _reference(net, cfg, rank: int) -> dict:
         dc = [p for n, p in net.named_parameters() if n.startswith("dc.")]
         ids = {id(p) for p in dc}
         ns["groups"] = [[p for p in ns["groups"][0] if id(p) not in ids]] + list(ns["groups"][1:]) + [dc]
+    # v5의 두 독립 헤드만 주 그룹에서 빼 꼬리·별도 클립 그룹으로 옮긴다.
+    for prefix in ("value_aux_v5.", "cand_room."):
+        tail = [p for n, p in net.named_parameters() if n.startswith(prefix)]
+        if tail:
+            ids = {id(p) for p in tail}
+            ns["groups"] = [[p for p in ns["groups"][0] if id(p) not in ids]] + list(ns["groups"][1:]) + [tail]
+            ns["own_clip"] = list(ns["own_clip"] or []) + [tail]
+            muon_items = [item for item in muon_items if id(item[1]) not in ids]
     return {"groups": ns["groups"], "own_clip": ns["own_clip"], "fh": ns["fh_params"], "ca": ns["ca_params"],
             "phi": ns["phi_params"] if cfg.phi_detach and rank == 0 else [],
             "muon": muon_items, "exclude": {id(p) for _, p, _ in muon_items} if cfg.optimizer == "muon" else None,

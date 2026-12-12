@@ -376,7 +376,7 @@ def start_runtime(cfg, run_dir: Path, weights_path: Path, version: int, dd: str,
     label_stats = LabelStats(cfg.run_dir)
     distill = DistillBuffer(cfg) if cfg.distill_on else None
     phi_buf: deque = deque(maxlen=cfg.phi_buffer)      # 牌组打分的标签：(局面视图, 幕, 成绩)
-    surv_buf: deque = deque(maxlen=512)                # V4-E 생존 곡선 균등 런 샘플 버퍼: 최근 512개 완료 정규 런
+    surv_buf: deque = deque(maxlen=512)  # softmax 전용. hazard는 현재 배치만 사용한다.
     opt_surv = build_opt_surv(net, plan)               # 생존 헤드 전용 AdamW(소유자 opt_surv: survival_coef > 0, rank 0)
     ppg_buf: list = []              # 阶段式策略梯度（决策记录 266）存下的最近几版局面
     # 收集 + 组批独占的跨批状态（macro_pending、group_pending、group_c、got_any，见 PrepState）：async_prep 时只有组批线程碰它
@@ -496,6 +496,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
     pub_extra = lambda: {**wp_extra(), **({"ema_state": sf_x_state()} if cfg.sf_adam or cfg.sf_muon else {"ema_state": ema_state()} if ema is not None else {}),
                          **co_extra(), **temp_extra()}
     ck_extra = lambda: {**({"winprob": wp_state()} if wp_net is not None else {}), **({"ema": {k: v.detach().cpu() for k, v in ema.items()}} if ema is not None else {}),
+                        **({"opt_surv": opt_surv.state_dict()} if cfg.model.survival_mode == "hazard" and opt_surv is not None else {}),
                         **({"muon": muon.state_dict()} if muon is not None else {}),
                         **({"opt_sf": opt.state_dict()} if cfg.sf_adam else {}),     # 免调度 Adam 自己的状态（Muon 的在 muon 里）
                         **({"sf_x": sf_x_state()} if cfg.sf_adam or cfg.sf_muon else {}),     # 免调度的平均点 x（整个网络）
@@ -518,6 +519,9 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
          opt_surv, ppg_buf, t_last, steps_since, card_acc, _collect_and_prep, prep_pipe) = start_runtime(        # M7
             cfg, run_dir, weights_path, version, dd, net=net, plan=plan,
             want_wp=wp_net is not None, want_fh=fh_opt is not None, want_co=co is not None)
+        if cfg.model.survival_mode == "hazard":
+            from .ckpt_io import restore_surv
+            restore_surv(net, opt_surv, blob)
     if rank:
         prep_pipe = value_probe = None
     # 2026-12-07 Fable 5.2 训练提速报告 Wave 1：L1-a 的 HL 常数（只在这里等一次显卡）、附录 D.1 的生存头（主优化器走之前清梯度）、
@@ -566,7 +570,9 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                         else:
                             wp_buf[wp_pos] = r; wp_pos = (wp_pos + 1) % cfg.wp_buffer
                 phi_buf.extend(B.phi_fresh)
-                if B.new_surv:
+                if cfg.model.survival_mode == "hazard":
+                    surv_buf = B.new_surv
+                elif B.new_surv:
                     surv_buf.extend(B.new_surv)
                 trajs, ended, run_items, dropped, stale, n_deferred, long_kept = B.trajs, B.ended, B.run_items, B.dropped, B.stale, B.n_deferred, B.long_kept
                 grp_acc, lag_split, rank_lag, cur, phi_fresh, luck, fight_end = B.grp_acc, B.lag_split, B.rank_lag, B.cur, B.phi_fresh, B.luck, B.fight_end
@@ -616,6 +622,9 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                     g["lr"] = lr_now * ((cfg.sf_lr or cfg.lr) / cfg.lr if cfg.sf_adam else 1.0) * mult     # 免调度的学习率按同样比例
                 if muon is not None:
                     muon.lr = (cfg.muon_lr or cfg.lr) * lr_now / cfg.lr
+            if cfg.model.combat_aux_v5 or cfg.model.cand_room_head:
+                from .optim_setup import warmup_v5
+                warmup_v5(opt, cfg, version, lr_now)
             t_learn = time.time()
             if prep_pipe is not None and total_steps + N < cfg.total_steps:      # 还有下一轮：下一批在这一批的 PPO 期间组好，按它实际入训的版本判过旧
                 prep_pipe.submit(version + 1)
@@ -795,6 +804,15 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                         l_aw = (F.binary_cross_entropy_with_logits(ao[:, 0], b["aux_win"], reduction="none") * am).sum() / na
                         l_ah = (((ao[:, 1] - b["aux_hp"]) ** 2) * am).sum() / na
                         loss = loss + cfg.aux_coef * (l_aw + cfg.aux_hp_w * l_ah)
+                    if cfg.model.combat_aux_v5 or cfg.model.cand_room_head:
+                        from .ppo_step import risk_loss, room_predictions
+                        if cfg.model.combat_aux_v5:
+                            den = max(1, np.count_nonzero(per_step["risk_y"][global_idx, 0] > 0)) * inv if distributed else None
+                            loss = loss + cfg.combat_aux_v5_coef * risk_loss(ex["aux_v5"].float(), b["risk_y"], den)
+                        if cfg.model.cand_room_head:
+                            pred, labels = room_predictions(ex["cand_room"].float(), b, a)
+                            den = max(1, np.count_nonzero(per_step["room_y"][global_idx, 0] > 0)) * inv if distributed else None
+                            loss = loss + cfg.cand_room_coef * risk_loss(pred, labels, den)
                     if fh_opt is not None:      # 候选未来读数头：真实所选候选的读数，均方误差按各维滑动标准差归一（愚者决策记录第 25 条）
                         fm_ = b["fh_m"]
                         rows = (chosen_cand_rows(b["cand_step"], a, logits.shape[0]) if b.get("dedup", "off") == "off"
@@ -1012,6 +1030,10 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
             if cfg.model.value_hl:      # 分类价值头（决策记录 261）：全部步与局外步各自的交叉熵、分类头期望与数值头的均方误差（loss_v 是实际用的价值的）
                 stats |= {"hl_beta": round(hl_beta_cur, 4), "hl_coef": round(hl_coef_cur, 4), "loss_hl": a2[0] / max(nb, 1), "loss_v_hl": a2[1] / max(nb, 1), "loss_v_scalar": a2[2] / max(nb, 1),
                           "loss_hl_macro": a2[3] / max(nb_macro, 1), "loss_v_hl_macro": a2[4] / max(nb_macro, 1), "loss_v_scalar_macro": a2[5] / max(nb_macro, 1)}
+            if cfg.model.cand_room_head:
+                stats["cand_room_n"] = int((per_step["room_y"][use, 0] > 0).sum())
+            if cfg.model.combat_aux_v5:
+                stats["aux_v5_n"] = int((per_step["risk_y"][use, 0] > 0).sum())
             if cfg.model.combat_aux:    # 战斗辅助头：输赢交叉熵、剩余掉血均方误差、平均标签（打赢比例）与平均预测，按有标签的小批平均
                 na_ = max(a2[10], 1)
                 stats |= {"aux_win_loss": a2[6] / na_, "aux_hp_loss": a2[7] / na_, "aux_win_y": a2[8] / na_, "aux_win_p": a2[9] / na_,

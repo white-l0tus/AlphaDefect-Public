@@ -70,3 +70,23 @@ def update_future_scale(fh_sd, labels, mask, distributed):
     weight = 0.01 * (count > 16).float()
     fh_sd.mul_(1.0 - weight).add_(weight * sd)
     return count
+
+
+def risk_loss(pred, labels, normalizer=None):
+    """선택한 행만 사용한다. 빈 샤드에서도 그래디언트 연결은 유지한다."""
+    import torch.nn.functional as F
+    mask = (labels[:, 0] > 0).float()
+    hp = labels[:, 2]
+    delta = hp - pred[:, 1 if pred.size(1) == 2 else 2]
+    loss = torch.maximum(0.9 * delta, -0.1 * delta)
+    loss = loss + F.binary_cross_entropy_with_logits(pred[:, 0], labels[:, 1], reduction="none")
+    if pred.size(1) == 4:
+        loss = loss + F.smooth_l1_loss(pred[:, 1], hp, beta=0.05, reduction="none")
+        loss = loss + F.binary_cross_entropy_with_logits(pred[:, 3], labels[:, 3], reduction="none")
+    return (loss * mask).sum() / (mask.sum().clamp_min(1) if normalizer is None else normalizer)
+
+
+def room_predictions(pred, b, actions):
+    rows = chosen_cand_rows(b["cand_step"], actions, len(actions), b["cand_slot"], b["width"])
+    chosen = pred[rows.clamp_min(0)] if len(pred) else pred.sum(0).expand(len(rows), -1)
+    return chosen, b["room_y"] * (rows >= 0)[:, None]

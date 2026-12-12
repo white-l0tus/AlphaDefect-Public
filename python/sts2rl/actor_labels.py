@@ -129,3 +129,48 @@ def co_labels(obs: list, after) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.
                     y[i, s_] = 0.0 if kept else 1.0
         i = j + 1
     return m, hp, vid, y
+
+
+def risk_labels(obs, after, combat=True, room=True):
+    """risk_y = 유효·포션·손실, room_y = 유효·사망·손실·포션. 미결 비전투 행은 -1."""
+    from sts2env.protocol import TokenKind
+
+    def pots(o):
+        return np.count_nonzero(o.tok_ints[:, 0] == TokenKind.POTION)
+
+    n = len(obs)
+    out = {}
+    if combat:
+        risk = out["risk_y"] = np.zeros((n, 3), np.float32)
+    if room:
+        rooms = out["room_y"] = np.zeros((n, 4), np.float32)
+    start = i = 0
+    while i < n:
+        if not obs[i].header[11]:
+            i += 1
+            continue
+        key = obs[i].header[7], obs[i].header[23]
+        j = i + 1
+        while j < n and obs[j].header[11] and (obs[j].header[7], obs[j].header[23]) == key:
+            j += 1
+        end = obs[j] if j < n else after
+        result = np.zeros(4, np.float32)
+        if (end is not None and not end.stuck and end.hp is not None
+                and (end.done or not end.header[11] or (end.header[7], end.header[23]) != key)):
+            death = end.done and not end.victory
+            hp = 0 if death else (obs[j - 1].hp if end.done else end.hp)
+            left = pots(end)
+            for k in range(i, j if combat else i + 1):
+                loss = (obs[k].hp - hp) / max(1, obs[k].max_hp)
+                used = pots(obs[k]) > left
+                if combat:
+                    risk[k] = 1, used, loss
+                if k == i:
+                    result[:] = 1, death, loss, used
+        if room:
+            rooms[start:i] = result
+            out.setdefault("first_room", result)
+        start = i = j
+    if room:
+        rooms[start:, 0] = -1
+    return out

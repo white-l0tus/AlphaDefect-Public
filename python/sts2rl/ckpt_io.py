@@ -14,7 +14,7 @@
   vocab_n, obs_format, content_names,
   catalog_version, config                     스칼라와 cfg.to_dict()           재개, sts2eval, 도구
 
-opt_surv, opt_phi, wp_opt 의 상태, PrepState 의 보류분, hl_ratio 는 저장하지 않는다.
+hazard 모드에서는 opt_surv 도 저장한다. opt_phi, wp_opt 의 상태, PrepState 의 보류분, hl_ratio 는 저장하지 않는다.
 발행 파일 sts2rl_<pid>.pt: version, progress, shaping, state 와 조건부 winprob, wp_coef, ema_state, co_state.
 
 재개 수술(`load_resume`, 설계서 4.2절 M4, Wave 2A): train.main() 의 체크포인트 적재 덩이를 본문 순서 그대로 옮긴 것이다.
@@ -83,11 +83,19 @@ def load_resume_weights(net, blob):
         elif not hasattr(net, "tc") and any(k.startswith("tc.") for k in state):
             state = {k: v for k, v in state.items() if not k.startswith("tc.")}
             print("재개: 망에 전술 계산기(tactical_calc)가 없어 검사점의 tc. 층을 버린다", flush=True)
+        for name, flag in (("value_aux_v5", "combat_aux_v5"), ("cand_room", "cand_room_head")):
+            if hasattr(net, name) and not old.get(flag):
+                expected.update(name + "." + k for k in getattr(net, name).state_dict())
         missing, unexpected = net.load_state_dict(state, strict=False)
         if set(missing) != expected or unexpected:
             raise RuntimeError(f"체크포인트 불일치: missing={missing}, unexpected={unexpected}")
     else:
         load_state(net, blob["state"], blob.get("content_names"))
+    if hazard_transition(net, blob):
+        from .model import reset_hazard
+        reset_hazard(net)
+        print("웜스타트 softmax -> hazard: 생존 헤드 4:60행 초기화, opt_surv "
+              + ("해당 행만 초기화" if blob.get("opt_surv") else "상태 없음, 새로 시작"), flush=True)
 
 
 def params_finite(net) -> bool:
@@ -173,7 +181,13 @@ def load_resume(net, opt, groups: list, cfg, ckpt: Path, device, vocab_n: int) -
     cn_old = checkpoint_content_names(net, blob["state"].get("content_proj.weight"), blob.get("content_names"))
     cn_remap = (lambda t: remap_columns(t, cn_old, net.content_names)[0]) if cn_old is not None and cn_old != net.content_names else None
     load_resume_weights(net, blob)
-    ema_loaded = blob.get("ema")
+    ema_loaded = blob.get("ema") or blob.get("ema_state")
+    if ema_loaded and hazard_transition(net, blob):
+        ema_loaded = dict(ema_loaded)
+        for key, p in net.surv_head[-1].named_parameters():
+            name = "surv_head.2." + key
+            if name in ema_loaded:
+                ema_loaded[name] = torch.cat((ema_loaded[name][:4], p.detach()[4:]))
     if cn_remap is not None and ema_loaded is not None and "content_proj.weight" in ema_loaded:
         ema_loaded = {**ema_loaded, "content_proj.weight": cn_remap(ema_loaded["content_proj.weight"])}
         print("滑动平均权重：内容先验的列按特征名对齐", flush=True)
@@ -250,3 +264,20 @@ def load_resume(net, opt, groups: list, cfg, ckpt: Path, device, vocab_n: int) -
     print(f"从检查点继续：版本 {rs.version}，进度 {rs.progress:.2f}，已用 {rs.total_steps} 步，打分头已训练 {rs.phi_steps} 步", flush=True)
     rs.blob, rs.cn_remap, rs.ema_loaded = blob, cn_remap, ema_loaded
     return rs
+
+
+def hazard_transition(net, blob):
+    old = blob.get("config", {}).get("model", {})
+    return (net.cfg.survival_head and net.cfg.survival_mode == "hazard"
+            and old.get("survival_mode", "softmax") == "softmax")
+
+
+def restore_surv(net, opt_surv, blob):
+    if opt_surv is None or not blob or not blob.get("opt_surv"):
+        return
+    opt_surv.load_state_dict(blob["opt_surv"])
+    if hazard_transition(net, blob):
+        for p in net.surv_head[-1].parameters():
+            for v in opt_surv.state.get(p, {}).values():
+                if torch.is_tensor(v) and v.shape == p.shape:
+                    v[4:].zero_()

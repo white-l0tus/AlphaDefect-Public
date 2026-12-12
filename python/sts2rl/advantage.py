@@ -163,6 +163,19 @@ def macro_defer(item: dict, pending: dict, version: int, cfg) -> dict | None:
         piece = None
     ent = pending.setdefault(gid, [time.time(), []])
     ent[0] = time.time()
+    if "room_y" in item:
+        # 앞 세그먼트 끝의 미결 선택(-1)은 이번 첫 전투가 끝나면 확정한다.
+        if "first_room" in item:
+            for prev in reversed(ent[1]):
+                y = prev.get("room_y")
+                if y is None or y[-1, 0] != -1:
+                    break
+                pending_rows = y[:, 0] == -1
+                y[pending_rows] = item["first_room"]
+                if not pending_rows.all():
+                    break
+        if piece is not None:
+            piece["room_y"] = item["room_y"][idx]
     if piece is not None:
         ent[1].append(piece)
     if item.get("segment"):
@@ -181,7 +194,8 @@ def macro_defer(item: dict, pending: dict, version: int, cfg) -> dict | None:
     vers = cat("vers")
     # 采样时的去重模式（actor._DEDUP_MODE）：各段一致才沿用，否则（或有段没有）记 None，学习端对这条轨迹照旧跑 rep_actions
     dms = {p.get("dedup_mode") for p in pieces}
-    return {"deferred": True, "dedup_mode": dms.pop() if len(dms) == 1 else None, "segment": True, "mode": MODE_RUN, "remote": item.get("remote", False), "len": n,
+    return {**({"room_y": cat("room_y")} if all("room_y" in p for p in pieces) else {}),
+            "deferred": True, "dedup_mode": dms.pop() if len(dms) == 1 else None, "segment": True, "mode": MODE_RUN, "remote": item.get("remote", False), "len": n,
             "ragged": Ragged.concat([p["ragged"] for p in pieces]), "actions": cat("actions"), "logp": cat("logp"), "logp_mu": cat("logp_mu"),
             "forced": forced, "anc": cat("anc"), "values": v, "rewards": R.astype(np.float32), "vers": vers, "macro": np.ones(n, bool),
             "adv": adv, "ret": ret, "boot": 0.0, "sig": cat("sig"),

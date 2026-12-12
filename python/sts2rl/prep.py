@@ -303,7 +303,16 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
         if item.get("phi_label"):
             phi_fresh.append(item["phi_label"])
         surv_rag = item.pop("surv_ragged", None)
-        if surv_rag is not None and cfg.model.survival_head and cfg.survival_coef > 0:
+        if (cfg.model.survival_mode == "hazard" and cfg.model.survival_head and cfg.survival_coef > 0
+                and item["mode"] == MODE_RUN and item["len"]):
+            # 완료 런은 전 구간 표본, 중도절단은 구간당 최대 4행. 현재 배치에서만 사용한다.
+            label = survival_label(item)
+            if surv_rag is None or label is None:
+                n = item["len"]
+                surv_rag = item["ragged"].select(np.linspace(0, n - 1, min(n, 4), dtype=np.int64))
+            last = int(item.get("floor", item["ragged"].header[-1, 7]))
+            new_surv.append((surv_rag, None if label is None else label[0], last, label is not None and not item.get("win")))
+        elif surv_rag is not None and cfg.model.survival_head and cfg.survival_coef > 0:
             lb_s = survival_label(item)
             if lb_s is not None:
                 new_surv.append((surv_rag, lb_s[0], lb_s[1]))
@@ -460,6 +469,9 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
         per_step["aux_m"] = np.concatenate([aux_get(t, "aux_m", bool) for t in trajs]).astype(np.float32) * (~macro)
         per_step["aux_win"] = np.concatenate([aux_get(t, "aux_win", np.float32) for t in trajs])
         per_step["aux_hp"] = np.concatenate([aux_get(t, "aux_hp", np.float32) for t in trajs])
+    for key, enabled, width in (("risk_y", cfg.model.combat_aux_v5, 3), ("room_y", cfg.model.cand_room_head, 4)):
+        if enabled:
+            per_step[key] = np.concatenate([t[key] if key in t else np.zeros((t["len"], width), np.float32) for t in trajs])
     if want_fh:      # 候选未来读数头的标签：旧采集端、局外步没有，按没有标签算
         fh_get = lambda t, k, shape, dt: (t[k] if t.get(k) is not None and len(t[k]) == t["len"] else np.zeros((t["len"],) + shape, dt))
         per_step["fh_m"] = np.concatenate([fh_get(t, "fh_m", (), bool) for t in trajs]).astype(np.float32) * (~macro)

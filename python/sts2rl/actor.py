@@ -1081,7 +1081,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
                         t.bv_last = bv_phi[k]
                     if (cfg.run_segment_steps and t.mode == MODE_RUN and o.decision == DecisionKind.MAP
                             and len(t.obs) - t.seg0 + t.seg_fill >= cfg.run_segment_steps):
-                        send_segment(t, float(values[k]), out_queue, rank, o)
+                        send_segment(t, float(values[k]), out_queue, rank, o, cfg.model)
                     t.phi.append(float(phi[k]))
                     # 连打练习：头部 23（引擎记的第几场）到 1，就是第二场开打了
                     if t.stage2 is None and t.spec.get("next_encounter") and int(o.header[23]) >= 1:
@@ -1223,7 +1223,7 @@ _FH_LABELS = [0]        # 候选未来读数头（model.future_head）打开时�
 _CO_LABELS = [False]    # 学习端训练跳过稳赢战斗的结果头（config.co_heads）时，逐步数据另带结果头的标签（采集进程开头设置）
 
 
-def _steps(t: Trajectory, boot: float, after=None) -> dict:
+def _steps(t: Trajectory, boot: float, after=None, model=None) -> dict:
     """还没送出的那一段（t.seg0 起）的逐步数据；boot 为这一段之后下一步的价值（局末为 0），学习端算优势时自举用。
     after 为这一段之后的那一帧（分段时的选路线帧、局末的终局帧），算战斗辅助头的标签用。"""
     s = t.seg0
@@ -1235,6 +1235,9 @@ def _steps(t: Trajectory, boot: float, after=None) -> dict:
     if _CO_LABELS[0] and t.mode == MODE_RUN:     # 跳过稳赢战斗的结果头的标签（只用整局里的战斗）
         cm, ch, cv, cy = co_labels(t.obs[s:], after)
         co = {**co, "co_m": cm, "co_hp": ch, "co_vid": cv, "co_y": cy}
+    if model and (model.combat_aux_v5 or model.cand_room_head):
+        from .actor_labels import risk_labels
+        co.update(risk_labels(t.obs[s:], after, model.combat_aux_v5, model.cand_room_head and t.mode == MODE_RUN))
     return {**co, "aux_m": aux_m, "aux_win": aux_win, "aux_hp": aux_hp, "mode": t.mode, "macro": np.array([t.mode == MODE_RUN and is_macro(o) for o in t.obs[s:]], bool),
             "phi": np.array(t.phi[s:], np.float32), "ragged": Ragged.from_obs(t.obs[s:], np.full(len(t.obs) - s, t.mode)),
             "actions": np.array(t.actions[s:], np.int64), "logp": np.array(t.logp[s:], np.float32),
@@ -1250,9 +1253,9 @@ def _steps(t: Trajectory, boot: float, after=None) -> dict:
                                "split": t.probe["split"], "start": s, "segment_id": len(t.probe["segments"])}} if t.probe else {})}
 
 
-def send_segment(t: Trajectory, boot: float, out_queue, rank: int, after=None) -> None:
+def send_segment(t: Trajectory, boot: float, out_queue, rank: int, after=None, model=None) -> None:
     """整局中途送出一段（run_segment_steps）：只有逐步数据，不计入对局统计；结局和整局统计随最后一段送。after 为这一段之后的选路线帧。"""
-    _put(out_queue, ("traj", rank, {**_steps(t, boot, after), "segment": True, "version": t.version,
+    _put(out_queue, ("traj", rank, {**_steps(t, boot, after, model), "segment": True, "version": t.version,
                                     **({"start_act": t.start_act, "hard_case": True} if t.is_hard_case else {}), **_prof_key()}))
     if t.probe:
         t.probe["segments"].append({"start": t.seg0, "end": len(t.obs), "boot": float(boot), "terminal": False})
@@ -1281,13 +1284,14 @@ def _finish(cfg, t: Trajectory, final, out_queue, rank: int) -> bool:
                                                       + (boss_score(t, False, 1.0, first=t.stage2 or 0) if (t.stage2 or 0) < len(t.obs) else 0.0)) / 2),
                      "probe": bool(t.spec.get("probe"))}
     surv_ragged = None
-    if t.mode == MODE_RUN and not final.stuck and not t.spec.get("start_act") and cfg.model.survival_head and cfg.survival_coef > 0:
+    if (t.mode == MODE_RUN and not final.stuck and cfg.model.survival_head and cfg.survival_coef > 0
+            and (not t.spec.get("start_act") or cfg.model.survival_mode == "hazard")):
         # V4-E 생존 곡선: 완료된 정규 런 전체(1–3막, 전투+비전투)에서 균등 무작위 최대 24프레임 추출(선택·지연 편향 제거)
         k_s = min(len(t.obs), 24)
         idx_s = np.sort(np.random.choice(len(t.obs), k_s, replace=False))
         surv_ragged = Ragged.from_obs([t.obs[i] for i in idx_s], np.full(k_s, MODE_RUN))
     _put(out_queue, ("traj", rank, {
-        **_steps(t, 0.0, final),
+        **_steps(t, 0.0, final, cfg.model),
         "surv_ragged": surv_ragged,
         "shaped": t.shaped, "phi_label": phi_label, "hp_shaped": t.hp_shaped, "choices": dict(t.choices),
         "pot_wasted": t.pot_wasted, "deck_shaped": t.deck_shaped,

@@ -105,9 +105,16 @@ def phi_update(net, opt, items: list[dict], cfg, device):
     return z, y, l_phi, skip
 
 
-def surv_update(net, opt_surv, buf: deque, cfg, device, steps: int = 2, runs_per_step: int = 32) -> dict:
+def surv_update(net, opt_surv, buf: deque | list, cfg, device, steps: int = 2, runs_per_step: int = 32) -> dict:
     """V4-E 생존 곡선 보조 헤드 전용 업데이트(rank 0, g.detach() + 전용 AdamW).
-    완료된 정규 런 전체(1–3막, 전투+비전투 균등 추출)에서만 학습해 세그먼트·지연 선택 편향을 원천 제거한다."""
+    softmax는 최근 완료 런을 추출하고 hazard는 현재 배치 전체와 중도절단 구간을 사용한다."""
+    if cfg.model.survival_mode == "hazard":
+        was_fast = net.fast
+        net.fast = False
+        try:
+            return hazard_update(net, opt_surv, buf, cfg, device)
+        finally:
+            net.fast = was_fast
     if len(buf) < 8:
         return {}
     n_runs = min(len(buf), runs_per_step)
@@ -222,7 +229,7 @@ def aux_steps(cfg, *,
         wp_rounds += 1
     # ---- V4-E 생존 곡선 보조 헤드: 완료된 정규 런 전체 균등 샘플로 rank 0 전용 업데이트
     surv_stats = {}
-    if opt_surv is not None and len(surv_buf) >= 8:
+    if opt_surv is not None and len(surv_buf) >= (1 if cfg.model.survival_mode == "hazard" else 8):
         surv_stats = surv_update(net, opt_surv, surv_buf, cfg, device)
         if surv_stats:
             stats |= surv_stats
@@ -232,3 +239,49 @@ def aux_steps(cfg, *,
         distill.poll(net, version, device, cfg.learner_bf16)
         distill_stats = distill.step(net, opt, device, cfg.learner_bf16) | distill.stats()
     return AuxResult(ppg_stats, ppg_buf, phi_stats, phi_steps, wp_steps, wp_loss, wp_rounds, surv_stats, distill_stats)
+
+
+def hazard_loss(logits, floor, last, died):
+    """55번 열은 클리어 자리이므로 위험률에 쓰지 않는다."""
+    x = logits[:, SURV_MILESTONES:-1].float()
+    t = torch.arange(x.size(1), device=x.device)
+    mask = (t >= floor[:, None]) & (t <= last[:, None])
+    target = (t == last[:, None]) & died[:, None].bool()
+    loss = F.binary_cross_entropy_with_logits(x, target.float(), reduction="none")
+    return (loss * mask).sum() / mask.sum().clamp_min(1)
+
+
+def hazard_update(net, opt, buf, cfg, device):
+    """현재 배치의 모든 런·구간을 한 번씩 처리한다. 32개씩 묶어 중간 활성화 크기를 제한한다."""
+    from itertools import islice
+    it = iter(buf)
+    total = count = 0
+    sums = torch.zeros(2, device=device)
+    while items := list(islice(it, 32)):
+        rag = Ragged.concat([x[0] for x in items])
+        vb = collate_ragged(rag).to(device)
+        sizes = [len(x[0]) for x in items]
+        y = np.array([x[1] if x[1] is not None else [-1.] * 4 for x in items], np.float32)
+        y = torch.as_tensor(y.repeat(sizes, axis=0), device=device)
+        last, died = torch.as_tensor(np.repeat([[x[2], int(x[3])] for x in items], sizes, axis=0), device=device).T
+        floor = torch.as_tensor(rag.header[:, 7], device=device)
+        with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=cfg.learner_bf16 and device.type == "cuda"):
+            rec = net._recycle(vb) if net.cfg.recycle else None
+            act = net._cand_act(vb, None if rec is None else rec["cand"]) if net.cfg.unified_cand else None
+            g = net._encode(vb, rec, act)[2]
+        z = net.surv_head(g.detach().float())
+        valid = y >= 0
+        ms = F.binary_cross_entropy_with_logits(z[:, :4], y.clamp_min(0), reduction="none")
+        ms = (ms * valid).sum() / valid.sum().clamp_min(1)
+        fl = hazard_loss(z, floor, last, died)
+        opt.zero_grad(set_to_none=True)
+        (ms + fl).backward()
+        bad = guarded_step(net.surv_head, opt, cfg.max_grad_norm)
+        if not int(guarded_step.last_bad_host if guarded_step.last_bad_host is not None else bad.item()):
+            sums += torch.stack((ms.detach(), fl.detach()))
+            count += 1
+            total += len(rag)
+    if not count:
+        return {}
+    ms, fl = (sums / count).tolist()
+    return {"loss_surv_ms": ms, "loss_surv_floor": fl, "surv_n": total, "surv_buf": len(buf)}

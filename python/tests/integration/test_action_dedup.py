@@ -392,4 +392,4 @@ def test_actor_steps_tag_dedup_mode(dd, monkeypatch):
     A.send_segment(t, 0.0, q, 0)
     kind, rank, item = q.get_nowait()
     assert item["segment"] and item["len"] == 2 and item["dedup_mode"] == dd
-    assert "**_steps(t, 0.0, final)" in inspect.getsource(A._finish)
+    assert "**_steps(t, 0.0, final, cfg.model)" in inspect.getsource(A._finish)

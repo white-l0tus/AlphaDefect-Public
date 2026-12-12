@@ -164,6 +164,9 @@ class ModelConfig:
     # 0 초기화한 편향 없는 사영(self.tc: 선형 23열 + 권능 임베딩 13행 + 후보 선형 16열)으로 전역 기록 임베딩·후보 행동 임베딩에 더한다. 0 꺼짐, 1 스키마 v1.
     # 켜고 막 올린 순간 출력이 꺼진 것과 같다. 학습 쪽은 dc 뒤 맨 끝 그룹 "tc", Muon 제외(optim_setup)
     tactical_calc: int = 0
+    survival_mode: str = "softmax"
+    combat_aux_v5: bool = False
+    cand_room_head: bool = False
 # ---------------------------------------------------------------- 동결 구역 부속 끝: ModelConfig
 
 
@@ -811,7 +814,7 @@ class PolicyValueNet(nn.Module):
             self.xm_read = nn.ModuleList([XRead(d, cfg.heads, cfg.xmem_gate_init) for _ in layers])
         else:
             self._xm_slot = {}
-        if cfg.survival_head:       # V4-E 생존 곡선 보조 헤드(g를 읽음, detach 없음: 표현 학습용)
+        if cfg.survival_head:       # 전용 학습 단계에서는 두 모드 모두 g를 분리한다.
             self.surv_head = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, SURV_MILESTONES + SURV_BINS))
         if cfg.domain_calc:         # Proposal 3 도메인 계산기(맨 끝 등록, 0 초기화, 생성 중 난수 상태 보존)
             self.dc = _dc.DomainCalcProj(d)
@@ -819,6 +822,17 @@ class PolicyValueNet(nn.Module):
             if int(cfg.tactical_calc) != 1:
                 raise ValueError(f"tactical_calc 는 0(꺼짐) 또는 1(스키마 v1) 이다(받은 값 {cfg.tactical_calc!r})")
             self.tc = _tc.TacticalCalcProj(d)
+        if cfg.survival_mode not in ("softmax", "hazard"):
+            raise ValueError(f"survival_mode={cfg.survival_mode!r}")
+        if cfg.survival_head and cfg.survival_mode == "hazard":
+            reset_hazard(self)
+        if cfg.combat_aux_v5 or cfg.cand_room_head:
+            # 새 헤드 생성이 뒤에서 초기화되는 모듈의 난수열을 바꾸지 않게 한다.
+            with torch.random.fork_rng(devices=[]):
+                if cfg.combat_aux_v5:
+                    self.value_aux_v5 = _risk_head(d, 2)
+                if cfg.cand_room_head:
+                    self.cand_room = _risk_head(2 * d, 4)
         _features.ATTEND = cfg.macro_attend
         _features.XMEM = cfg.xmem_attn
         _features.DOMAIN_CALC = cfg.domain_calc
@@ -1325,7 +1339,7 @@ class PolicyValueNet(nn.Module):
 
     def forward_phi(self, b: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """同时给出每行的牌组打分对数几率：采集进程把局面视图和决策拼成一批，只跑一遍编码器。"""
-        return self.forward_all(b, private_value=True)[:3]
+        return self.forward_all(b, private_value=True, skip_aux=True)[:3]
 
     def forward_actor(self, b: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """수집·CUDA Graph 전용 순전파: forward_phi와 동치이면서 수집에서 쓰지 않는 헤드(value_pub, value_pub_hl, value_aux, surv_head)를 생략한다."""
@@ -1349,7 +1363,7 @@ class PolicyValueNet(nn.Module):
     # 2026-11-16（愚者决策记录第 26 条）：forward_all 保持换引擎前的写法，不调下面的 _encode_checked / _cand_logits / _value_in。
     # 局面复制分支把它拆成这几个函数后，学习端 torch.compile（dynamic=True、打包注意力）编出的反向在主干最后一层 norm 上
     # 给出非有限梯度（同一批数据 12 个小批里 9 个；不编译时全部有限），训练每版六七成的梯度步被跳过。拆分只留给推理专用的 forward_infer。
-    def forward_all(self, b: dict, *, private_value: bool = False) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict]:
+    def forward_all(self, b: dict, *, private_value: bool = False, skip_aux: bool = False, export_public: bool = False) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, dict]:
         """forward_phi 再加学习端要的附加输出（决策记录 261）：v_scalar 数值价值头、hl_logits 分类价值头、aux 战斗短程辅助头（没打开的不给）。"""
         if bool(b.get("attend", False)) != self.cfg.macro_attend:
             raise RuntimeError(f"组批的局外注意力扩展（attend={b.get('attend', False)}）与网络配置 macro_attend={self.cfg.macro_attend} 不一致（决策记录 262）")
@@ -1403,6 +1417,18 @@ class PolicyValueNet(nn.Module):
         # 没有候选的行（已结束的对局）保留一个占位，避免整行为 -inf
         logits = torch.where((~b["has_cand"])[:, None] & (torch.arange(logits.shape[1], device=e.device) == 0), 0.0, logits)
 
+        extra = {}
+        if not skip_aux:
+            if self.cfg.combat_aux_v5:
+                extra["aux_v5"] = self.value_aux_v5(g.detach())
+            if self.cfg.cand_room_head:
+                # zc 끝 두 블록은 [후보 문맥, 전역 표현]이다.
+                extra["cand_room"] = self.cand_room(torch.cat((zc[:, 3 * d:], zc[:, 2 * d:3 * d]), -1).detach())
+        if export_public:
+            if self.cfg.survival_head and not skip_aux:
+                extra["surv"] = self.surv_head(g.detach())
+            return logits, self.value_pub(g).squeeze(-1), None, extra
+
         # 价值：全局表示 + 抽牌堆顶部的特权汇总（按真实位置加权，顶部权重大）
         top = e.new_zeros(B, d).index_add_(0, b["draw_step"], self._take(e, b["draw_tok"]) * b["draw_w"][:, None]) / b["draw_wsum"][:, None]
         priv = self.priv_proj(top)
@@ -1420,7 +1446,6 @@ class PolicyValueNet(nn.Module):
             priv = priv + self.orc_out(pooled).to(priv.dtype)
         x = torch.cat([g, priv], -1)
         value = _split(self.value_mlp, self.value_mlp_m, x, b["macro"])
-        extra = {}
         if self.cfg.public_value_head:
             g_pub = g.detach() if self.cfg.pub_val_stop_grad else g
             extra["v_pub"] = self.value_pub(g_pub).squeeze(-1)
@@ -1437,8 +1462,8 @@ class PolicyValueNet(nn.Module):
             extra["aux"] = self.value_aux(x)
         if fh is not None:
             extra["fh"] = fh        # [候选行, fh_dims]，行序同 cand_step / cand_slot
-        if self.cfg.survival_head:      # V4-E 생존 곡선: [B, 4 + SURV_BINS] 로짓(앞 4개 마일스톤 BCE, 뒤는 사망 층 CE)
-            extra["surv"] = self.surv_head(g)
+        if self.cfg.survival_head:      # [B, 4 + SURV_BINS] 앞 4개 마일스톤, 뒤는 사망 층 또는 조건부 위험률
+            extra["surv"] = self.surv_head(g.detach() if self.cfg.survival_mode == "hazard" else g)
         extra["g"] = g      # 主干的全局表示（跳过稳赢战斗的结果头读它的 detach 副本，见 CombatOutcomeHeads）
         if rec is not None:
             extra["rcy_l1"] = rec["l1"]     # 第一遍的对数几率（学习端据此记“回灌改了多少”）
@@ -1887,3 +1912,37 @@ def _install_ca_eager() -> None:
         if not _CA_EAGER[0]:
             PolicyValueNet._ca_stack_eager = torch.compiler.disable(PolicyValueNet._ca_stack_eager)
             _CA_EAGER[0] = True
+
+
+def _risk_head(width, outputs):
+    head = nn.Sequential(nn.Linear(width, 64), nn.GELU(), nn.Linear(64, outputs))
+    nn.init.zeros_(head[-1].weight)
+    nn.init.zeros_(head[-1].bias)
+    return head
+
+
+def _floor_indices(x, floor):
+    f = torch.as_tensor(floor, device=x.device, dtype=torch.long).expand(x.shape[:-1])
+    return f.clamp(0, SURV_BINS - 1).unsqueeze(-1)
+
+
+def decode_surv_hazard(surv_logits, floor):
+    """현재 층 이전은 1인 누적 생존율(0–54층)과 현재 층 사망 확률을 반환한다."""
+    h = surv_logits[..., SURV_MILESTONES:-1].float().sigmoid()
+    f = _floor_indices(h, floor)
+    h = h.masked_fill(torch.arange(h.size(-1), device=h.device) < f, 0)
+    return (1 - h).cumprod(-1), F.pad(h, (0, 1)).gather(-1, f).squeeze(-1)
+
+
+def decode_surv_softmax_renorm(surv_logits, floor):
+    """과거 층을 빼고 클리어 범주를 포함해 다시 정규화한다."""
+    x = surv_logits[..., SURV_MILESTONES:].float()
+    f = _floor_indices(x, floor)
+    p = x.masked_fill(torch.arange(x.size(-1), device=x.device) < f, -torch.inf).softmax(-1)
+    return (p.gather(-1, f) * (f < SURV_BINS - 1)).squeeze(-1)
+
+
+@torch.no_grad()
+def reset_hazard(net):
+    net.surv_head[-1].weight[SURV_MILESTONES:].zero_()
+    net.surv_head[-1].bias[SURV_MILESTONES:].fill_(-4.6)

@@ -668,6 +668,8 @@ class TrainConfig:
     confident_sampling: str = "bernoulli"
     # 액터 행동 가중치 선택: "y"(기본, 현재 온라인 파라미터 state) | "sf_x"(ema_state / Schedule-Free 평균점 x)
     acting_weights: str = "y"
+    combat_aux_v5_coef: float = 0.05
+    cand_room_coef: float = 0.1
 
     @staticmethod
     def from_args(argv: list[str] | None = None) -> "TrainConfig":
@@ -684,6 +686,9 @@ class TrainConfig:
                         else (lambda v: tuple(int(x) for x in str(v).split(",") if x.strip())) if isinstance(getattr(cfg.model, f.name), tuple)
                         else type(getattr(cfg.model, f.name)))
             p.add_argument("--model-" + f.name.replace("_", "-"), type=arg_type, default=None)
+        p.add_argument("--survival-mode", dest="model_survival_mode", choices=("softmax", "hazard"))
+        for flag in ("combat_aux_v5", "cand_room_head"):
+            p.add_argument("--" + flag.replace("_", "-"), dest="model_" + flag, type=_parse_bool, nargs="?", const=True)
         p.add_argument("--public-value-hl", dest="model_public_value_hl", type=_parse_bool, nargs="?", const=True)
         p.add_argument("--engine")
         a = p.parse_args(argv)
@@ -720,6 +725,8 @@ class TrainConfig:
                 p.error("--hard-case-frac > 0 requires --env-backend rust")
             if any(float(x) > 0 for x in cfg.run_start_probs[1:]):
                 p.error("--hard-case-frac > 0 cannot be combined with non-default --run-start-probs")
+        if cfg.model.survival_mode not in ("softmax", "hazard"):
+            p.error("--survival-mode must be softmax or hazard")
         if cfg.model.tactical_calc not in (0, 1):
             p.error("--model-tactical-calc must be 0 or 1")
         if cfg.model.tactical_calc and cfg.env_backend != "rust":
@@ -783,7 +790,14 @@ class TrainConfig:
         return 1.0 + frac * (float(self.combat_temperature) - 1.0)
 
     def to_dict(self) -> dict:
-        return dataclasses.asdict(self)
+        out = dataclasses.asdict(self)
+        # v4 설정·체크포인트의 직렬화도 보존한다.
+        if (self.model.survival_mode == "softmax" and not self.model.combat_aux_v5 and not self.model.cand_room_head
+                and self.combat_aux_v5_coef == 0.05 and self.cand_room_coef == 0.1):
+            for key in ("survival_mode", "combat_aux_v5", "cand_room_head"):
+                del out["model"][key]
+            del out["combat_aux_v5_coef"], out["cand_room_coef"]
+        return out
 
     def mode_flags(self) -> dict:
         """reset 요청의 게임 모드. 표준 모드는 비어 있어 요청이 예전과 같다."""
