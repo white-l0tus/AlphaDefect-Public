@@ -260,6 +260,31 @@ def policy_pmax(logits: torch.Tensor) -> np.ndarray:
     return torch.softmax(logits.float(), -1).max(-1).values.cpu().numpy().astype(np.float32)
 
 
+def stable_sparse_sizes(batch: dict, cfg_model) -> dict:
+    """编译前向（actor_compile）用：把行数常在 0、1、≥ 2 之间变的稀疏下标数组补到 ≥ 2 行（原地改 batch，返回它），输出不变（2026-12-12）。
+    Dynamo 即使 dynamic=True 也把大小 0 和 1 各特化成一张图：招式推演记录 roll_tok（0 / 1 / ≥ 2）单独就要三张图，再乘上 _encode 里
+    gain_tok、enc_src、fut_tok 的 numel() 分支，很快超过 recompile_limit（8），之后没命中缓存的批整批不编译、即时执行。
+      - priv_enc / roll_tok：同学习端 model.packed_learner_layout 的做法——补的行指向多出来的一行价值（priv_scratch，前向里算完丢掉）；
+      - fut_tok / orc_tok 只有 1 行时补 1 行权重为 0 的（加的是 0）；0 行不补（那条分支整个不走，补了会多加输出层的偏置）。
+    gain_tok、enc_src 的 numel() 分支在冻结区（model.py）里，加的量不是 0，这里不动：各自最多再分出 0 / 1 / ≥ 2 三种。"""
+    n_tok, B = batch["tok_ints"].shape[0], batch["core_idx"].shape[0]
+    if batch.get("priv_enc") is not None and n_tok:
+        batch["priv_scratch"] = True
+        for name, steps in (("priv_enc", "priv_enc_step"), ("roll_tok", "roll_step")):
+            missing = 2 - batch[name].shape[0]
+            if missing > 0:
+                for key, fill in ((name, 0), (steps, B)):
+                    a = batch[key]
+                    batch[key] = torch.cat((a, a.new_full((missing, *a.shape[1:]), fill)))
+    for on, keys in ((cfg_model.future_content, ("fut_tok", "fut_step", "fut_code", "fut_w")),
+                     (cfg_model.oracle, ("orc_tok", "orc_step", "orc_slot", "orc_sub", "orc_w"))):
+        if on and n_tok and batch.get(keys[0]) is not None and batch[keys[0]].shape[0] == 1:
+            for key in keys:        # 下标都补 0（第 0 条记录、第 0 步、第 0 个编号），权重补 0.0：这一行加的是 0
+                a = batch[key]
+                batch[key] = torch.cat((a, a.new_zeros((1, *a.shape[1:]))))
+    return batch
+
+
 def infer_phi(net, batch: dict, cfg, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """采集进程主循环的一遍前向：(对数几率, 价值, 牌组打分对数几率)，都为 fp32。actor_bf16 关时 .float() 是空操作（返回原张量）。"""
     if getattr(cfg, "actor_cudagraph", False):
@@ -291,6 +316,7 @@ def infer_phi(net, batch: dict, cfg, device: torch.device) -> tuple[torch.Tensor
             batch[ref] = shape
         if batch["cand_mult"] is None:
             batch["cand_mult"] = torch.ones_like(batch["cand_step"], dtype=torch.float32)
+        stable_sparse_sizes(batch, net.cfg)       # 稀疏下标补到 ≥ 2 行：少几种要重新编译的形状，输出不变
     with infer_autocast(cfg, device):
         logits, values, z = forward(batch)
     return logits.float(), values.float(), z.float()
@@ -365,8 +391,9 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
         # actor_device "cuda:1,2,3" spreads actor processes over several GPUs round-robin by rank (multi-GPU rental hosts, 2026-11-25)
         dev = cfg.actor_device
         if dev.startswith("cuda:") and "," in dev:
-            ids = dev[5:].split(",")
-            dev = f"cuda:{ids[rank % len(ids)]}"
+            # 与推理进程同一个解析（"cuda:2,3" 与 "cuda:2,cuda:3" 两种写法都认；原来后一种会拼出 "cuda:cuda:3"）
+            from .actor_infer_server import rank_device
+            dev = rank_device(dev, rank)
     parent = os.getppid()
     device = torch.device(dev)
     wp = {"net": None, "coef": 0.0, "device": device}     # 胜率势能的模型与系数（随权重换，决策记录 189）

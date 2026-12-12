@@ -628,6 +628,10 @@ class TrainConfig:
     # 主线程只管凑批、前向与全部回复。凑批规则不变，只是请求的到达时刻从“主线程读到”改为“收包线程解码完”
     # 微基准（python/tools/perf/actor_infer_bench.py，8 核 CPU、前向换成等待）里并不更快：客户端卡发送的时间少了，但组批占着 GIL，吞吐低 1–7%；换机器先测再开
     actor_infer_reader_threads: int = 0
+    # 推理进程的组批与前向重叠（2026-12-12）：0（默认）为串行（组批完再前向）；> 0 时主线程收包、凑批、组批，另一个线程拷上显卡、前向、回复，
+    # 第 N 批前向（等显卡，不占 GIL）时主线程给第 N+1 批组批。凑批规则的“都在等”只算没有请求在途的采集进程。要让两批交替起来，
+    # actor_infer_max_rows 应不超过一个推理进程同时在途帧数（它的采集进程数 × envs_per_actor）的一半
+    actor_infer_pipeline: int = 0
     # 采集进程分段计时（只统计）：打开时每条轨迹带 "prof"（t_env、t_feat、t_infer、t_post、t_wall 秒），组批进程合计后记进
     # log.jsonl["prep_profile"]["actor"]（要开 async_prep_proc 才记）。关时轨迹的键与原来完全相同
     actor_profile: bool = False

@@ -13,6 +13,11 @@
 异步收包（actor_infer_reader_threads > 0，2026-12-12，默认 0 为上面的单线程主循环）：一个监听线程接受连接，每个连接一个守护线程收包、解码，
 连同到达时刻放进一个 SimpleQueue；主线程从队列取，按同样的规则凑批、前向。所有回复（推理、权重信息、统计、出错）都只由主线程发，
 每个套接字只有一个写者。前向等显卡（不占 GIL）时下一批的请求照样在收，主线程回来就能接着组批。
+组批与前向重叠（actor_infer_pipeline > 0，2026-12-12，默认 0 为上面的串行）：主线程收包、凑批、组批（Ragged.concat、collate_ragged、
+按数据类型拼进锁页内存），拼好的批交给一个前向线程；前向线程把它拷上显卡、前向（等显卡时不占 GIL）、发回复。前向线程手里最多一批在算、
+一批在等（主线程拼好的下一批），所以第 N 批前向时主线程在收第 N+1 批的请求、给它组批。凑批规则里“所有已连接的采集进程都在等”改为
+“所有没有请求在途（已交给前向线程、还没回复）的采集进程都在等”。换权重只在前向线程两批之间或没有批在途时做（_net_lock）。
+每个套接字仍只有一个写者：推理回复由前向线程发，权重信息、统计由主线程发（同步的采集进程不会同时等两种回复）。
 还不支持（start_runtime 直接报错）：skip_easy（结果头）、wp_shaping > 0（胜率模型随权重换）、search_collect_rooms（采集端搜索要本地网络）。
 
 线上协议（小端；外层帧同 sts2rl.infer：u32 长度（不含这 4 字节）+ u8 类型 + 内容；不用 pickle）：
@@ -37,6 +42,7 @@ import struct
 import threading
 import time
 import traceback
+from collections import deque
 
 import numpy as np
 
@@ -104,6 +110,21 @@ def decode_request(buf) -> Ragged:
     return r
 
 
+def tune_malloc() -> bool:
+    """推理进程启动时调一次（2026-12-12）：glibc 的 malloc 对大块内存（组批的临时数组，每批几兆到几十兆）默认直接 mmap、释放时还给系统，
+    每批都重新缺页清零。把 mmap 阈值提到上限 32 MiB、收缩阈值 1 GiB、堆顶预留 64 MiB 后这些数组从堆里复用：实测（8 核 CPU，真实的恐惧模式帧）
+    Ragged.concat 快 2–5 倍、拼块快 2–3 倍、collate_ragged 快 10–20%。只多占几十兆常驻内存；不是 glibc（没有 mallopt）时什么都不做，返回假。"""
+    try:
+        import ctypes
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        ok = libc.mallopt(-3, 32 << 20)         # M_MMAP_THRESHOLD（上限 32 MiB）
+        ok &= libc.mallopt(-1, 1 << 30)         # M_TRIM_THRESHOLD
+        ok &= libc.mallopt(-2, 64 << 20)        # M_TOP_PAD
+        return bool(ok)
+    except Exception:
+        return False
+
+
 def server_devices(spec: str) -> list[str]:
     """actor_device → 推理进程的设备表："cpu" → ["cpu"]；"cuda" → ["cuda"]；"cuda:3" → ["cuda:3"]；
     "cuda:2,3"（或 "cuda:2,cuda:3"）→ ["cuda:2", "cuda:3"]（同一块卡写两遍就开两个推理进程）。采集进程 rank 连第 rank % 个数 个。"""
@@ -117,6 +138,12 @@ def server_devices(spec: str) -> list[str]:
             continue
         out.append(p if p.startswith("cuda") else f"cuda:{p}")
     return out
+
+
+def rank_device(spec: str, rank: int) -> str:
+    """不走推理进程时，第 rank 个采集进程自己用哪块卡（与 server_devices 同一个解析，按 rank 轮转）。"""
+    devs = server_devices(spec)
+    return devs[rank % len(devs)]
 
 
 def unsupported_reason(cfg) -> str | None:
@@ -140,7 +167,7 @@ class _Conn:
         self.sock, self.name, self.thread = sock, name, None
 
 
-_ACCEPTED, _BAD_REQUEST = -1, -2        # 收包队列里的内部消息类型（线上的类型是 u8，不会撞）：新连接、解码失败（内容为堆栈文字）
+_ACCEPTED, _BAD_REQUEST, _WAKE = -1, -2, -3     # 收包队列里的内部消息类型（线上的类型是 u8，不会撞）：新连接、解码失败（内容为堆栈文字）、前向线程叫醒主线程
 _JOIN_TIMEOUT = 2.0     # 退出时等收包线程的总秒数
 
 
@@ -232,7 +259,7 @@ class ActorInferServer:
     """一个推理进程的全部状态：网络、权重版本、套接字、凑批与统计。serve() 跑主循环。见模块说明。"""
 
     def __init__(self, cfg, device: str, weights_path: str, sock_path: str, wait_ms: float | None = None,
-                 max_rows: int | None = None, log=print, reader_threads: int | None = None):
+                 max_rows: int | None = None, log=print, reader_threads: int | None = None, pipeline: int | None = None):
         import torch
 
         from .features import dedup_mode, set_dedup
@@ -245,6 +272,8 @@ class ActorInferServer:
         self.wait = (cfg.actor_infer_wait_ms if wait_ms is None else wait_ms) / 1000.0
         self.max_rows = max(1, int(cfg.actor_infer_max_rows if max_rows is None else max_rows))
         self.reader_threads = int(cfg.actor_infer_reader_threads if reader_threads is None else reader_threads)
+        self.pipeline = int(getattr(cfg, "actor_infer_pipeline", 0) if pipeline is None else pipeline)
+        self._net_lock = threading.Lock()       # 网络（前向、换权重）一次只给一个线程用；串行时没有竞争
         self.log = log
         if self.cuda:
             if self.device.index is not None:
@@ -272,7 +301,10 @@ class ActorInferServer:
                    "wait_ms": self.wait * 1000.0, "rows_hist": {},
                    # t_pack：_to_device（已含在 t_collate 里）；后两项只在异步收包时有值：t_recv_thread 各收包线程收包 + 解码的合计，
                    # t_queue_wait 各请求解码完到主线程取走之间的合计；这时 t_recv 只剩主线程回权重信息、统计的时间
-                   "t_pack": 0.0, "t_recv_thread": 0.0, "t_queue_wait": 0.0, "reader_threads": self.reader_threads}
+                   "t_pack": 0.0, "t_recv_thread": 0.0, "t_queue_wait": 0.0, "reader_threads": self.reader_threads,
+                   # 组批与前向重叠（pipeline）：t_concat 为 Ragged.concat（两种方式都记），t_h2d 为拷上显卡（已含在 t_fwd 里），
+                   # t_fwd_idle 前向线程等下一批的合计，t_slot_wait 主线程拼好一批后等前向线程腾位置的合计
+                   "pipeline": self.pipeline, "t_concat": 0.0, "t_h2d": 0.0, "t_fwd_idle": 0.0, "t_slot_wait": 0.0}
         self._last_poll = time.perf_counter()
 
     # -- 权重
@@ -299,42 +331,67 @@ class ActorInferServer:
     def meta(self) -> tuple[int, float, float, float]:
         return self.version, self.progress, self.shaping, self.combat_temp
 
-    # -- 前向
-    def _to_device(self, bt) -> dict:
-        torch = self.torch
-        if getattr(self.cfg, "actor_cudagraph", False):
-            batch = bt.to("cpu")        # CUDAGraphActorRunner 自己在 CPU 上补齐再按数据类型一次拷
-        elif self.cuda:
-            from .infer import batch_to_packed
-            batch = batch_to_packed(bt, self.device, pin=True)      # 按数据类型拼块，每种一次拷到显卡
-            if len(bt.groups) == 1 and np.array_equal(bt.groups[0][0], np.arange(len(bt.core_idx))):
-                batch["identity_group_idx"] = batch["groups"][0][0]     # 同 Batch.to：单组恒等顺序免得前向里等显卡
-        else:
-            batch = bt.to(self.device)
-        if self.net.fast and self.net.cfg.unified_cand:
-            from .model import unified_packed_meta
-            upk = unified_packed_meta(bt.core_idx, bt.core_mask, bt.cand_step)
-            batch.update({k: (torch.from_numpy(v).to(self.device, non_blocking=True) if isinstance(v, np.ndarray) else v)
-                          for k, v in upk.items()})
-        return batch
+    def _poll_idle(self, force: bool = False) -> bool:
+        """主线程在两批之间、空闲时查权重：pipeline 时前向线程正在用网络就不查（它自己在两批之间查）。"""
+        if not self._net_lock.acquire(blocking=False):
+            return False
+        try:
+            return self.poll_weights(force=force)
+        finally:
+            self._net_lock.release()
 
-    def forward(self, r: Ragged) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """一批 Ragged → (对数几率 f32[N, W], 价值 f32[N], 牌组打分对数几率 f32[N])，同采集进程本地的组批与 infer_phi。"""
-        from .actor import infer_phi
+    # -- 前向（组批在主机上做完，再拷上设备前向；串行时一个线程先后做，pipeline 时分给两个线程）
+    def prepare(self, r: Ragged) -> tuple:
+        """组批：collate_ragged，再把整批拼成每种数据类型一块（显卡时是锁页内存；unified_packed_meta 的下标一起拼进去）。不碰网络、不上显卡。"""
         from .features import collate_ragged
-        torch = self.torch
         t0 = time.perf_counter()
         bt = collate_ragged(r, dedup=self.dd)
         tp = time.perf_counter()
-        batch = self._to_device(bt)
+        if getattr(self.cfg, "actor_cudagraph", False):
+            prep = ("dict", bt.to("cpu"))       # CUDAGraphActorRunner 自己在 CPU 上补齐再按数据类型一次拷
+        elif self.cuda:
+            from .infer import pack_host
+            extra = None
+            if self.net.fast and self.net.cfg.unified_cand:
+                from .model import unified_packed_meta
+                extra = unified_packed_meta(bt.core_idx, bt.core_mask, bt.cand_step)
+            ident = len(bt.groups) == 1 and np.array_equal(bt.groups[0][0], np.arange(len(bt.core_idx)))
+            prep = ("packed", pack_host(bt, pin=True, extra=extra), ident)
+        else:
+            batch = bt.to(self.device)
+            if self.net.fast and self.net.cfg.unified_cand:     # CPU 上 fast 恒为假；留着与采集进程本地推理的写法一致
+                from .model import unified_packed_meta
+                upk = unified_packed_meta(bt.core_idx, bt.core_mask, bt.cand_step)
+                batch.update({k: (self.torch.from_numpy(v).to(self.device) if isinstance(v, np.ndarray) else v) for k, v in upk.items()})
+            prep = ("dict", batch)
         t1 = time.perf_counter()
         self.st["t_pack"] += t1 - tp
+        self.st["t_collate"] += t1 - t0
+        return prep
+
+    def run(self, prep: tuple) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """prepare 的结果 → 拷上设备、前向 → (对数几率 f32[N, W], 价值 f32[N], 牌组打分对数几率 f32[N])（numpy）。"""
+        from .actor import infer_phi
+        torch = self.torch
+        t1 = time.perf_counter()
+        if prep[0] == "packed":
+            from .infer import unpack_device
+            batch = unpack_device(*prep[1], self.device)        # 每种数据类型一次拷到显卡（不等）；锁页内存由 prep 留到前向结束
+            if prep[2]:
+                batch["identity_group_idx"] = batch["groups"][0][0]     # 同 Batch.to：单组恒等顺序免得前向里等显卡
+        else:
+            batch = prep[1]
+        t2 = time.perf_counter()
         with torch.no_grad():
             logits, values, z = infer_phi(self.net, batch, self.cfg, self.device)
             out = logits.float().cpu().numpy(), values.float().cpu().numpy(), z.float().cpu().numpy()
-        self.st["t_collate"] += t1 - t0
+        self.st["t_h2d"] += t2 - t1
         self.st["t_fwd"] += time.perf_counter() - t1
         return out
+
+    def forward(self, r: Ragged) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """一批 Ragged → (对数几率 f32[N, W], 价值 f32[N], 牌组打分对数几率 f32[N])，同采集进程本地的组批与 infer_phi。"""
+        return self.run(self.prepare(r))
 
     # -- 套接字
     def bind(self) -> None:
@@ -351,16 +408,31 @@ class ActorInferServer:
         b, q = max(1, s["batches"]), max(1, s["reqs"])
         s.update(version=self.version, uptime=time.time() - s["t0"], avg_batch_rows=s["rows"] / b, avg_batch_reqs=s["reqs"] / b,
                  collate_ms=1000 * s["t_collate"] / b, fwd_ms=1000 * s["t_fwd"] / b, send_ms=1000 * s["t_send"] / b,
-                 pack_ms=1000 * s["t_pack"] / b, recv_thread_ms=1000 * s["t_recv_thread"] / q, queue_wait_ms=1000 * s["t_queue_wait"] / q)
+                 pack_ms=1000 * s["t_pack"] / b, recv_thread_ms=1000 * s["t_recv_thread"] / q, queue_wait_ms=1000 * s["t_queue_wait"] / q,
+                 concat_ms=1000 * s["t_concat"] / b, h2d_ms=1000 * s["t_h2d"] / b, compiled_frames=self.compiled_frames())
         return s
+
+    def compiled_frames(self) -> int:
+        """actor_compile 时 Dynamo 已编译的帧数（本进程只编译采集前向）：一直涨、到了 recompile_limit（8）附近，说明批的形状种类太多，
+        之后没命中的批不编译、即时执行（前向毫秒数会明显变大）。没开编译为 0。"""
+        if not getattr(self.cfg, "actor_compile", False):
+            return 0
+        try:
+            from torch._dynamo.utils import counters
+            return int(counters["frames"].get("ok", 0))
+        except Exception:
+            return -1
 
     def stats_line(self) -> str:
         s = self.stats()
         rd = (f"收包线程 {s['recv_thread_ms']:.2f} 毫秒、排队 {s['queue_wait_ms']:.2f} 毫秒每请求，" if self.reader_threads > 0
               else f"收包 {s['t_recv']:.1f} 秒，")
+        if s["compiled_frames"]:
+            rd = f"编译图 {s['compiled_frames']} 张，" + rd
+        pl = (f"，重叠：前向线程空等 {s['t_fwd_idle']:.1f} 秒、主线程等位置 {s['t_slot_wait']:.1f} 秒" if self.pipeline > 0 else "")
         return (f"推理进程 {s['device']}：第 {s['version']} 版，{s['clients']} 个采集进程，{s['batches']} 批 {s['rows']} 帧"
-                f"（每批 {s['avg_batch_rows']:.1f} 帧 / {s['avg_batch_reqs']:.1f} 个请求），组批 {s['collate_ms']:.2f} 毫秒（其中装箱上卡 {s['pack_ms']:.2f}）、"
-                f"前向 {s['fwd_ms']:.2f} 毫秒、回复 {s['send_ms']:.2f} 毫秒每批，{rd}等请求共 {s['t_wait']:.1f} 秒，换权重 {s['reloads']} 次，出错 {s['errors']} 次")
+                f"（每批 {s['avg_batch_rows']:.1f} 帧 / {s['avg_batch_reqs']:.1f} 个请求），拼接 {s['concat_ms']:.2f} 毫秒、组批 {s['collate_ms']:.2f} 毫秒（其中装箱 {s['pack_ms']:.2f}）、"
+                f"前向 {s['fwd_ms']:.2f} 毫秒（其中上卡 {s['h2d_ms']:.2f}）、回复 {s['send_ms']:.2f} 毫秒每批，{rd}等请求共 {s['t_wait']:.1f} 秒，换权重 {s['reloads']} 次，出错 {s['errors']} 次{pl}")
 
     def serve(self, stop=None, stats_every: float = 60.0) -> dict:
         """主循环，直到 stop() 为真或学习进程退出。凑批规则见模块说明。返回统计。"""
@@ -375,6 +447,23 @@ class ActorInferServer:
         pending: list[tuple[_Conn, Ragged, float]] = []
         st = self.st
         last_log = time.time()
+        # 组批与前向重叠（pipeline）：slot 放主线程拼好、等前向线程取的那一批（最多一批）；inflight 为已交给前向线程、还没回复的请求数；
+        # dead 为前向线程回复时发现已断开的连接（连接表、选择器只有主线程碰，由主线程关）；前向线程取走一批、发现断开时叫醒主线程
+        pipe = self.pipeline > 0
+        slot: queue.Queue = queue.Queue(maxsize=1)
+        inflight, fl_lock, dead = [0], threading.Lock(), deque()
+        wake_r = wake_w = None
+        if pipe and readers is None:
+            wake_r, wake_w = socket.socketpair()
+            wake_r.setblocking(False); wake_w.setblocking(False)
+            sel.register(wake_r, selectors.EVENT_READ, "wake")
+
+        def wake():
+            if readers is not None:
+                readers.q.put((None, _WAKE, None, 0.0, 0.0))
+            elif wake_w is not None:
+                with contextlib.suppress(OSError):      # 缓冲满了说明主线程已经有的是叫醒没处理
+                    wake_w.send(b"\0")
 
         def close(c: _Conn):
             if readers is not None:     # 收包线程还在读：只 shutdown 叫醒它，收到它的断开标记再关（drain）
@@ -398,7 +487,7 @@ class ActorInferServer:
                     pending.append((c, decode_request(body), time.perf_counter()) if t_arr is None else (c, body, t_arr))
                 elif typ == T_META:
                     if self.version < 0:
-                        self.poll_weights(force=True)
+                        self._poll_idle(force=True)
                     _send(c.sock, T_META, [meta_bytes()])
                 elif typ == T_STATS:
                     _send(c.sock, T_STATS, [json.dumps(self.stats()).encode()])
@@ -425,7 +514,9 @@ class ActorInferServer:
             while msg is not None:
                 c, typ, body, t_arr, dt = msg
                 now = time.perf_counter()
-                if typ == _ACCEPTED:
+                if typ == _WAKE:
+                    pass
+                elif typ == _ACCEPTED:
                     readers.alive.add(c)
                     conns[id(c)] = c
                     st["clients"] = len(conns)
@@ -447,49 +538,113 @@ class ActorInferServer:
                 except queue.Empty:
                     msg = None
 
-        def launch():
-            nonlocal pending
-            take, rows = 0, 0
-            while take < len(pending) and (take == 0 or rows + len(pending[take][1]) <= self.max_rows):
-                rows += len(pending[take][1]); take += 1
-            reqs, pending = pending[:take], pending[take:]
-            self.poll_weights()     # 两批之间换权重：这一批整批用同一个版本
-            err = None
-            try:
-                r = reqs[0][1] if len(reqs) == 1 else Ragged.concat([q for _, q, _ in reqs])
-                logits, values, z = self.forward(r)
-            except Exception:
-                err = traceback.format_exc()
-                st["errors"] += 1
-                self.log(f"推理进程出错：{err}")
+        def concat(reqs) -> Ragged:
+            tc = time.perf_counter()
+            r = reqs[0][1] if len(reqs) == 1 else Ragged.concat([q for _, q, _ in reqs])
+            st["t_concat"] += time.perf_counter() - tc
+            return r
+
+        def failed() -> str:
+            err = traceback.format_exc()
+            st["errors"] += 1
+            self.log(f"推理进程出错：{err}")
+            return err
+
+        def send_replies(reqs, out, err, hdr_meta, on_dead) -> None:
+            # 批数、帧数先记再回复：客户端收到回复后马上问统计时（pipeline 下回复由前向线程发）已包含这一批
+            rows = sum(len(q) for _, q, _ in reqs)
+            st["batches"] += 1; st["rows"] += rows; st["reqs"] += len(reqs)
+            k = str(1 << max(0, (rows - 1).bit_length()))
+            st["rows_hist"][k] = st["rows_hist"].get(k, 0) + 1
             t2 = time.perf_counter()
             i = 0
-            hdr_meta = self.meta()
             for c, q, _ in reqs:
                 n = len(q)
                 try:
                     if err is not None:
                         _send(c.sock, T_ERROR, [err.encode()])
                     else:
+                        logits, values, z = out
                         w = max(1, int(np.diff(q.cand_off).max(initial=0)))
                         zz = z[i:i + n]
                         zk = 0 if zz.ndim == 1 else int(np.prod(zz.shape[1:]))
                         _send(c.sock, T_INFER, [_RESP.pack(n, w, zk, 0, *hdr_meta), np.ascontiguousarray(logits[i:i + n, :w], np.float32),
                                                 np.ascontiguousarray(values[i:i + n], np.float32), np.ascontiguousarray(zz, np.float32)])
                 except OSError:
-                    close(c)
+                    on_dead(c)
                 i += n
             st["t_send"] += time.perf_counter() - t2
-            st["batches"] += 1; st["rows"] += i; st["reqs"] += len(reqs)
-            k = str(1 << max(0, (i - 1).bit_length()))
-            st["rows_hist"][k] = st["rows_hist"].get(k, 0) + 1
 
+        def fwd_loop() -> None:
+            """前向线程（pipeline）：取主线程拼好的批，前向、回复。当前设备是按线程记的，这里再设一次。"""
+            if self.cuda and self.device.index is not None:
+                self.torch.cuda.set_device(self.device)
+            while True:
+                ti = time.perf_counter()
+                item = slot.get()
+                tg = time.perf_counter()
+                st["t_fwd_idle"] += tg - ti
+                if item is None:
+                    return
+                reqs, prep, err, t_put = item
+                del item
+                st["t_slot_wait"] += tg - t_put
+                wake()      # 位置空出来了：主线程可以给下一批组批
+                try:
+                    out = None
+                    with self._net_lock:        # 两批之间换权重：这一批整批用同一个版本
+                        self.poll_weights()
+                        if err is None:
+                            try:
+                                out = self.run(prep)
+                            except Exception:
+                                err = failed()
+                        hdr_meta = self.meta()
+                    send_replies(reqs, out, err, hdr_meta, dead.append)
+                except Exception:       # 前向的错上面已接住；这里只防回复途中的意外，线程不能死
+                    st["errors"] += 1
+                    self.log(f"推理进程前向线程出错：{traceback.format_exc()}")
+                finally:
+                    with fl_lock:
+                        inflight[0] -= len(reqs)
+                    del reqs, prep
+                    if dead:
+                        wake()
+
+        def launch():
+            nonlocal pending
+            take, rows = 0, 0
+            while take < len(pending) and (take == 0 or rows + len(pending[take][1]) <= self.max_rows):
+                rows += len(pending[take][1]); take += 1
+            reqs, pending = pending[:take], pending[take:]
+            if not pipe:        # 串行（原来的路径）：换权重、拼接、组批、前向、回复都在本线程
+                self.poll_weights()     # 两批之间换权重：这一批整批用同一个版本
+                out = err = None
+                try:
+                    out = self.forward(concat(reqs))
+                except Exception:
+                    err = failed()
+                send_replies(reqs, out, err, self.meta(), close)
+                return
+            prep = err = None
+            try:        # 拼接 + 组批在主线程（不碰网络），前向交给前向线程
+                prep = self.prepare(concat(reqs))
+            except Exception:
+                err = failed()
+            with fl_lock:
+                inflight[0] += len(reqs)
+            slot.put((reqs, prep, err, time.perf_counter()))        # 只在位置空着时才 launch，不会阻塞
+
+        fwd_thread = None
+        if pipe:
+            fwd_thread = threading.Thread(target=fwd_loop, daemon=True, name="ais-forward")
+            fwd_thread.start()
         try:
             while stop is None or not stop():
                 now = time.perf_counter()
-                if pending and self.version >= 0:
+                if pending and self.version >= 0 and not (pipe and slot.full()):
                     timeout = max(0.0, pending[0][2] + self.wait - now)
-                else:
+                else:       # 没有请求、还没有权重，或（pipeline）拼好的上一批还没被取走：等消息或前向线程叫醒
                     timeout = 0.05 if pending else 0.2
                 if readers is not None:
                     drain(timeout)
@@ -511,6 +666,10 @@ class ActorInferServer:
                             sel.register(s, selectors.EVENT_READ, c)
                             st["clients"] = len(conns)
                         continue
+                    if key.data == "wake":
+                        with contextlib.suppress(OSError):
+                            wake_r.recv(4096)
+                        continue
                     c = key.data
                     tr = time.perf_counter()
                     try:
@@ -520,21 +679,44 @@ class ActorInferServer:
                         continue
                     handle(c, typ, body)
                     st["t_recv"] += time.perf_counter() - tr
+                while dead:     # 前向线程回复时发现断开的连接
+                    c = dead.popleft()
+                    if id(c) in conns:
+                        close(c)
                 if self.version < 0:
-                    self.poll_weights()
+                    self._poll_idle()
                 if pending and self.version >= 0:
-                    # 凑批：所有已连接的采集进程都在等（各自一个请求在途），或凑满最大帧数，或最早的请求等满 wait
-                    while pending and (len(pending) >= len(conns) or sum(len(q) for _, q, _ in pending) >= self.max_rows
-                                       or time.perf_counter() >= pending[0][2] + self.wait):
+                    # 凑批：所有没有请求在途的采集进程都在等（各自一个请求；串行时在途恒为 0），或凑满最大帧数，或最早的请求等满 wait。
+                    # pipeline 时还要前向线程已取走上一批（位置空着）
+                    while pending and not (pipe and slot.full()) and (
+                            len(pending) >= len(conns) - inflight[0] or sum(len(q) for _, q, _ in pending) >= self.max_rows
+                            or time.perf_counter() >= pending[0][2] + self.wait):
                         launch()
                 elif not pending:
-                    self.poll_weights()     # 空闲时也换，下一批不用等读文件
+                    self._poll_idle()     # 空闲时也换，下一批不用等读文件
                 if stats_every and time.time() - last_log >= stats_every:
                     last_log = time.time()
                     self.log(self.stats_line())
                 if os.getppid() != parent:      # 学习进程已退出（含被强行终止）
                     break
         finally:
+            if fwd_thread is not None:      # 让前向线程做完手里的批再退出（等不到就算了：守护线程）
+                t_end = time.perf_counter() + _JOIN_TIMEOUT
+                while fwd_thread.is_alive() and time.perf_counter() < t_end:
+                    try:
+                        slot.put(None, timeout=0.05)
+                        break
+                    except queue.Full:
+                        pass
+                fwd_thread.join(max(0.0, t_end - time.perf_counter()))
+                if fwd_thread.is_alive():
+                    self.log(f"推理进程退出：前向线程 {_JOIN_TIMEOUT:.0f} 秒内没有退出")
+            for w in (wake_r, wake_w):
+                if w is not None:
+                    with contextlib.suppress(Exception):
+                        if w is wake_r:
+                            sel.unregister(w)
+                        w.close()
             sel.close()
             if readers is not None and (left := readers.close()):
                 self.log(f"推理进程退出：{left} 个收包线程 {_JOIN_TIMEOUT:.0f} 秒内没有退出")
@@ -554,16 +736,17 @@ class ActorInferServer:
 
 
 def run_actor_infer_server(server_idx: int, device_str: str, cfg, weights_path: str, sock_path: str, ready_conn, stop_event,
-                           reader_threads: int | None = None) -> None:
+                           reader_threads: int | None = None, pipeline: int | None = None) -> None:
     """推理进程入口（spawn 子进程）：建网、载入权重、监听 sock_path，就绪后经 ready_conn 回 ("ok", sock_path)（出错回 ("error", 堆栈)），
     一直服务到 stop_event 置位或学习进程退出；退出时删掉套接字文件。"""
     def log(msg):
         print(f"[推理进程 {server_idx}] {msg}", flush=True)
     srv = None
     try:
-        srv = ActorInferServer(cfg, device_str, weights_path, sock_path, log=log, reader_threads=reader_threads)
+        tuned = tune_malloc()
+        srv = ActorInferServer(cfg, device_str, weights_path, sock_path, log=log, reader_threads=reader_threads, pipeline=pipeline)
         srv.bind()
-        log(f"就绪：{sock_path}（{device_str}，第 {srv.version} 版，凑批最多等 {srv.wait * 1000:.2f} 毫秒、最多 {srv.max_rows} 帧，收包线程 {'每连接一个' if srv.reader_threads > 0 else '关'}，"
+        log(f"就绪：{sock_path}（{device_str}，第 {srv.version} 版，凑批最多等 {srv.wait * 1000:.2f} 毫秒、最多 {srv.max_rows} 帧，收包线程 {'每连接一个' if srv.reader_threads > 0 else '关'}，组批与前向重叠 {'开' if srv.pipeline > 0 else '关'}，malloc 调优 {'开' if tuned else '关'}，"
             f"bf16={bool(cfg.actor_bf16)} fast={srv.net.fast} compile={bool(cfg.actor_compile)} cudagraph={bool(cfg.actor_cudagraph)}）")
         ready_conn.send(("ok", sock_path))
         ready_conn.close()
