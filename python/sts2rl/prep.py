@@ -14,6 +14,7 @@ from .features import Ragged, dedup_rows
 from .greedy import rep_actions
 from .model import CO_POT_SLOTS
 from .shm_batch import _shm_release
+from .traj_transport import Frame, TrajSock, serve
 
 from .advantage import (
     explained_variance, fight_cuts, fight_end_center, gae, gae_macro, group_release, macro_defer, survival_label,
@@ -83,13 +84,33 @@ REMOTE_RANK0 = 100     # 远程采集机上采集进程的编号起点（tools/r
 class Feeder:
     """后台取数：线程持续从采集进程的队列里取轨迹（取的时候反序列化，这一步原来在主线程里，4090 机上每次更新约 1.3 秒，
     和学习串行），放进本地缓冲，主线程组批时直接拿，与上一轮学习重叠。缓冲按条数限容（约 prefetch 批），满了线程就停着，
-    采集进程照常被队列反压挡住，不会因此多囤过旧的数据。"""
+    采集进程照常被队列反压挡住，不会因此多囤过旧的数据。
+    src 가 TrajSock(config.traj_transport = "sock")이면 여기서 소켓을 열어 듣고, 취수 스레드는 연결을 받아 연결(수집 프로세스)마다
+    수신 스레드를 하나씩 띄운다(traj_transport.serve); 버퍼가 차면 수신 스레드가 멈춰 소켓으로 역압이 걸린다."""
 
     def __init__(self, src, cap_items: int):
         self.src, self.buf, self.stop = src, queue.Queue(maxsize=max(1, cap_items)), threading.Event()
-        self.activity = (0, 0.0, 0.0)  # completed transfers, source.get seconds, buffer.put seconds
-        self.thread = threading.Thread(target=self._run, daemon=True, name="feeder")
+        # completed transfers, source.get seconds, buffer.put seconds（sock：各接收线程合计，get 只算收一条的时间，不含空等）
+        self.activity = (0, 0.0, 0.0)
+        if isinstance(src, TrajSock):
+            self._lock = threading.Lock()
+            self.thread = threading.Thread(target=serve, args=(src.listen(), self._deliver, self.stop), daemon=True, name="feeder")
+        else:
+            self.thread = threading.Thread(target=self._run, daemon=True, name="feeder")
         self.thread.start()
+
+    def _deliver(self, item, seconds: float) -> bool:
+        start = time.perf_counter()
+        while not self.stop.is_set():
+            try:
+                self.buf.put(item, timeout=0.25)
+            except queue.Full:
+                continue
+            with self._lock:
+                n, getting, putting = self.activity
+                self.activity = (n + 1, getting + seconds, putting + time.perf_counter() - start)
+            return True
+        return False
 
     def _run(self) -> None:
         while not self.stop.is_set():
@@ -112,7 +133,8 @@ class Feeder:
                     continue
 
     def get(self, timeout: float):
-        return self.buf.get(timeout=timeout)
+        item = self.buf.get(timeout=timeout)
+        return item.load() if type(item) is Frame else item     # sock: 복원은 여기(꺼내는 스레드)에서 한다
 
 
 class PrepCancelled(Exception):

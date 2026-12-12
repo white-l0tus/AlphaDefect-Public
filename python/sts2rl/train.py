@@ -62,6 +62,7 @@ from .prep import (  # noqa: F401
     DIAG_ANCIENT, DIAG_COLS, DIAG_COMBAT, DIAG_COMBAT_F, DIAG_N, DIAG_SINGLE, LAG_BINS, REMOTE_RANK0, Feeder, PrepCancelled, PrepPipeline,
     PreparedBatch, PrepState, _get_item, collect_and_prep, cur_key, dedup_fix_actions, intake_stats,
 )
+from .traj_transport import TrajSock
 from .prep_worker import (  # noqa: F401
     TRAJ_FLAG_KEYS, TRAJ_STEP_KEYS, PrepProcessPipeline, TrajSummaries, _encode_trajs, _prep_proc_main, pack_batch, slim_summary, slim_traj,
     unpack_batch,
@@ -158,6 +159,10 @@ def check_entry(cfg) -> str:
         cfg.check_confident()       # 제안 5 K 암: confident_keep은 1.0 또는 1/k(k >= 2 정수), 범위 밖 손실과 동시 사용 금지(코드에서 직접 만든 cfg도 시작 시 한 번 검증)
     except ValueError as e:
         raise SystemExit(str(e))
+    if cfg.traj_transport not in ("queue", "sock"):
+        raise SystemExit(f"traj_transport 는 queue / sock 중 하나여야 한다(지금 {cfg.traj_transport!r})")
+    if cfg.traj_transport == "sock" and not sys.platform.startswith("linux"):
+        raise SystemExit("traj_transport=sock 은 리눅스에서만 쓴다(Unix 소켓의 추상 이름공간)")
     if cfg.value_probe and (cfg.value_probe_every < 1 or cfg.value_probe_grad_every < 1 or cfg.value_probe_samples < 1
                             or not 0 <= cfg.value_probe_episode_frac <= 1 or cfg.value_probe_max_gb <= 0):
         raise SystemExit("价值诊断的频率、样本数、空间上限须为正，整局抽样比例须在 [0,1]")
@@ -326,7 +331,9 @@ def start_runtime(cfg, run_dir: Path, weights_path: Path, version: int, dd: str,
     # 双机协同时本机轨迹要过两级队列（这里与取数线程的缓冲），远程的只过缓冲一级，本机的因此排得更久、更容易过旧（决策记录 196、197）：
     # local_queue_items 给出时这一级只留这么多条，本机轨迹基本只在缓冲里排队
     q_items = max(64, int(cfg.queue_steps * cfg.batch_steps / cfg.queue_item_steps))
-    out_q = ctx.Queue(maxsize=cfg.local_queue_items if cfg.bridge_port and cfg.local_queue_items else q_items); stop = ctx.Event()
+    q_cap = cfg.local_queue_items if cfg.bridge_port and cfg.local_queue_items else q_items
+    # traj_transport = "sock": 큐 대신 수집 프로세스마다의 Unix 소켓(sts2rl/traj_transport.py). 받는 쪽은 취수 스레드(Feeder)가 연다
+    out_q = TrajSock() if cfg.traj_transport == "sock" else ctx.Queue(maxsize=q_cap); stop = ctx.Event()
     # 采集进程共用的推理进程（config.actor_infer_server）：先开、等都在监听，采集进程 rank 连第 rank % 个数 个；不开时采集进程的参数与原来相同
     infer_procs, infer_socks = [], []
     if cfg.actor_infer_server and cfg.actors > 0:
@@ -343,6 +350,8 @@ def start_runtime(cfg, run_dir: Path, weights_path: Path, version: int, dd: str,
         p.start()
     actors += infer_procs       # 推理进程排在最后：收尾时先等采集进程退出（它们可能还在等最后一批推理），再等推理进程
     prefetch_items = int(cfg.prefetch_steps * cfg.batch_steps / cfg.queue_item_steps) if cfg.prefetch_steps > 0 else 0
+    if cfg.traj_transport == "sock":
+        prefetch_items += q_cap     # 소켓에는 큐 단계가 없다: 두 단계의 건수 상한을 취수 버퍼 하나에 합친다(취수 스레드는 항상 있다)
     # 组批进程（async_prep_proc）直接读采集队列；prefetch_steps 时取数线程开在组批进程里，主进程这边不开
     feeder = Feeder(out_q, prefetch_items) if prefetch_items > 0 and not cfg.async_prep_proc else None
     bridge = None
