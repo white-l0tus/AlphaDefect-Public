@@ -118,7 +118,7 @@ class RustCollector:
         self.tac_rng = np.random.default_rng([int(getattr(cfg, "seed", 0)), 0x7AC, os.getpid()]) if self.tac_drop_p > 0 else None
         try:
             config = cfg.to_dict()
-            config["expected"] = {"protocol": 2, "format": 27, "game_version": "v0.114.0"}
+            config["expected"] = {"protocol": 2, "format": 27, "game_version": os.environ.get("FOOL_GAME_VERSION", "v0.114.0")}
             if self.tactical_calc:      # 켰을 때만 요구한다: 옛 바이너리는 기동 단계에서 멈춘다(support::validate), 꺼진 요청은 예전과 바이트 동일
                 config["expected"]["tactical_calc_ver"] = p.TAC_VER
             req = dict(op="configure", envs=len(self.seq), threads=cfg.rust_env_threads, config=config)
