@@ -253,6 +253,7 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
     new_wp = []         # 这一批新到的胜率势能样本（主线程按顺序追加进 wp_buf）
     new_surv = []       # V4-E 생존 곡선 균등 추출 샘플: (Ragged, surv_y[4], surv_cls)
     get_seconds = 0.0
+    actor_prof: dict[str, float] = {}      # 采集进程分段计时（config.actor_profile，只统计）：这一批收到的各条轨迹所带 prof 的合计，n 为条数
     t_collect = time.time()
     while n_steps < cfg.batch_steps:
         # 刚启动时引擎要一起初始化（v0.111.0 起 192 个引擎同时启动要 60 多秒），收到第一条轨迹之前多等一会
@@ -266,6 +267,10 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
         st.got_any = True
         if kind == "error":
             raise RuntimeError(f"采集进程 {rank} 出错：\n{item}")
+        if (pf := item.pop("prof", None)) is not None:
+            actor_prof["n"] = actor_prof.get("n", 0) + 1
+            for pk, pv in pf.items():
+                actor_prof[pk] = actor_prof.get(pk, 0.0) + pv
         item["remote"] = rank >= REMOTE_RANK0       # 远程采集机（bridge.py）的采集进程编号从 REMOTE_RANK0 起
         if item["mode"] == MODE_RUN:
             run_items.append(item)
@@ -316,6 +321,8 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
     t_collect = time.time() - t_collect; t_prep = time.time()
     if profile is not None:
         profile["source_get"] = get_seconds
+        if actor_prof:
+            profile["actor"] = actor_prof
     prep_start = time.perf_counter()
     parts = [t["ragged"] for t in trajs]
     if arena and arena.pool:

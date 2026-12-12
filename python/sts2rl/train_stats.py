@@ -208,7 +208,7 @@ def build_record(cfg, *,
            "stuck": int(sum(t["stuck"] for t in ended)), "progress": round(progress, 3),
            "lag": round(float(np.mean([version - 1 - t["vers"][-1] for t in ended])), 2),
            "t_collect": round(t_collect, 2), "t_learn": round(t_learn, 2), "t_prep": round(t_prep, 2), "t_ppo": round(t_ppo, 2), "t_mb_wait": round(timing.get("wait", 0.0), 2),
-           **({"prep_profile": {k: round(v, 4) for k, v in prep_pipe.profile.items()},
+           **({"prep_profile": {k: {a: round(b, 4) for a, b in v.items()} if isinstance(v, dict) else round(v, 4) for k, v in prep_pipe.profile.items()},
                "t_side_sync": round(sync_seconds, 4), "t_publish": round(publish_seconds, 4)} if isinstance(prep_pipe, PrepProcessPipeline) else {}),
            **({"t_prep_wait": round(t_prep_wait, 2)} if t_prep_wait is not None else {}), "epochs": epochs_done, **{k: round(v, 4) for k, v in stats.items()}}
     return rec, flush_cards

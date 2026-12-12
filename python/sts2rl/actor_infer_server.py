@@ -10,6 +10,9 @@
 与采集进程本地推理同一个函数，actor_bf16 / actor_fast / actor_compile / actor_cudagraph 照旧生效），再按请求切开回复。
 权重热换：两批之间按 actor.load_weights 的办法（修改时间没变不读，读时 mmap）查权重文件，换在原网络上（编译图、CUDA Graph 照常可用）；
 每个回复都带这一批实际用的权重版本，采集进程据此记轨迹的 vers、v_send，学习端的落后版本统计照旧准确。
+异步收包（actor_infer_reader_threads > 0，2026-12-12，默认 0 为上面的单线程主循环）：一个监听线程接受连接，每个连接一个守护线程收包、解码，
+连同到达时刻放进一个 SimpleQueue；主线程从队列取，按同样的规则凑批、前向。所有回复（推理、权重信息、统计、出错）都只由主线程发，
+每个套接字只有一个写者。前向等显卡（不占 GIL）时下一批的请求照样在收，主线程回来就能接着组批。
 还不支持（start_runtime 直接报错）：skip_easy（结果头）、wp_shaping > 0（胜率模型随权重换）、search_collect_rooms（采集端搜索要本地网络）。
 
 线上协议（小端；外层帧同 sts2rl.infer：u32 长度（不含这 4 字节）+ u8 类型 + 内容；不用 pickle）：
@@ -27,16 +30,18 @@ import contextlib
 import json
 import math
 import os
+import queue
 import selectors
 import socket
 import struct
+import threading
 import time
 import traceback
 
 import numpy as np
 
 from .features import Ragged
-from .infer import _recv_msg, _send
+from .infer import _recv_exact, _recv_msg, _send
 
 T_INFER, T_STATS, T_META, T_ERROR = 1, 2, 3, 9
 _KEYS = ("header", "tok_counts", "cand_counts", "tok_ints", "tok_feats", "tok_priv", "cand_ints", "cand_feats", "mode",
@@ -129,17 +134,105 @@ def unsupported_reason(cfg) -> str | None:
 # ---------------------------------------------------------------- 推理进程
 
 class _Conn:
-    __slots__ = ("sock", "name")
+    __slots__ = ("sock", "name", "thread")
 
     def __init__(self, sock, name):
-        self.sock, self.name = sock, name
+        self.sock, self.name, self.thread = sock, name, None
+
+
+_ACCEPTED, _BAD_REQUEST = -1, -2        # 收包队列里的内部消息类型（线上的类型是 u8，不会撞）：新连接、解码失败（内容为堆栈文字）
+_JOIN_TIMEOUT = 2.0     # 退出时等收包线程的总秒数
+
+
+class _Readers:
+    """异步收包（actor_infer_reader_threads > 0）：一个监听线程 + 每个连接一个守护收包线程。收包线程只读自己的套接字、从不写，
+    往 q 放 (连接, 类型, 内容, 到达时刻, 收包解码秒数)：推理请求的内容是解码好的 Ragged；断开时放 (连接, None, None, ...) 后退出。
+    同一连接的消息按到达顺序排，_ACCEPTED 一定在它的第一条消息之前。
+    套接字的关闭：主线程先只 shutdown（叫醒卡在 recv 里的收包线程），等收包线程退出（收到断开标记或 join）后才 close，文件描述符不会在读到一半时被复用。"""
+
+    def __init__(self, lis: socket.socket):
+        self.lis, self.q, self.stopping = lis, queue.SimpleQueue(), False
+        self.alive: set[_Conn] = set()      # 还没收到断开标记的连接（只有主线程碰）
+        self.acceptor = threading.Thread(target=self._accept, daemon=True, name="ais-accept")
+        self.acceptor.start()
+
+    def _accept(self) -> None:
+        with selectors.DefaultSelector() as sel:
+            sel.register(self.lis, selectors.EVENT_READ)
+            k = 0
+            while not self.stopping:
+                if not sel.select(0.2):
+                    continue
+                try:
+                    s, _ = self.lis.accept()
+                except (BlockingIOError, InterruptedError, ConnectionAbortedError):
+                    continue
+                except OSError:     # 监听套接字已关（退出）；别的错误（文件描述符用完等）稍等再试
+                    if self.stopping:
+                        return
+                    time.sleep(0.05)
+                    continue
+                s.setblocking(True)
+                c = _Conn(s, f"c{k}"); k += 1
+                c.thread = threading.Thread(target=self._read, args=(c,), daemon=True, name=f"ais-read-{c.name}")
+                self.q.put((c, _ACCEPTED, None, time.perf_counter(), 0.0))
+                try:
+                    c.thread.start()
+                except RuntimeError:        # 开不了新线程（线程数到上限）：当作断开，对端会看到连接关闭
+                    self.q.put((c, None, None, time.perf_counter(), 0.0))
+
+    def _read(self, c: _Conn) -> None:
+        try:
+            while True:
+                n, typ = struct.unpack("<IB", _recv_exact(c.sock, 5))       # 同 infer._recv_msg，只是从收到消息头起计时（不算空等）
+                t0 = time.perf_counter()
+                body = _recv_exact(c.sock, n - 1)
+                if typ == T_INFER:
+                    try:
+                        body = decode_request(body)
+                    except Exception:
+                        typ, body = _BAD_REQUEST, traceback.format_exc()
+                t = time.perf_counter()
+                self.q.put((c, typ, body, t, t - t0))
+                del body        # 等下一条消息时不留着这一批的数组
+        except Exception:       # 断开（ConnectionError、OSError）或消息头坏了：都按断开处理，不影响别的连接
+            pass
+        finally:
+            self.q.put((c, None, None, time.perf_counter(), 0.0))
+
+    def close(self) -> int:
+        """叫醒并等所有线程退出（合计最多 _JOIN_TIMEOUT 秒），关掉所有套接字；返回没按时退出的线程数。"""
+        self.stopping = True
+        t_end = time.perf_counter() + _JOIN_TIMEOUT
+        with contextlib.suppress(OSError):
+            self.lis.shutdown(socket.SHUT_RDWR)
+        self.acceptor.join(max(0.0, t_end - time.perf_counter()))
+        while True:     # 监听线程退出前刚接进来的连接还在队列里
+            try:
+                c, typ, *_ = self.q.get_nowait()
+            except queue.Empty:
+                break
+            if typ == _ACCEPTED:
+                self.alive.add(c)
+        for c in self.alive:
+            with contextlib.suppress(OSError):
+                c.sock.shutdown(socket.SHUT_RDWR)
+        left = int(self.acceptor.is_alive())
+        for c in self.alive:
+            if c.thread.ident is not None:
+                c.thread.join(max(0.0, t_end - time.perf_counter()))
+                left += int(c.thread.is_alive())
+            with contextlib.suppress(OSError):
+                c.sock.close()
+        self.alive.clear()
+        return left
 
 
 class ActorInferServer:
     """一个推理进程的全部状态：网络、权重版本、套接字、凑批与统计。serve() 跑主循环。见模块说明。"""
 
     def __init__(self, cfg, device: str, weights_path: str, sock_path: str, wait_ms: float | None = None,
-                 max_rows: int | None = None, log=print):
+                 max_rows: int | None = None, log=print, reader_threads: int | None = None):
         import torch
 
         from .features import dedup_mode, set_dedup
@@ -151,6 +244,7 @@ class ActorInferServer:
         self.weights_path, self.sock_path = str(weights_path), str(sock_path)
         self.wait = (cfg.actor_infer_wait_ms if wait_ms is None else wait_ms) / 1000.0
         self.max_rows = max(1, int(cfg.actor_infer_max_rows if max_rows is None else max_rows))
+        self.reader_threads = int(cfg.actor_infer_reader_threads if reader_threads is None else reader_threads)
         self.log = log
         if self.cuda:
             if self.device.index is not None:
@@ -175,7 +269,10 @@ class ActorInferServer:
         self.lis = None
         self.st = {"batches": 0, "rows": 0, "reqs": 0, "t_wait": 0.0, "t_recv": 0.0, "t_collate": 0.0, "t_fwd": 0.0, "t_send": 0.0,
                    "reloads": 0, "errors": 0, "clients": 0, "t0": time.time(), "device": str(self.device), "max_rows": self.max_rows,
-                   "wait_ms": self.wait * 1000.0, "rows_hist": {}}
+                   "wait_ms": self.wait * 1000.0, "rows_hist": {},
+                   # t_pack：_to_device（已含在 t_collate 里）；后两项只在异步收包时有值：t_recv_thread 各收包线程收包 + 解码的合计，
+                   # t_queue_wait 各请求解码完到主线程取走之间的合计；这时 t_recv 只剩主线程回权重信息、统计的时间
+                   "t_pack": 0.0, "t_recv_thread": 0.0, "t_queue_wait": 0.0, "reader_threads": self.reader_threads}
         self._last_poll = time.perf_counter()
 
     # -- 权重
@@ -228,8 +325,10 @@ class ActorInferServer:
         torch = self.torch
         t0 = time.perf_counter()
         bt = collate_ragged(r, dedup=self.dd)
+        tp = time.perf_counter()
         batch = self._to_device(bt)
         t1 = time.perf_counter()
+        self.st["t_pack"] += t1 - tp
         with torch.no_grad():
             logits, values, z = infer_phi(self.net, batch, self.cfg, self.device)
             out = logits.float().cpu().numpy(), values.float().cpu().numpy(), z.float().cpu().numpy()
@@ -249,16 +348,19 @@ class ActorInferServer:
 
     def stats(self) -> dict:
         s = dict(self.st)
-        b = max(1, s["batches"])
+        b, q = max(1, s["batches"]), max(1, s["reqs"])
         s.update(version=self.version, uptime=time.time() - s["t0"], avg_batch_rows=s["rows"] / b, avg_batch_reqs=s["reqs"] / b,
-                 collate_ms=1000 * s["t_collate"] / b, fwd_ms=1000 * s["t_fwd"] / b, send_ms=1000 * s["t_send"] / b)
+                 collate_ms=1000 * s["t_collate"] / b, fwd_ms=1000 * s["t_fwd"] / b, send_ms=1000 * s["t_send"] / b,
+                 pack_ms=1000 * s["t_pack"] / b, recv_thread_ms=1000 * s["t_recv_thread"] / q, queue_wait_ms=1000 * s["t_queue_wait"] / q)
         return s
 
     def stats_line(self) -> str:
         s = self.stats()
+        rd = (f"收包线程 {s['recv_thread_ms']:.2f} 毫秒、排队 {s['queue_wait_ms']:.2f} 毫秒每请求，" if self.reader_threads > 0
+              else f"收包 {s['t_recv']:.1f} 秒，")
         return (f"推理进程 {s['device']}：第 {s['version']} 版，{s['clients']} 个采集进程，{s['batches']} 批 {s['rows']} 帧"
-                f"（每批 {s['avg_batch_rows']:.1f} 帧 / {s['avg_batch_reqs']:.1f} 个请求），组批 {s['collate_ms']:.2f} 毫秒、"
-                f"前向 {s['fwd_ms']:.2f} 毫秒、回复 {s['send_ms']:.2f} 毫秒每批，等请求共 {s['t_wait']:.1f} 秒，换权重 {s['reloads']} 次，出错 {s['errors']} 次")
+                f"（每批 {s['avg_batch_rows']:.1f} 帧 / {s['avg_batch_reqs']:.1f} 个请求），组批 {s['collate_ms']:.2f} 毫秒（其中装箱上卡 {s['pack_ms']:.2f}）、"
+                f"前向 {s['fwd_ms']:.2f} 毫秒、回复 {s['send_ms']:.2f} 毫秒每批，{rd}等请求共 {s['t_wait']:.1f} 秒，换权重 {s['reloads']} 次，出错 {s['errors']} 次")
 
     def serve(self, stop=None, stats_every: float = 60.0) -> dict:
         """主循环，直到 stop() 为真或学习进程退出。凑批规则见模块说明。返回统计。"""
@@ -266,22 +368,84 @@ class ActorInferServer:
             self.bind()
         parent = os.getppid()
         sel = selectors.DefaultSelector()
-        sel.register(self.lis, selectors.EVENT_READ, None)
+        readers = _Readers(self.lis) if self.reader_threads > 0 else None       # None：本线程自己收包（原来的路径）
+        if readers is None:
+            sel.register(self.lis, selectors.EVENT_READ, None)
         conns: dict[int, _Conn] = {}
         pending: list[tuple[_Conn, Ragged, float]] = []
         st = self.st
         last_log = time.time()
 
         def close(c: _Conn):
-            with contextlib.suppress(Exception):
-                sel.unregister(c.sock)
-            with contextlib.suppress(Exception):
-                c.sock.close()
+            if readers is not None:     # 收包线程还在读：只 shutdown 叫醒它，收到它的断开标记再关（drain）
+                with contextlib.suppress(OSError):
+                    c.sock.shutdown(socket.SHUT_RDWR)
+            else:
+                with contextlib.suppress(Exception):
+                    sel.unregister(c.sock)
+                with contextlib.suppress(Exception):
+                    c.sock.close()
             conns.pop(id(c), None)
             st["clients"] = len(conns)
 
         def meta_bytes() -> bytes:
             return _META.pack(*self.meta())
+
+        def handle(c: _Conn, typ: int, body, t_arr: float | None = None):
+            """处理一条收到的消息（两种收包方式共用；只在主线程调用）。t_arr 给出时 body 已由收包线程解码。"""
+            try:
+                if typ == T_INFER:
+                    pending.append((c, decode_request(body), time.perf_counter()) if t_arr is None else (c, body, t_arr))
+                elif typ == T_META:
+                    if self.version < 0:
+                        self.poll_weights(force=True)
+                    _send(c.sock, T_META, [meta_bytes()])
+                elif typ == T_STATS:
+                    _send(c.sock, T_STATS, [json.dumps(self.stats()).encode()])
+                elif typ == _BAD_REQUEST:
+                    st["errors"] += 1
+                    _send(c.sock, T_ERROR, [body.encode()])
+                else:
+                    _send(c.sock, T_ERROR, [f"不认识的消息类型 {typ}".encode()])
+            except OSError:
+                close(c)
+            except Exception:
+                st["errors"] += 1
+                with contextlib.suppress(OSError):
+                    _send(c.sock, T_ERROR, [traceback.format_exc().encode()])
+
+        def drain(timeout: float):
+            """异步收包：等第一条消息（最多 timeout 秒），再把队列里已有的都取出来。"""
+            tw = time.perf_counter()
+            try:
+                msg = readers.q.get(timeout=timeout)
+            except queue.Empty:
+                msg = None
+            st["t_wait"] += time.perf_counter() - tw
+            while msg is not None:
+                c, typ, body, t_arr, dt = msg
+                now = time.perf_counter()
+                if typ == _ACCEPTED:
+                    readers.alive.add(c)
+                    conns[id(c)] = c
+                    st["clients"] = len(conns)
+                elif typ is None:       # 收包线程已退出：现在才真正关套接字
+                    readers.alive.discard(c)
+                    close(c)
+                    with contextlib.suppress(OSError):
+                        c.sock.close()
+                else:
+                    st["t_recv_thread"] += dt
+                    if id(c) in conns:      # 回复时发现对端已断、刚关掉的连接：之前收下的消息不用再算
+                        if typ == T_INFER:
+                            st["t_queue_wait"] += now - t_arr
+                        handle(c, typ, body, t_arr)
+                        if typ != T_INFER:
+                            st["t_recv"] += time.perf_counter() - now
+                try:
+                    msg = readers.q.get_nowait()
+                except queue.Empty:
+                    msg = None
 
         def launch():
             nonlocal pending
@@ -327,9 +491,13 @@ class ActorInferServer:
                     timeout = max(0.0, pending[0][2] + self.wait - now)
                 else:
                     timeout = 0.05 if pending else 0.2
-                tw = time.perf_counter()
-                events = sel.select(timeout)
-                st["t_wait"] += time.perf_counter() - tw
+                if readers is not None:
+                    drain(timeout)
+                    events = ()
+                else:
+                    tw = time.perf_counter()
+                    events = sel.select(timeout)
+                    st["t_wait"] += time.perf_counter() - tw
                 for key, _ in events:
                     if key.data is None:
                         while True:
@@ -350,23 +518,7 @@ class ActorInferServer:
                     except (ConnectionError, OSError):
                         close(c)
                         continue
-                    try:
-                        if typ == T_INFER:
-                            pending.append((c, decode_request(body), time.perf_counter()))
-                        elif typ == T_META:
-                            if self.version < 0:
-                                self.poll_weights(force=True)
-                            _send(c.sock, T_META, [meta_bytes()])
-                        elif typ == T_STATS:
-                            _send(c.sock, T_STATS, [json.dumps(self.stats()).encode()])
-                        else:
-                            _send(c.sock, T_ERROR, [f"不认识的消息类型 {typ}".encode()])
-                    except OSError:
-                        close(c)
-                    except Exception:
-                        st["errors"] += 1
-                        with contextlib.suppress(OSError):
-                            _send(c.sock, T_ERROR, [traceback.format_exc().encode()])
+                    handle(c, typ, body)
                     st["t_recv"] += time.perf_counter() - tr
                 if self.version < 0:
                     self.poll_weights()
@@ -384,6 +536,8 @@ class ActorInferServer:
                     break
         finally:
             sel.close()
+            if readers is not None and (left := readers.close()):
+                self.log(f"推理进程退出：{left} 个收包线程 {_JOIN_TIMEOUT:.0f} 秒内没有退出")
             for c in list(conns.values()):
                 with contextlib.suppress(Exception):
                     c.sock.close()
@@ -399,16 +553,17 @@ class ActorInferServer:
             os.unlink(self.sock_path)
 
 
-def run_actor_infer_server(server_idx: int, device_str: str, cfg, weights_path: str, sock_path: str, ready_conn, stop_event) -> None:
+def run_actor_infer_server(server_idx: int, device_str: str, cfg, weights_path: str, sock_path: str, ready_conn, stop_event,
+                           reader_threads: int | None = None) -> None:
     """推理进程入口（spawn 子进程）：建网、载入权重、监听 sock_path，就绪后经 ready_conn 回 ("ok", sock_path)（出错回 ("error", 堆栈)），
     一直服务到 stop_event 置位或学习进程退出；退出时删掉套接字文件。"""
     def log(msg):
         print(f"[推理进程 {server_idx}] {msg}", flush=True)
     srv = None
     try:
-        srv = ActorInferServer(cfg, device_str, weights_path, sock_path, log=log)
+        srv = ActorInferServer(cfg, device_str, weights_path, sock_path, log=log, reader_threads=reader_threads)
         srv.bind()
-        log(f"就绪：{sock_path}（{device_str}，第 {srv.version} 版，凑批最多等 {srv.wait * 1000:.2f} 毫秒、最多 {srv.max_rows} 帧，"
+        log(f"就绪：{sock_path}（{device_str}，第 {srv.version} 版，凑批最多等 {srv.wait * 1000:.2f} 毫秒、最多 {srv.max_rows} 帧，收包线程 {'每连接一个' if srv.reader_threads > 0 else '关'}，"
             f"bf16={bool(cfg.actor_bf16)} fast={srv.net.fast} compile={bool(cfg.actor_compile)} cudagraph={bool(cfg.actor_cudagraph)}）")
         ready_conn.send(("ok", sock_path))
         ready_conn.close()
@@ -427,7 +582,7 @@ def run_actor_infer_server(server_idx: int, device_str: str, cfg, weights_path: 
                 os.unlink(sock_path)
 
 
-def start_servers(cfg, ctx, weights_path, stop_event, timeout: float = 600.0) -> tuple[list, list[str]]:
+def start_servers(cfg, ctx, weights_path, stop_event, timeout: float = 600.0, reader_threads: int | None = None) -> tuple[list, list[str]]:
     """按 actor_device 开推理进程（spawn），等它们都在监听。返回 (进程表, 套接字路径表)；采集进程 rank 用第 rank % 个数 个套接字。
     套接字放在权重文件旁边：<权重文件名去后缀>_ais<i>.sock（/dev/shm 下，学习进程退出时按这个名字清理）。"""
     if (why := unsupported_reason(cfg)) is not None:
@@ -440,7 +595,7 @@ def start_servers(cfg, ctx, weights_path, stop_event, timeout: float = 600.0) ->
         for i, dev in enumerate(devs):
             path = f"{base}_ais{i}.sock"
             rx, tx = ctx.Pipe(duplex=False)
-            p = ctx.Process(target=run_actor_infer_server, args=(i, dev, cfg, wp, path, tx, stop_event), daemon=True,
+            p = ctx.Process(target=run_actor_infer_server, args=(i, dev, cfg, wp, path, tx, stop_event, reader_threads), daemon=True,
                             name=f"actor-infer-{i}")
             p.start()
             tx.close()

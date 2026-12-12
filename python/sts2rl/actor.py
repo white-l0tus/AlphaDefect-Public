@@ -208,7 +208,39 @@ def ancient_rows(obs, modes, vocab: list[str]) -> np.ndarray:
 
 _weights_mtime: dict[str, int] = {}
 _DEDUP_MODE = ["off"]   # 这个采集进程采样动作时用的去重模式（dd，采集进程开头设置）：随轨迹送出（dedup_mode），学习端据此跳过 rep_actions 的重算
+_PROF: list = [None]    # 这个采集进程的分段计时（config.actor_profile，ActorProf）：_finish、send_segment 取走随轨迹送出；关时为 None，轨迹不多任何键
 _cur_version = [-1]     # 这个采集进程当前用的权重版本：随轨迹送出（v_send），学习端把落后版本数拆成“采集时已落后”和“排队等待”两段（决策记录 196）
+
+
+class ActorProf:
+    """采集主循环的分段计时（config.actor_profile，只统计）。lap(k) 把上一个记号到现在的时间记到第 k 段（None：不记进任何一段），
+    take() 先把当前这段记到 t_post（轨迹只在逐行处理里送出），再交出自上次 take 以来的各段与墙钟秒数并清零：各条轨迹的 prof 直接相加不会重复计。
+    t_env 等引擎（recv_ready），t_feat 组帧（from_obs；本地推理时另含 collate_ragged 与搬到设备），t_infer 前向（本地 infer_phi，或 client.infer
+    的编码、排队、往返），t_post 抽样、逐行处理与送队列（含队列满时的阻塞；阻塞发生在取走之后，记到下一条）。每秒一次的查权重等只进 t_wall。"""
+    STAGES = ("t_env", "t_feat", "t_infer", "t_post")
+    __slots__ = ("acc", "mark", "t0")
+
+    def __init__(self):
+        self.acc = dict.fromkeys(self.STAGES, 0.0)
+        self.mark = self.t0 = time.perf_counter()
+
+    def lap(self, stage: str | None) -> None:
+        now = time.perf_counter()
+        if stage is not None:
+            self.acc[stage] += now - self.mark
+        self.mark = now
+
+    def take(self) -> dict:
+        self.lap("t_post")
+        out = {**self.acc, "t_wall": self.mark - self.t0}
+        self.acc = dict.fromkeys(self.STAGES, 0.0)
+        self.t0 = self.mark
+        return out
+
+
+def _prof_key() -> dict:
+    """轨迹里的 "prof" 键；actor_profile 关时为空字典（键集合与原来相同）。"""
+    return {"prof": _PROF[0].take()} if _PROF[0] is not None else {}
 
 
 def infer_autocast(cfg, device: torch.device):
@@ -738,18 +770,32 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
             env.send(i, {"op": "restore", "slot": cfg.luck_cv_slot, "first": st["a"]})
 
     last_check = last_labels = time.time()
+    _PROF[0] = None
     try:
         for i in range(n):
             start(i)
+        prof = _PROF[0] = ActorProf() if cfg.actor_profile else None
         while not stop_event.is_set():
-            for i, o in env.recv_ready(timeout=0.5):
+            if prof is not None:
+                prof.lap(None)      # 上一轮末尾的每秒检查（查权重等）不记进任何一段
+            ready = env.recv_ready(timeout=0.5)
+            if prof is not None:
+                prof.lap("t_env")
+            for i, o in ready:
                 reply(i, o)
             # 凑批：所有在途的引擎都回来，或等满 infer_wait_ms
             if ready_obs and env.pending:
                 deadline = time.time() + cfg.infer_wait_ms / 1000
                 while env.pending and time.time() < deadline:
-                    for i, o in env.recv_ready(timeout=max(0.0, deadline - time.time())):
+                    if prof is not None:
+                        prof.lap("t_post")
+                    ready = env.recv_ready(timeout=max(0.0, deadline - time.time()))
+                    if prof is not None:
+                        prof.lap("t_env")
+                    for i, o in ready:
                         reply(i, o)
+            if prof is not None:
+                prof.lap("t_post")
             if ready_obs:
                 ids = list(ready_obs.keys())
                 obs = [ready_obs[i] for i in ids]
@@ -763,6 +809,8 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
                 cvm = np.array([e[0].mode for e in cv_ready for _ in e[2]], dtype=modes.dtype)
                 r_all = Ragged.from_obs(obs + views + cvo, np.concatenate([modes, np.full(len(views), MODE_RUN), cvm]))
                 if client is not None:
+                    if prof is not None:
+                        prof.lap("t_feat")
                     # 共用推理进程：组批、前向都在那边（同一个 collate_ragged + infer_phi），回复带这一批实际用的权重版本
                     try:
                         lg_np, vl_np, z_np, sv = client.infer(r_all)
@@ -770,6 +818,8 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
                         if stop_event.is_set():     # 学习进程收尾时推理进程先退了
                             break
                         raise
+                    if prof is not None:
+                        prof.lap("t_infer")
                     logits, values, z = torch.from_numpy(lg_np), torch.from_numpy(vl_np), torch.from_numpy(z_np)
                     if sv != version:
                         version = sv; _cur_version[0] = sv
@@ -787,7 +837,13 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
                                       for k, v in upk.items()})
                 with torch.no_grad():
                     if client is None:
+                        if prof is not None:
+                            prof.lap("t_feat")
                         logits, values, z = infer_phi(net, batch, cfg, device)     # actor_bf16：前向 bf16，输出转回 fp32
+                        if prof is not None:
+                            if device.type == "cuda":       # 显卡前向是异步的：计时时等它做完，免得算到后面取回结果的 t_post 里
+                                torch.cuda.synchronize(device)
+                            prof.lap("t_infer")
                     values_cv = values[len(ids) + len(views):].float().cpu().numpy() if cvo else None
                     logits, values = logits[:len(ids)], values[:len(ids)]
                     if combat_temp != 1.0:
@@ -1059,6 +1115,8 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
                     else:
                         env.send_step(i, a)
                 ready_obs.clear()
+                if prof is not None:
+                    prof.lap("t_post")
             if time.time() - last_check > 1.0:
                 last_check = time.time()
                 if last_check - last_labels > 30:
@@ -1168,7 +1226,7 @@ def _steps(t: Trajectory, boot: float, after=None) -> dict:
 def send_segment(t: Trajectory, boot: float, out_queue, rank: int, after=None) -> None:
     """整局中途送出一段（run_segment_steps）：只有逐步数据，不计入对局统计；结局和整局统计随最后一段送。after 为这一段之后的选路线帧。"""
     _put(out_queue, ("traj", rank, {**_steps(t, boot, after), "segment": True, "version": t.version,
-                                    **({"start_act": t.start_act, "hard_case": True} if t.is_hard_case else {})}))
+                                    **({"start_act": t.start_act, "hard_case": True} if t.is_hard_case else {}), **_prof_key()}))
     if t.probe:
         t.probe["segments"].append({"start": t.seg0, "end": len(t.obs), "boot": float(boot), "terminal": False})
     t.seg0 = len(t.obs)
@@ -1228,6 +1286,6 @@ def _finish(cfg, t: Trajectory, final, out_queue, rank: int) -> bool:
         "bosses": t.bosses,
         # 어려운 사례 재시작: 해당 런(또는 새 런으로 대체·불일치된 런)에만 키를 붙인다
         **({"hard_case": True} if t.is_hard_case else {}), **({"hc_fallback": True} if t.hc_fell_back else {}),
-        **({"hc_mismatch": True} if t.hc_mismatch else {}),
+        **({"hc_mismatch": True} if t.hc_mismatch else {}), **_prof_key(),
     }))
     return win

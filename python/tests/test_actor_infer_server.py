@@ -6,16 +6,21 @@
   - 线上编码逐位往返（含 Rust 战术计算扩展块）；设备表与不支持组合的报错；
   - 数值对照：推理进程 + ActorInferClient 与本地 collate_ragged + actor.infer_phi 在战斗、局外混合帧上的对数几率、价值、牌组打分；
   - 权重热换：改写权重文件后推理进程原地换权重，回复的版本加一、输出随之变；progress / shaping / combat_temp 跟着回；
-  - 8 个客户端同时发：跨请求凑批、按请求切开（各自对照本地前向）、max_rows 分块、推理进程退出与套接字清理。
+  - 8 个客户端同时发：跨请求凑批、按请求切开（各自对照本地前向）、max_rows 分块、推理进程退出与套接字清理；
+  - 异步收包（actor_infer_reader_threads）：与单线程路径逐位相同、消息发到一半断开、退出时线程与套接字清理、排队时热换权重；
+  - 采集进程分段计时（actor_profile）：关时轨迹键集合不变，开时各段合计 ≥ 90% 墙钟（要 fool-envd），组批合计进 profile["actor"]。
 真引擎 CPU 冒烟（没有引擎或 dotnet 时跳过）：python -m sts2rl.train --actor-infer-server true --actor-device cpu --actors 4，
 跑满 ≥ 2 版、nan_skipped 为 0、正常退出、不留套接字文件。
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import multiprocessing as mp
 import os
+import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -30,6 +35,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "python"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from sts2env.rust_collector import DEFAULT_BIN, RustCollector  # noqa: E402
 from sts2rl import actor  # noqa: E402
 from sts2rl import actor_infer_server as AIS  # noqa: E402
 from sts2rl.config import TrainConfig  # noqa: E402
@@ -136,6 +142,10 @@ def test_server_devices_and_config_flags():
     c = TrainConfig.from_args(["--actor-infer-server", "true", "--actor-infer-wait-ms", "0.5", "--actor-infer-max-rows", "256"])
     assert c.actor_infer_server is True and c.actor_infer_wait_ms == 0.5 and c.actor_infer_max_rows == 256
     assert TrainConfig.from_args(["--actor-infer-server", "false"]).actor_infer_server is False
+    assert d.actor_infer_reader_threads == 0 and d.actor_profile is False
+    c = TrainConfig.from_args(["--actor-infer-reader-threads", "4", "--actor-profile", "true"])
+    assert c.actor_infer_reader_threads == 4 and c.actor_profile is True
+    assert TrainConfig.from_args(["--actor-profile", "false"]).actor_profile is False
     assert AIS.unsupported_reason(d) is None
     for kw in (dict(skip_easy=True), dict(wp_shaping=0.1), dict(search_collect_rooms="Boss")):
         c = TrainConfig(**kw)
@@ -312,6 +322,294 @@ def test_concurrent_clients_microbatch_and_teardown(tmp_path):
     assert not Path(sock).exists()
 
 
+# ---------------------------------------------------------------- 异步收包（actor_infer_reader_threads）
+
+def reader_threads_alive() -> list[str]:
+    return [t.name for t in threading.enumerate() if t.name.startswith("ais-")]
+
+
+def test_reader_threads_bit_exact_with_single_thread_path(tmp_path):
+    """同一串请求，两种收包方式的回复逐位相同（对数几率、价值、牌组打分、版本），统计的批数、帧数也相同。"""
+    cfg = make_cfg(tmp_path)
+    state = make_net(**NET_KW).state_dict()
+    out, stats = {}, {}
+    for k in (0, 4):
+        wpath, sock = tmp_path / f"w{k}.pt", tmp_path / f"s{k}.sock"
+        save_weights(wpath, state, 3, combat_temp=0.9)
+        srv = ThreadServer(cfg, wpath, sock, reader_threads=k)
+        try:
+            cl = AIS.ActorInferClient(str(sock))
+            assert cl.meta() == (3, 0.25, 0.0, pytest.approx(0.9))
+            assert len(reader_threads_alive()) == (2 if k else 0)       # 监听 + 一个连接；0 时不开线程
+            res = []
+            for seed, n in ((0, 6), (1, 1), (2, 17), (3, 64), (4, 33), (0, 6)):
+                lg, vl, z, ver = cl.infer(frames(seed, n))
+                res.append((lg.copy(), vl.copy(), z.copy(), ver, cl.last_meta))
+            out[k], stats[k] = res, cl.stats()
+            line = srv.srv.stats_line()
+            assert ("收包线程" in line) == bool(k) and "装箱" in line
+            cl.close()
+        finally:
+            srv.close()
+    for a, b in zip(out[0], out[4]):
+        for x, y in zip(a[:3], b[:3]):
+            assert x.dtype == y.dtype and x.shape == y.shape and x.tobytes() == y.tobytes()
+        assert a[3:] == b[3:]
+    for k in ("batches", "rows", "reqs", "errors", "rows_hist"):
+        assert stats[0][k] == stats[4][k], k
+    assert stats[0]["t_recv_thread"] == stats[0]["t_queue_wait"] == 0.0 and stats[0]["t_pack"] > 0
+    assert stats[4]["t_recv_thread"] > 0 and stats[4]["t_queue_wait"] > 0 and 0 < stats[4]["t_pack"] <= stats[4]["t_collate"]
+
+
+def test_reader_threads_client_disconnect_mid_message(tmp_path):
+    """消息发到一半的客户端不挡别人（单线程收包会卡在它上面），断开后推理进程照常；发完就断开、内容坏了的请求同样不影响其余客户端。"""
+    cfg = make_cfg(tmp_path)
+    state = make_net(**NET_KW).state_dict()
+    wpath, sock = tmp_path / "w.pt", tmp_path / "s.sock"
+    save_weights(wpath, state, 1)
+    ref = local_net(cfg, state)
+    srv = ThreadServer(cfg, wpath, sock, reader_threads=4)
+
+    def check(cl, seed):
+        r = frames(seed, 5)
+        lg, vl, z, ver = cl.infer(r)
+        elg, evl, ez = local_infer(ref, cfg, r)
+        assert ver == 1
+        assert_close(lg, elg, 1e-4); assert_close(vl, evl, 1e-4); assert_close(z, ez, 1e-4)
+
+    def wait_clients(n):
+        deadline = time.time() + 5
+        while good[0].stats()["clients"] != n:
+            assert time.time() < deadline
+            time.sleep(0.01)
+    try:
+        good = [AIS.ActorInferClient(str(sock)) for _ in range(3)]
+        bad = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        bad.connect(str(sock))
+        wait_clients(4)
+        body = b"".join(bytes(p) if isinstance(p, bytes) else np.ascontiguousarray(p).tobytes() for p in AIS.encode_request(frames(9, 8)))
+        bad.sendall(struct.pack("<IB", len(body) + 1, AIS.T_INFER) + body[:len(body) // 2])
+        for k, cl in enumerate(good):       # 半条消息挂着时
+            check(cl, 30 + k)
+        bad.close()
+        wait_clients(3)
+        for k, cl in enumerate(good):
+            check(cl, 40 + k)
+        gone = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)        # 整条请求发完、不等回复就断开
+        gone.connect(str(sock))
+        gone.sendall(struct.pack("<IB", len(body) + 1, AIS.T_INFER) + body)
+        gone.close()
+        junk = AIS.ActorInferClient(str(sock))      # 解码失败：只有它收到错误，连接还能接着用
+        with pytest.raises(RuntimeError, match="采集推理进程出错"):
+            junk._call(AIS.T_INFER, [b"\xff" * 64])
+        check(junk, 50)
+        junk.close()
+        wait_clients(3)
+        ths = [threading.Thread(target=lambda c=c, k=k: res.append(c.infer(frames(60 + k, 4))[3])) for k, c in enumerate(good)]
+        res = []
+        [t.start() for t in ths]; [t.join(20) for t in ths]
+        assert res == [1, 1, 1]
+        s = good[0].stats()
+        assert s["errors"] == 1 and s["clients"] == 3
+        [c.close() for c in good]
+    finally:
+        srv.close()
+    assert reader_threads_alive() == []
+
+
+def test_reader_threads_stop_exits_within_2s(tmp_path):
+    """置 stop：空闲的、发到一半的、正在等回复的（还没有权重）连接都在，2 秒内主循环与全部收包线程退出，套接字文件删掉，客户端看到断开。"""
+    cfg = make_cfg(tmp_path)
+    sock = tmp_path / "s.sock"
+    srv = ThreadServer(cfg, tmp_path / "never.pt", sock, reader_threads=4)
+    idle = [AIS.ActorInferClient(str(sock)) for _ in range(5)]
+    assert idle[0].meta()[0] == -1
+    half = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    half.connect(str(sock))
+    half.sendall(struct.pack("<IB", 1 << 20, AIS.T_INFER) + b"x" * 100)
+    err = []
+
+    def waiting():
+        try:
+            idle[1].infer(frames(0, 3))
+        except (ConnectionError, OSError) as e:
+            err.append(e)
+    th = threading.Thread(target=waiting)
+    th.start()
+    deadline = time.time() + 5
+    while len(reader_threads_alive()) != 7:     # 监听 + 6 个连接
+        assert time.time() < deadline
+        time.sleep(0.01)
+    time.sleep(0.1)
+    t0 = time.perf_counter()
+    srv.stop.set()
+    srv.th.join(timeout=10)
+    took = time.perf_counter() - t0
+    assert not srv.th.is_alive() and took < 2.0, took
+    assert reader_threads_alive() == []
+    assert not sock.exists()
+    th.join(5)
+    assert len(err) == 1 and not th.is_alive()
+    [c.close() for c in idle]; half.close()
+
+
+@torch.no_grad()
+def test_reader_threads_hot_reload_while_queued(tmp_path):
+    """前向放慢让请求一直在排队，中途换两次权重：每批整批用一个版本，回复带的版本就是算它用的那份参数。"""
+    cfg = make_cfg(tmp_path)
+    states = {v: make_net(seed=v, **NET_KW).state_dict() for v in (1, 2, 3)}
+    refs = {v: local_net(cfg, st) for v, st in states.items()}
+    wpath, sock = tmp_path / "w.pt", tmp_path / "s.sock"
+    save_weights(wpath, states[1], 1)
+    srv = ThreadServer(cfg, wpath, sock, reader_threads=4, max_rows=12)       # 6 个客户端各 4 帧：每批最多 3 个请求，其余排队
+    batches, inner = [], srv.srv.forward
+
+    def slow_forward(r):
+        v = srv.srv.version
+        time.sleep(0.03)
+        out = inner(r)
+        assert srv.srv.version == v
+        batches.append((v, len(r)))
+        return out
+    srv.srv.forward = slow_forward
+    got, errs, done = [], [], threading.Event()
+
+    def work(k):
+        try:
+            cl = AIS.ActorInferClient(str(sock))
+            j = 0
+            while not done.is_set():
+                r = frames(1000 * k + j % 4, 4); j += 1
+                lg, vl, z, ver = cl.infer(r)
+                got.append((k, r, lg.copy(), vl.copy(), z.copy(), ver))
+            cl.close()
+        except Exception as e:      # noqa: BLE001
+            errs.append(repr(e))
+    try:
+        ths = [threading.Thread(target=work, args=(k,)) for k in range(6)]
+        [t.start() for t in ths]
+        for v in (2, 3):
+            time.sleep(0.5)
+            save_weights(wpath, states[v], v)
+        time.sleep(0.6)
+        done.set()
+        [t.join(20) for t in ths]
+    finally:
+        done.set()
+        srv.close()
+    assert not errs, errs
+    vs = [v for v, _ in batches]
+    assert vs == sorted(vs) and set(vs) == {1, 2, 3}
+    assert srv.srv.st["t_queue_wait"] / srv.srv.st["reqs"] > 0.005      # 确实在排队
+    assert srv.srv.st["errors"] == 0 and srv.srv.st["reloads"] == 2 and max(n for _, n in batches) <= 12
+    for v in (1, 2, 3):
+        assert sum(n for b, n in batches if b == v) == sum(len(g[1]) for g in got if g[5] == v)
+    for k in range(6):
+        mine = [g[5] for g in got if g[0] == k]
+        assert mine == sorted(mine)
+    for _, r, lg, vl, z, v in got[::3]:
+        elg, evl, ez = local_infer(refs[v], cfg, r)
+        assert_close(lg, elg, 1e-4); assert_close(vl, evl, 1e-4); assert_close(z, ez, 1e-4)
+
+
+# ---------------------------------------------------------------- 采集进程分段计时（actor_profile）
+
+RUST_BIN = Path(os.environ.get("STS2_RUST_BIN", Path(os.environ.get("STS2_BIN_DIR", DEFAULT_BIN.parent)) / "fool-envd"))
+STAGES = ("t_env", "t_feat", "t_infer", "t_post")
+# c891283（加 actor_profile 之前）的轨迹键：整局中途的段；最后一段、战斗练习另加 FINAL_KEYS
+SEGMENT_KEYS = set("""aux_m aux_win aux_hp mode macro phi ragged actions logp logp_mu forced anc det values rewards vers len boot dedup_mode
+    v_send t_send gid sig grp segment version""".split())
+FINAL_KEYS = (SEGMENT_KEYS - {"segment"}) | set("""surv_ragged shaped phi_label hp_shaped choices pot_wasted deck_shaped dmg_shaped pot_cost skip_cost
+    relic_shaped elite_fights elite_pots boss_pots ancient cards reward win stuck run_len seconds hp_delta act encounter slot room real probe deck_n
+    cert second chain chain_reached wp_shaped pg_shaped bv_shaped wp floor final_act start_act death bosses""".split())
+
+
+class _StopQueue:
+    """采集队列的替身：收满 n 条就置 stop。"""
+
+    def __init__(self, n: int, stop):
+        self.items, self.n, self.stop = [], n, stop
+
+    def put(self, item, block=True, timeout=None):
+        self.items.append(item)
+        if len(self.items) >= self.n:
+            self.stop.set()
+
+
+def _run_actor_loop(tmp_path: Path, n_items: int, infer_sock: str | None = None, **kw) -> tuple[list, float]:
+    """本进程里用真引擎（fool-envd）跑 _actor_loop，收满 n_items 条就停；返回 (条目, 秒数)。"""
+    cfg = TrainConfig(run_dir=str(tmp_path), env_backend="rust", rust_bin=str(RUST_BIN), character="FOOL", actors=1, envs_per_actor=8,
+                      run_fraction=0.5, run_segment_steps=8, boss_fraction=1.0, solver_share=0.0, route_summary=True, eval_runs=0,
+                      actor_threads=1, actor_device="cpu", actor_nice=0, action_dedup=True, action_dedup_scope="all", **kw)
+    cfg.model = dataclasses.replace(make_net(**{**NET_KW, "obs_v29": False, "future_head": False}).cfg)
+    wpath = tmp_path / "w.pt"
+    if not wpath.exists():
+        torch.manual_seed(0)
+        save_weights(wpath, PolicyValueNet(cfg.model).state_dict(), 1)
+    stop = threading.Event()
+    q = _StopQueue(n_items, stop)
+    old = actor._STOP, actor._FH_LABELS[0], actor._CO_LABELS[0], actor._DEDUP_MODE[0]
+    actor._STOP = stop
+    t0 = time.perf_counter()
+    try:
+        if infer_sock is not None:
+            infer_sock(cfg, wpath)
+        with contextlib.closing(RustCollector(cfg, subprocess.DEVNULL)) as env:
+            actor._actor_loop(0, cfg, str(wpath), q, stop, env, infer_sock=None if infer_sock is None else str(tmp_path / "s.sock"))
+    finally:
+        actor._STOP, actor._FH_LABELS[0], actor._CO_LABELS[0], actor._DEDUP_MODE[0] = old
+        actor._PROF[0] = None
+        actor._weights_mtime.pop(str(wpath), None)
+    assert all(it[0] == "traj" for it in q.items)
+    return [it[2] for it in q.items], time.perf_counter() - t0
+
+
+@pytest.mark.skipif(not RUST_BIN.is_file(), reason="没有 fool-envd")
+@pytest.mark.parametrize("server", [False, True], ids=["local", "infer_server"])
+def test_actor_profile_keys_and_stage_coverage(tmp_path, server):
+    """actor_profile 关：轨迹键集合与加这个功能之前完全相同；开：只多一个 prof，各段合计 ≥ 90% 墙钟，各条的墙钟相加不超过总时间。"""
+    srvs = []
+
+    def start_srv(cfg, wpath):
+        srvs.append(ThreadServer(cfg, wpath, tmp_path / "s.sock", reader_threads=4))
+    sock = start_srv if server else None
+    try:
+        off, _ = _run_actor_loop(tmp_path, 40, sock)
+        [s.close() for s in srvs]; srvs.clear()
+        on, secs = _run_actor_loop(tmp_path, 40, sock, actor_profile=True)
+    finally:
+        [s.close() for s in srvs]
+    for items, extra in ((off, set()), (on, {"prof"})):
+        assert {bool(t.get("segment")) for t in items} == {True, False}
+        for t in items:
+            assert set(t) == (SEGMENT_KEYS if t.get("segment") else FINAL_KEYS) | extra, set(t) ^ ((SEGMENT_KEYS if t.get("segment") else FINAL_KEYS) | extra)
+    tot = {k: sum(t["prof"][k] for t in on) for k in STAGES + ("t_wall",)}
+    assert all(set(t["prof"]) == set(STAGES) | {"t_wall"} and min(t["prof"].values()) >= 0 for t in on)
+    assert all(tot[k] > 0 for k in STAGES)
+    assert 0.90 * tot["t_wall"] <= sum(tot[k] for k in STAGES) <= tot["t_wall"] * (1 + 1e-6), tot
+    assert tot["t_wall"] <= secs        # 送出后清零：相加不重复计
+
+
+def test_prep_aggregates_actor_prof():
+    """collect_and_prep 取走 prof、按段合计进 profile["actor"]；没有 prof 时 profile 的键与原来相同，组出来的批逐位相同。"""
+    from test_async_prep import ListSource, PREP_KW, make_cfg as prep_cfg, make_items, same_batch
+    from sts2rl import train as T
+    plain, marked = make_items(seed=5), make_items(seed=5)
+    prof = {"t_env": 1.0, "t_feat": 2.0, "t_infer": 3.0, "t_post": 4.0, "t_wall": 11.0}
+    for it in marked[::2]:
+        it[2]["prof"] = dict(prof)
+    out = []
+    for items in (plain, marked):
+        src, profile = ListSource(items), {}
+        out.append((T.collect_and_prep(T.PrepState(), src, 10, prep_cfg(), profile=profile, **PREP_KW), profile, len(items) - len(src.q)))
+    (A, pa, na), (B, pb, nb) = out
+    same_batch(A, B)
+    assert na == nb and "actor" not in pa and set(pb) - set(pa) == {"actor"}
+    n = (nb + 1) // 2
+    assert pb["actor"] == {"n": n, **{k: v * n for k, v in prof.items()}}
+    assert not any("prof" in it[2] for it in marked[:nb]) and not any("prof" in t for t in B.trajs)
+
+
 def test_server_process_reports_startup_error(tmp_path):
     """建网失败（模型配置坏）时 start_servers 报出推理进程的堆栈，不挂住。"""
     cfg = make_cfg(tmp_path, actor_device="cpu", actors=1)
@@ -329,7 +627,8 @@ needs_engine = pytest.mark.skipif(not (ENGINE_DLL.exists() and (DOTNET_HOME / "d
 
 
 @needs_engine
-def test_train_smoke_with_actor_infer_server(tmp_path):
+@pytest.mark.parametrize("extra", [[], ["--actor-infer-reader-threads", "4", "--actor-profile", "true"]], ids=["default", "readers_prof"])
+def test_train_smoke_with_actor_infer_server(tmp_path, extra):
     home = tmp_path / "home"; home.mkdir()
     (home / ".dotnet").symlink_to(DOTNET_HOME)
     env = dict(os.environ, HOME=str(home), PYTHONPATH=str(ROOT / "python"), OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
@@ -337,7 +636,7 @@ def test_train_smoke_with_actor_infer_server(tmp_path):
     run_dir = tmp_path / "run"
     args = ["--actor-infer-server", "true", "--actor-device", "cpu", "--actors", "4", "--envs-per-actor", "2",
             "--batch-steps", "256", "--minibatch", "128", "--epochs", "1", "--eval-runs", "0", "--save-every", "1000",
-            "--async-prep-proc", "false", "--run-dir", str(run_dir), "--total-steps", str(256 * 3)]
+            "--async-prep-proc", "true" if extra else "false", "--run-dir", str(run_dir), "--total-steps", str(256 * 3), *extra]
     p = subprocess.Popen([sys.executable, "-m", "sts2rl.train", *args], cwd=ROOT / "python", env=env,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
@@ -354,5 +653,12 @@ def test_train_smoke_with_actor_infer_server(tmp_path):
     assert "Traceback" not in out, tail
     exit_line = [l for l in out.splitlines() if "[推理进程 0] 退出" in l]
     assert exit_line, tail
+    assert ("收包线程 每连接一个" in out) == bool(extra) and ("收包线程" in exit_line[0]) == bool(extra), tail
+    if extra:       # 分段计时进了 log.jsonl["prep_profile"]["actor"]
+        for r in recs:
+            a = r["prep_profile"]["actor"]
+            assert a["n"] > 0 and 0.9 * a["t_wall"] <= sum(a[k] for k in STAGES) <= a["t_wall"] + 1e-3, a
+    else:
+        assert all("prep_profile" not in r for r in recs)
     assert list(Path("/dev/shm").glob(f"sts2rl_{p.pid}_ais*.sock")) == []
     assert not list(Path("/dev/shm").glob(f"sts2rl_{p.pid}.pt"))

@@ -624,6 +624,13 @@ class TrainConfig:
     actor_infer_server: bool = False
     actor_infer_wait_ms: float = 1.5
     actor_infer_max_rows: int = 1024
+    # 推理进程的异步收包：0（默认）为原来的单线程 selectors 主循环；> 0 时每个连接一个守护线程收包、解码（只看是否大于 0，不限制线程数），
+    # 主线程只管凑批、前向与全部回复。凑批规则不变，只是请求的到达时刻从“主线程读到”改为“收包线程解码完”
+    # 微基准（python/tools/perf/actor_infer_bench.py，8 核 CPU、前向换成等待）里并不更快：客户端卡发送的时间少了，但组批占着 GIL，吞吐低 1–7%；换机器先测再开
+    actor_infer_reader_threads: int = 0
+    # 采集进程分段计时（只统计）：打开时每条轨迹带 "prof"（t_env、t_feat、t_infer、t_post、t_wall 秒），组批进程合计后记进
+    # log.jsonl["prep_profile"]["actor"]（要开 async_prep_proc 才记）。关时轨迹的键与原来完全相同
+    actor_profile: bool = False
     pub_val_hl_coef: float = 0.1
     # 어려운 사례 재시작(sts2rl/hard_case.py): 전체 런 reset 중 이 비율을 은행(tools/hard_case_scout.py 산출)의 패배 런 중간 지도 결정에서 다시 시작한다.
     # 상한 0.5(전체 런의 절반 이상은 항상 새 시드). 0이면 요청·큐 항목·난수 소비가 이전과 같다. rust 백엔드 전용
@@ -661,7 +668,7 @@ class TrainConfig:
         for f in dataclasses.fields(TrainConfig):
             if f.name == "model":
                 continue
-            arg_type = int if f.name in ("lr_decay_until", "combat_temp_from") else _parse_bool if f.name in ("action_dedup", "async_prep", "async_prep_proc", "actor_bf16", "actor_compile", "actor_cudagraph", "actor_fast", "actor_infer_server", "learner_compile", "stage0_telemetry") else type(getattr(cfg, f.name))
+            arg_type = int if f.name in ("lr_decay_until", "combat_temp_from") else _parse_bool if f.name in ("action_dedup", "async_prep", "async_prep_proc", "actor_bf16", "actor_compile", "actor_cudagraph", "actor_fast", "actor_infer_server", "actor_profile", "learner_compile", "stage0_telemetry") else type(getattr(cfg, f.name))
             p.add_argument("--" + f.name.replace("_", "-"), type=arg_type, default=None)
         for f in dataclasses.fields(ModelConfig):
             arg_type = (_parse_bool if f.name in ("public_value_head", "pub_val_stop_grad", "public_value_hl") or isinstance(getattr(cfg.model, f.name), bool)

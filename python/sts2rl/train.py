@@ -331,7 +331,9 @@ def start_runtime(cfg, run_dir: Path, weights_path: Path, version: int, dd: str,
     infer_procs, infer_socks = [], []
     if cfg.actor_infer_server and cfg.actors > 0:
         from .actor_infer_server import start_servers
-        infer_procs, infer_socks = start_servers(cfg, ctx, weights_path, stop)
+        infer_procs, infer_socks = start_servers(cfg, ctx, weights_path, stop, reader_threads=cfg.actor_infer_reader_threads)
+    if cfg.actor_profile and not cfg.async_prep_proc:
+        print("actor_profile：分段计时只在 async_prep_proc 打开时记进 log.jsonl（prep_profile.actor），现在没开，不会记录", flush=True)
     actors = [ctx.Process(target=run_actor, args=(r, cfg, str(weights_path), out_q, stop) + ((infer_socks[r % len(infer_socks)],) if infer_socks else ()),
                           daemon=True) for r in range(cfg.actors)]
     if cfg.eval_runs > 0 and cfg.eval_envs > 0:
