@@ -22,6 +22,8 @@ if torch.version.cuda:
         raise RuntimeError("torch CUDA 런타임 경로를 찾을 수 없습니다")
     from torch.utils.cpp_extension import CUDA_HOME
     dirs = list((root.parent / "nvidia").glob("*/include"))
+    if (root.parent / "triton" / "backends" / "nvidia" / "include").is_dir():
+        dirs.append(root.parent / "triton" / "backends" / "nvidia" / "include")
     if CUDA_HOME:
         dirs.append(Path(CUDA_HOME) / "include")
     for path in dirs:
