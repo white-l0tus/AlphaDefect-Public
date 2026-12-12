@@ -7756,6 +7756,11 @@
      "0"
     ],
     [
+     "actor_infer_pipeline",
+     "int",
+     "0"
+    ],
+    [
      "actor_profile",
      "bool",
      "False"
@@ -8093,26 +8098,26 @@
    ]
   },
   "TrainConfig.to_dict": {
-   "sha256": "45fa70b04730a25445925f7822e84aeae969ed95c0964d4c2853fef59c2b8a1d",
-   "bytes": 8342
+   "sha256": "8060beb9452811d6855c1385060a601599ef5bc42102583faaa53aa55e6dab89",
+   "bytes": 8369
   },
   "TrainConfig.from_args([]).to_dict": {
-   "sha256": "45fa70b04730a25445925f7822e84aeae969ed95c0964d4c2853fef59c2b8a1d",
+   "sha256": "8060beb9452811d6855c1385060a601599ef5bc42102583faaa53aa55e6dab89",
    "same_as_default": true
   },
   "TrainConfig.from_args(sample).to_dict": {
-   "sha256": "ced2045f11cad56ca2692fd95238ed96090d443d0400db7dcd1b4868c1ee8289"
+   "sha256": "c2b2999af8550e0fe2b0bc31268cd0f6c5fd973eb7bcf919574d8db084de0307"
   },
   "ModelConfig.asdict": {
    "sha256": "8171029635adb35e2508a261538c0fe0908f7940c03ff21fd7b690f36bd7adf1"
   },
   "TrainConfig.from_args(run10_v4a).to_dict": {
-   "sha256": "f98636129ea2ae0a0dfe96caac84749e08d785c615179317aa41758ab3ee3408",
-   "bytes": 9706,
+   "sha256": "4b8e9b7460b403dd544ede17c7ede282a973bef4f9a48859ad92a15217ea48c6",
+   "bytes": 9735,
    "top_keys_in_field_order": true
   },
   "counts": {
-   "TrainConfig": 321,
+   "TrainConfig": 322,
    "ModelConfig": 52
   }
  },
