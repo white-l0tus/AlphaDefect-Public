@@ -50,8 +50,8 @@
    "PolicyValueNet.__init__": {
     "qualname": "PolicyValueNet.__init__",
     "module": "sts2rl.model",
-    "code": "4321c275f9121434dcdb7a29fba88b29066002d803692c5ebedd61d1471e4dd8",
-    "ast": "ead2c1d0c8ec5477d7df3b0bd7a0fbed79e757d6ef4df63a376487405a7800ab",
+    "code": "273875d12f487298fe23d20b1ca866fdd467730b0186cd32964191ba35b5a200",
+    "ast": "6b62f1c243cd96cc8374bdcddac0d35e06216b12bda478907e919da96fd069f3",
     "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
     "globals": {
      "CandAttnBlock": "class:CandAttnBlock",
@@ -79,6 +79,7 @@
      "XRead": "class:XRead",
      "_dc": "module:sts2rl.domain_calc",
      "_features": "module:sts2rl.features",
+     "_risk_head": "func:_risk_head:16e4f466294de5d3",
      "_tc": "module:sts2rl.tactical_calc",
      "abs": "builtin:builtins.abs",
      "bool": "class:builtins.bool",
@@ -92,6 +93,7 @@
      "nn": "module:torch.nn",
      "np": "module:numpy",
      "range": "class:builtins.range",
+     "reset_hazard": "func:reset_hazard:e0c0f8bafda8e781",
      "set": "class:builtins.set",
      "super": "class:builtins.super",
      "torch": "module:torch",
@@ -510,9 +512,9 @@
    "PolicyValueNet.forward_all": {
     "qualname": "PolicyValueNet.forward_all",
     "module": "sts2rl.model",
-    "code": "53f3e9d86642ec74f74e78a0a2d77c2c0e4028fa0c0f4552aa3383c0ab09f98f",
-    "ast": "233160c76fae565b0fbe80df7cd13df8fd4854313bbc620306785efa50b68d2e",
-    "defaults": "650701927e6bd1d75fc3d48e0f67b6c81c129d39722fd0366c0b303e6dcfde0f",
+    "code": "cb1212c6a2e6b70cc4247389154fbc7134c5b30a910b0d6c5cc493e1b80e1f6f",
+    "ast": "b6f4dec632964515ce77507212d1cf45add064e85203fbafdc7008d76e32b0ce",
+    "defaults": "745e459bd8f55da9f3f6895e1dbb8ff7b93e6944c78b31bb3ef2c7e01359396d",
     "globals": {
      "F": "module:torch.nn.functional",
      "FUT_CODES": "val:int:8e9a85ddb3acd334",
@@ -540,8 +542,8 @@
    "PolicyValueNet.forward_phi": {
     "qualname": "PolicyValueNet.forward_phi",
     "module": "sts2rl.model",
-    "code": "130790e3600a0760e2bd4677114e1eb6d3b1c99c07b5f03666fbb83ce2316c4b",
-    "ast": "ce6e086eeec6846c2a183c24663f11ee3fbdb664635a349d29c62b4c30465354",
+    "code": "20c63e24c3fd50d2bd28a4977cbfa527e838407cd78ec372bc47b265fcce1e92",
+    "ast": "3d6db178cc3efa3a2979d46b29a3f351d51513d1e9755ee003d6771d5fbd2d20",
     "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
     "globals": {}
    },
@@ -3261,6 +3263,8 @@
     "shared_id_emb": true,
     "survival_head": true,
     "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false,
     "vocab_size": 4096,
     "d": 256,
     "layers": 8,
@@ -4059,7 +4063,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "default": {
@@ -4845,7 +4851,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:content_upgrade": {
@@ -4889,7 +4897,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:obs_v16": {
@@ -4933,7 +4943,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:obs_v17": {
@@ -4977,7 +4989,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:obs_v18": {
@@ -5021,7 +5035,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:obs_v19": {
@@ -5065,7 +5081,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:obs_v26": {
@@ -5109,7 +5127,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:obs_v27": {
@@ -5153,7 +5173,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:future_content": {
@@ -5197,7 +5219,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:value_hl": {
@@ -5241,7 +5265,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:hl_detach": {
@@ -5285,7 +5311,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:combat_aux": {
@@ -5329,7 +5357,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:macro_attend": {
@@ -5373,7 +5403,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:oracle": {
@@ -5417,7 +5449,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:future_head": {
@@ -5461,7 +5495,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:recycle": {
@@ -5505,7 +5541,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:obs_v29": {
@@ -5549,7 +5587,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:fh_detach": {
@@ -5593,7 +5633,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:cand_attn": {
@@ -5637,7 +5679,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:cand_attn_cross": {
@@ -5681,7 +5725,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:unified_cand": {
@@ -5725,7 +5771,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:cand_edge_bias": {
@@ -5769,7 +5817,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:cand_zero_sum": {
@@ -5813,7 +5863,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:public_value_head": {
@@ -5857,7 +5909,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:pub_val_stop_grad": {
@@ -5901,7 +5955,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:public_value_hl": {
@@ -5945,7 +6001,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:xmem_attn": {
@@ -5990,6 +6048,8 @@
     "shared_id_emb": false,
     "survival_head": false,
     "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false,
     "xmem_layers": [
      1
     ]
@@ -6036,7 +6096,9 @@
     "typed_stem": true,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:shared_id_emb": {
@@ -6080,7 +6142,9 @@
     "typed_stem": false,
     "shared_id_emb": true,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:survival_head": {
@@ -6124,7 +6188,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": true,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   },
   "on:domain_calc": {
@@ -6168,7 +6234,101 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": true
+    "domain_calc": true,
+    "combat_aux_v5": false,
+    "cand_room_head": false
+   }
+  },
+  "on:combat_aux_v5": {
+   "params": "c83a3d7f1a2fd20f45f08297eec931a4a4d5c2b51130f5e91d21fff47916cee9",
+   "buffers": "60bcc50ac924a8a7cd12424ec4d3a33523d11d7d8515f7c19c14ddae13e63057",
+   "state_keys_digest": "3a2806f0dce33f83fef026cb9989f353df63f86fca713f8a78e832d294fe308a",
+   "n_state": 99,
+   "init_digest": "21780076df2da1056a6ae0e7e15ea4d7ab5389638624c0407e63a9c5f05ec93a",
+   "param_order_digest": "3a2806f0dce33f83fef026cb9989f353df63f86fca713f8a78e832d294fe308a",
+   "co_heads_init_digest": "5f0da51c6801897665be339ee10c6b37b68a3560efb58feaf5c7700e8b51625c",
+   "n_params": 99,
+   "n_buffers": 1,
+   "overrides": {
+    "content_enchant": false,
+    "content_upgrade": false,
+    "obs_v16": false,
+    "obs_v17": false,
+    "obs_v18": false,
+    "obs_v19": false,
+    "obs_v26": false,
+    "obs_v27": false,
+    "future_content": false,
+    "value_hl": false,
+    "hl_detach": false,
+    "combat_aux": false,
+    "macro_attend": false,
+    "oracle": false,
+    "future_head": false,
+    "recycle": false,
+    "obs_v29": false,
+    "fh_detach": false,
+    "cand_attn": false,
+    "cand_attn_cross": false,
+    "unified_cand": false,
+    "cand_edge_bias": false,
+    "cand_zero_sum": false,
+    "public_value_head": false,
+    "pub_val_stop_grad": false,
+    "public_value_hl": false,
+    "xmem_attn": false,
+    "typed_stem": false,
+    "shared_id_emb": false,
+    "survival_head": false,
+    "domain_calc": false,
+    "combat_aux_v5": true,
+    "cand_room_head": false
+   }
+  },
+  "on:cand_room_head": {
+   "params": "be5c3d8acf771e754976e4c3e6b77023d56cf12b2d311fed03b7eb65de45772b",
+   "buffers": "60bcc50ac924a8a7cd12424ec4d3a33523d11d7d8515f7c19c14ddae13e63057",
+   "state_keys_digest": "d47e7313f43fcbb569a34b77c7ddf66f72710619be130a3fc56e8545f115f214",
+   "n_state": 99,
+   "init_digest": "39e9b96fcd103e72230addd2f2446a292289b2e233cbef3e336f74a04bf9fd6b",
+   "param_order_digest": "d47e7313f43fcbb569a34b77c7ddf66f72710619be130a3fc56e8545f115f214",
+   "co_heads_init_digest": "5f0da51c6801897665be339ee10c6b37b68a3560efb58feaf5c7700e8b51625c",
+   "n_params": 99,
+   "n_buffers": 1,
+   "overrides": {
+    "content_enchant": false,
+    "content_upgrade": false,
+    "obs_v16": false,
+    "obs_v17": false,
+    "obs_v18": false,
+    "obs_v19": false,
+    "obs_v26": false,
+    "obs_v27": false,
+    "future_content": false,
+    "value_hl": false,
+    "hl_detach": false,
+    "combat_aux": false,
+    "macro_attend": false,
+    "oracle": false,
+    "future_head": false,
+    "recycle": false,
+    "obs_v29": false,
+    "fh_detach": false,
+    "cand_attn": false,
+    "cand_attn_cross": false,
+    "unified_cand": false,
+    "cand_edge_bias": false,
+    "cand_zero_sum": false,
+    "public_value_head": false,
+    "pub_val_stop_grad": false,
+    "public_value_hl": false,
+    "xmem_attn": false,
+    "typed_stem": false,
+    "shared_id_emb": false,
+    "survival_head": false,
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": true
    }
   },
   "group:pub_hl": {
@@ -6212,7 +6372,9 @@
     "typed_stem": false,
     "shared_id_emb": false,
     "survival_head": false,
-    "domain_calc": false
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false
    }
   }
  },
@@ -7723,7 +7885,7 @@
     [
      "model",
      "ModelConfig",
-     "factory:ModelConfig:b5d9174349cbad85"
+     "factory:ModelConfig:6e925c9d6ca4b2d2"
     ],
     [
      "actor_compile",
@@ -7834,6 +7996,16 @@
      "acting_weights",
      "str",
      "'y'"
+    ],
+    [
+     "combat_aux_v5_coef",
+     "float",
+     "0.05"
+    ],
+    [
+     "cand_room_coef",
+     "float",
+     "0.1"
     ]
    ]
   },
@@ -8099,6 +8271,21 @@
      "tactical_calc",
      "int",
      "0"
+    ],
+    [
+     "survival_mode",
+     "str",
+     "'softmax'"
+    ],
+    [
+     "combat_aux_v5",
+     "bool",
+     "False"
+    ],
+    [
+     "cand_room_head",
+     "bool",
+     "False"
     ]
    ]
   },
@@ -8114,16 +8301,16 @@
    "sha256": "a9b36c68d5fc8d1c8503bf0df9f669bae54b7e25500529504ec7d7ef2647b96a"
   },
   "ModelConfig.asdict": {
-   "sha256": "8171029635adb35e2508a261538c0fe0908f7940c03ff21fd7b690f36bd7adf1"
+   "sha256": "6423f9c7c7688a1e2d15881d67ac78d5299e8d0ddf9c21175bcd5c92c10a2b87"
   },
   "TrainConfig.from_args(run10_v4a).to_dict": {
    "sha256": "50589cf729b5c60380b88da4f214559b6517499160c7d09a3aa64ace6bb95920",
    "bytes": 9764,
-   "top_keys_in_field_order": true
+   "top_keys_in_field_order": false
   },
   "counts": {
-   "TrainConfig": 323,
-   "ModelConfig": 52
+   "TrainConfig": 325,
+   "ModelConfig": 55
   }
  },
  "F0-d": {
@@ -8209,7 +8396,7 @@
     "chosen_cand_rows": "func:chosen_cand_rows:fc02d94ab043fb48",
     "clip_groups_": "func:clip_groups_:bed3e324df484fb9",
     "collate_ragged": "func:collate_ragged:883047a86b66a328",
-    "collect_and_prep": "func:collect_and_prep:1da033e50c1dcf49",
+    "collect_and_prep": "func:collect_and_prep:8b60663d90a0feef",
     "contextlib": "module:contextlib",
     "cpu_thread_budget": "func:cpu_thread_budget:3f88f5be5b13b8e9",
     "cur_key": "func:cur_key:8bf9ec6dfbafe5fe",
@@ -8238,11 +8425,11 @@
     "hl_target": "func:hl_target:eb1fb271df303035",
     "intake_stats": "func:intake_stats:f283683f7413d2ce",
     "json": "module:json",
-    "load_resume_weights": "func:load_resume_weights:afd49ca86e239429",
+    "load_resume_weights": "func:load_resume_weights:a864728136cf920a",
     "load_state": "func:load_state:a4e04de6764e3e6a",
-    "macro_defer": "func:macro_defer:518dd1dc26c17830",
+    "macro_defer": "func:macro_defer:ad4405a94df5fcee",
     "macro_diag": "func:macro_diag:d8463ff86a5e50fd",
-    "main": "func:main:f9ac1cb9aab93c9b",
+    "main": "func:main:e15747345d2d7deb",
     "merge_counts": "func:merge_counts:bcc390f140f7195e",
     "minibatches": "func:minibatches:b3cacfa62f42c438",
     "mp": "module:multiprocessing",
@@ -8273,9 +8460,9 @@
     "slim_summary": "func:slim_summary:fc22058875b1a352",
     "slim_traj": "func:slim_traj:06c5d446b60a2c44",
     "start_sampler": "func:start_sampler:c8d5b68c81d0ece4",
-    "surv_update": "func:surv_update:936c326d570ca4fe",
+    "surv_update": "func:surv_update:54f40566ca661b29",
     "survival_label": "func:survival_label:7dbc5204fffd0203",
-    "switch_groups_of": "func:switch_groups_of:7b682c93b48ad983",
+    "switch_groups_of": "func:switch_groups_of:c378b2b12238d449",
     "sys": "module:sys",
     "teacher_model_config": "func:teacher_model_config:d1036a3ffd469b77",
     "threading": "module:threading",
@@ -8343,7 +8530,7 @@
     "Zone": "class:Zone",
     "_CA_EAGER": "state:list",
     "_CA_EAGER_LOCK": "state:lock",
-    "_NEW_HEADS": "val:dict:66a3f51333288a6c",
+    "_NEW_HEADS": "val:dict:c3a32e56cd20cb6b",
     "_REMAP_SEEN": "state:set",
     "_VOCAB_TABLES": "val:tuple:bbb7aefe633f2c4e",
     "_ca_groups_nocross": "func:_ca_groups_nocross:912e52c857ad52cc",
@@ -8416,13 +8603,13 @@
     "_FH_LABELS": "state:list",
     "_RARE": "val:NoneType:a51ad9ee4c1a4600",
     "_STOP": "state:NoneType",
-    "_actor_loop": "func:_actor_loop:1ddc35b3d397150a",
+    "_actor_loop": "func:_actor_loop:26c6f5ca58893bb6",
     "_cur_version": "state:list",
     "_enemy_hp": "func:_enemy_hp:38ce24c1283e2104",
     "_enemy_left": "func:_enemy_left:1eb4f9079b3ae418",
-    "_finish": "func:_finish:1714fb4749a5fc26",
+    "_finish": "func:_finish:41d8ea91bd981bba",
     "_put": "func:_put:90e1a4aaf0a8be06",
-    "_steps": "func:_steps:10652844fb6aa03a",
+    "_steps": "func:_steps:94a704049824e053",
     "_weights_mtime": "state:dict",
     "_with_valid": "func:_with_valid:8e8a88090772496d",
     "ancient_offer": "func:ancient_offer:5317475c37d3dce9",
@@ -8482,7 +8669,7 @@
     "reward_event": "func:reward_event:16e30d4ec5b31fe4",
     "run_actor": "func:run_actor:5e8972b703eb2e82",
     "save_run_replay": "func:save_run_replay:170d6175f74f9cbe",
-    "send_segment": "func:send_segment:5fdfd73707e434af",
+    "send_segment": "func:send_segment:d53a6e38eba75d0e",
     "set_dedup": "func:set_dedup:54c4701d3ac2da0c",
     "settle_discards": "func:settle_discards:abe5b8a73990743e",
     "signal": "module:signal",
@@ -9021,7 +9208,7 @@
   },
   "sts2rl.train:_prep_proc_main": {
    "qualname": "_prep_proc_main",
-   "module": "sts2rl.train",
+   "module": "sts2rl.prep_worker",
    "code": "8396357cd7e104dfa4a7835c2535eac9c0995f1503e548c625ee848b320bec8e",
    "ast": "da163b0beedd97088ae957fbf5c38d5ed968575ed62f1d97ae5eafd6d49aef21",
    "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
@@ -9036,7 +9223,7 @@
     "ThreadPoolExecutor": "class:concurrent.futures.thread.ThreadPoolExecutor",
     "_BatchArena": "class:_BatchArena",
     "_shm_unlink_name": "func:_shm_unlink_name:24f1ca918f5e8b27",
-    "collect_and_prep": "func:collect_and_prep:1da033e50c1dcf49",
+    "collect_and_prep": "func:collect_and_prep:8b60663d90a0feef",
     "cpu_thread_budget": "func:cpu_thread_budget:3f88f5be5b13b8e9",
     "dict": "class:builtins.dict",
     "isinstance": "builtin:builtins.isinstance",
@@ -9192,9 +9379,9 @@
   },
   "sts2rl.train:collect_and_prep": {
    "qualname": "collect_and_prep",
-   "module": "sts2rl.train",
-   "code": "1da033e50c1dcf49943b8ee14ecfdb9d82d934030f4a8a35bfb271a6e1c99f62",
-   "ast": "418b551619bfcedd2ab1b1696824ddb470cefac39d9a93a5468fd48b313cc5a2",
+   "module": "sts2rl.prep",
+   "code": "8b60663d90a0feefb94366c78a136ac1fca96b3e5af13241090606d189ead240",
+   "ast": "607e396ed3c4851df7edd3b98896e5df114bd014b6d41415cd1c1ad361ae71c6",
    "defaults": "c80d4d0af2f94c5f85728b43e8114bccf7eb9723003d00313b59557101c38423",
    "globals": {
     "CO_POT_SLOTS": "val:int:166f829e016f2315",
@@ -9211,6 +9398,7 @@
     "Ragged": "class:Ragged",
     "RuntimeError": "class:builtins.RuntimeError",
     "_get_item": "func:_get_item:fef28888382f08c8",
+    "any": "builtin:builtins.any",
     "bool": "class:builtins.bool",
     "cur_key": "func:cur_key:8bf9ec6dfbafe5fe",
     "dedup_fix_actions": "func:dedup_fix_actions:9be71ea1b87f2766",
@@ -9224,7 +9412,8 @@
     "group_release": "func:group_release:4b1e52a4cfadf865",
     "int": "class:builtins.int",
     "len": "builtin:builtins.len",
-    "macro_defer": "func:macro_defer:518dd1dc26c17830",
+    "macro_defer": "func:macro_defer:ad4405a94df5fcee",
+    "min": "builtin:builtins.min",
     "np": "module:numpy",
     "open": "builtin:_io.open",
     "print": "builtin:builtins.print",
@@ -9456,32 +9645,38 @@
   },
   "sts2rl.train:load_resume_weights": {
    "qualname": "load_resume_weights",
-   "module": "sts2rl.train",
-   "code": "afd49ca86e239429e86ade5695706d2dd33ceb1ac7efd05363523e26460cdb8e",
-   "ast": "183e76969da0781a515e9b4f9a69520e8261f47dc01cff55a41b5c0f460924c8",
+   "module": "sts2rl.ckpt_io",
+   "code": "a864728136cf920a04b91be02fa42ecd86b26ffea033144102090dbfa3fcf5a8",
+   "ast": "6784776524d5a0b54091e40a10359f6fc9d80ccf742fd76b917b8f306c909f46",
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {
     "RuntimeError": "class:builtins.RuntimeError",
+    "any": "builtin:builtins.any",
+    "getattr": "builtin:builtins.getattr",
     "hasattr": "builtin:builtins.hasattr",
-    "load_state": "func:load_state:a4e04de6764e3e6a",
+    "hazard_transition": "func:hazard_transition:cadff48f7f8ac167",
+    "load_state": "func:load_state:b89fa3923039f0cb",
+    "print": "builtin:builtins.print",
     "set": "class:builtins.set",
-    "switch_groups_of": "func:switch_groups_of:7b682c93b48ad983"
+    "switch_groups_of": "func:switch_groups_of:c378b2b12238d449"
    }
   },
   "sts2rl.train:macro_defer": {
    "qualname": "macro_defer",
-   "module": "sts2rl.train",
-   "code": "518dd1dc26c17830654b674e0b41feebbc9afb8520132043ee4896cadc4f1892",
-   "ast": "7cf993a1bf1116dc11d7abdf8274399a91390c698e0951122ca125a4e7541753",
+   "module": "sts2rl.advantage",
+   "code": "ad4405a94df5fcee98ebed03e6c5719b6cf710b607560da84c965e39f77f271f",
+   "ast": "7060b6bc086910a202705ddea7b60b0b386b496bcc7b3a1f5878809ae50dc157",
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {
     "MODE_RUN": "val:int:e79e418e48623569",
     "Ragged": "class:Ragged",
+    "all": "builtin:builtins.all",
     "bool": "class:builtins.bool",
     "float": "class:builtins.float",
     "gae_macro": "func:gae_macro:b4e2faefb3852da0",
     "len": "builtin:builtins.len",
     "np": "module:numpy",
+    "reversed": "class:builtins.reversed",
     "survival_label": "func:survival_label:7dbc5204fffd0203",
     "time": "module:time"
    }
@@ -9508,60 +9703,47 @@
   "sts2rl.train:main": {
    "qualname": "main",
    "module": "sts2rl.train",
-   "code": "f9ac1cb9aab93c9bb9aefe8163320d1f39ca9372c8eaaab572826ebd27038a46",
-   "ast": "8aa74409f3e3189f1218e727921cf952a76bc531f627d1d05de0a59b155ccb9d",
+   "code": "e15747345d2d7deb97e1f123733160f31c48661883345f6c0951108f5d2b07f9",
+   "ast": "c486221c4bc9743e671d86b0350111261db44f3b41d90c180f1630876f6de98f",
    "defaults": "3cbaf243ebed722c9a0a3edcedd12877561820fc9b18f95eb81bcb95b6affd6d",
    "globals": {
-    "AdamScheduleFree": "class:AdamScheduleFree",
     "BrokenPipeError": "class:builtins.BrokenPipeError",
     "Catalog": "class:Catalog",
-    "CombatOutcomeHeads": "class:CombatOutcomeHeads",
-    "DECK_BINS": "val:tuple:d78ae35c9ce8bdb6",
     "DIAG_COLS": "val:tuple:82e1c2aeb1af3a88",
     "DIAG_N": "val:int:eea6dcf1843cd679",
     "DecisionKind": "class:DecisionKind",
-    "DistillBuffer": "class:DistillBuffer",
     "Exception": "class:builtins.Exception",
     "F": "module:torch.nn.functional",
-    "Feeder": "class:Feeder",
-    "LabelStats": "class:LabelStats",
     "MODE_COMBAT": "val:int:e4f60d0aa6d7f3d3",
     "MODE_RUN": "val:int:e79e418e48623569",
-    "Muon": "class:Muon",
     "OSError": "class:builtins.OSError",
     "Path": "class:pathlib.Path",
-    "PolicyValueNet": "class:PolicyValueNet",
-    "PrepPipeline": "class:PrepPipeline",
-    "PrepProcessPipeline": "class:PrepProcessPipeline",
-    "PrepState": "class:PrepState",
     "RuntimeError": "class:builtins.RuntimeError",
     "SystemExit": "class:builtins.SystemExit",
-    "TokenKind": "class:TokenKind",
-    "TrainConfig": "class:TrainConfig",
-    "VOCAB_N_LEGACY": "val:int:55577ed6328ba8cb",
-    "Zone": "class:Zone",
     "_GC2": "state:list",
     "_Releaser": "class:_Releaser",
     "_gc_mod": "module:gc",
     "_health_groups": "func:_health_groups:fe74763f2df3327c",
     "_shm_release": "func:_shm_release:420814f5da06f312",
-    "align_opt_groups": "func:align_opt_groups:18d00f2a41508f14",
     "any": "builtin:builtins.any",
+    "audit_first_version": "func:audit_first_version:30e946dc741d21c9",
+    "aux_steps": "func:aux_steps:76de5c427d02e215",
     "batch_needs": "func:batch_needs:d0b0085860834586",
     "bin": "builtin:builtins.bin",
     "bool": "class:builtins.bool",
-    "build_teacher": "func:build_teacher:4654cd2e5dc4361f",
-    "checkpoint_content_names": "func:checkpoint_content_names:7b05ec6266fda7cb",
+    "build_adam": "func:build_adam:bdd0444decd25bad",
+    "build_net": "func:build_net:63b504dff752f5b0",
+    "build_record": "func:build_record:ab8fb25ddee1ee4b",
+    "build_search_kl": "func:build_search_kl:eb048f1b97e68bd7",
+    "build_side_models": "func:build_side_models:0eb9fd0c9a21aa53",
+    "check_entry": "func:check_entry:97ab1e7596df1ce0",
     "chosen_cand_rows": "func:chosen_cand_rows:fc02d94ab043fb48",
-    "collect_and_prep": "func:collect_and_prep:1da033e50c1dcf49",
+    "confident_keep": "module:sts2rl.confident_keep",
     "contextlib": "module:contextlib",
-    "deck_bin": "func:deck_bin:bbcdbec31dd877de",
-    "dedup_mode": "func:dedup_mode:6b29249e88e5b562",
-    "deque": "class:collections.deque",
     "dict": "class:builtins.dict",
     "enumerate": "class:builtins.enumerate",
+    "finish_optimizers": "func:finish_optimizers:d10e46b7350d4697",
     "float": "class:builtins.float",
-    "format_for": "func:format_for:21bf13e174f6a0af",
     "getattr": "builtin:builtins.getattr",
     "grad_decomp_report": "func:grad_decomp_report:9a79db0256e581e8",
     "grad_decomp_step": "func:grad_decomp_step:2e471b8379e83f2d",
@@ -9569,59 +9751,46 @@
     "hasattr": "builtin:builtins.hasattr",
     "hl_consts": "func:hl_consts:c171b8de5003b57a",
     "hl_target": "func:hl_target:eb1fb271df303035",
-    "id": "builtin:builtins.id",
     "int": "class:builtins.int",
-    "intake_stats": "func:intake_stats:f283683f7413d2ce",
-    "isinstance": "builtin:builtins.isinstance",
     "json": "module:json",
     "len": "builtin:builtins.len",
     "list": "class:builtins.list",
-    "load_resume_weights": "func:load_resume_weights:afd49ca86e239429",
+    "load_resume": "func:load_resume:d0faf636319b21f6",
+    "load_teacher": "func:load_teacher:82a5782bbd7b01c8",
     "macro_diag": "func:macro_diag:d8463ff86a5e50fd",
-    "map": "class:builtins.map",
+    "make_stats_fns": "func:make_stats_fns:f612af318b9b9632",
     "max": "builtin:builtins.max",
-    "merge_counts": "func:merge_counts:bcc390f140f7195e",
     "min": "builtin:builtins.min",
     "minibatches": "func:minibatches:b3cacfa62f42c438",
-    "mp": "module:multiprocessing",
-    "muon_select": "func:select:0b8d66b9bb4b79cf",
     "next": "builtin:builtins.next",
     "np": "module:numpy",
     "open": "builtin:_io.open",
     "os": "module:os",
     "params_finite": "func:params_finite:62a7c93ced691015",
-    "phi_holdout": "func:phi_holdout:e0c0f8bafda8e781",
-    "phi_update": "func:phi_update:03e5b31fa0d114ce",
-    "ppg_aux_phase": "func:ppg_aux_phase:b342bca7d496855b",
+    "parse_entry": "func:parse_entry:58d9a0232ad8378a",
+    "plan_ownership": "func:plan_ownership:00d014a0bc161201",
     "print": "builtin:builtins.print",
     "public_hl_loss": "func:public_hl_loss:91987d7bfad5db15",
     "publish": "func:publish:5c958aa25ae7b205",
     "range": "class:builtins.range",
-    "remap_columns": "func:remap_columns:3f9b4ae8b63af272",
+    "restore_fh_opt": "func:restore_fh_opt:caf6b2e45d4d4724",
     "round": "builtin:builtins.round",
-    "run_actor": "func:run_actor:5e8972b703eb2e82",
-    "run_evaluator": "func:run_evaluator:36e6fe9b0d69c396",
     "save_checkpoint": "func:save_checkpoint:b6b944173e20c3b0",
     "search_kl_loss": "func:kl_loss:a51ff5166ec001ae",
-    "set_dedup": "func:set_dedup:54c4701d3ac2da0c",
-    "shutil": "module:shutil",
     "signal": "module:signal",
     "skip_step": "func:skip_step:5ee3ca2a5765d652",
-    "sorted": "builtin:builtins.sorted",
-    "start_sampler": "func:start_sampler:c8d5b68c81d0ece4",
+    "snapshot_steps": "func:snapshot_steps:cc8d63b53c4c27ff",
+    "start_runtime": "func:start_runtime:e8c7c56c70b8a465",
     "str": "class:builtins.str",
     "sum": "builtin:builtins.sum",
-    "surv_update": "func:surv_update:936c326d570ca4fe",
-    "switch_groups_of": "func:switch_groups_of:7b682c93b48ad983",
     "sys": "module:sys",
-    "threading": "module:threading",
     "time": "module:time",
     "torch": "module:torch",
-    "tuple": "class:builtins.tuple",
     "update_future_scale": "func:update_future_scale:e0c0f8bafda8e781",
     "use_tf32": "func:use_tf32:fe282f281d14e6a4",
-    "wpo": "module:sts2rl.winprob_online",
-    "zero_new_vocab": "func:zero_new_vocab:e0c0f8bafda8e781",
+    "value_side_params": "func:value_side_params:7fba810516f74bdf",
+    "verify_ownership": "func:verify_ownership:e53fa6b435a18403",
+    "vocab_target_size": "func:vocab_target_size:989b0643e5dad26c",
     "zip": "class:builtins.zip"
    }
   },
@@ -9841,17 +10010,18 @@
   },
   "sts2rl.train:surv_update": {
    "qualname": "surv_update",
-   "module": "sts2rl.train",
-   "code": "936c326d570ca4fe3183fcb67660f2a6f8afc8d4b7a30b9c5f07078cdc43f3fb",
-   "ast": "39adccd7deb8faddb2b00e9a641da403b5916c5ca6b1bedfca4aaee7eb718cba",
+   "module": "sts2rl.aux_phases",
+   "code": "54f40566ca661b296550e1809cfbe6de8c7cfee6044deb26163f591204102819",
+   "ast": "1bd4f2310421cd9f25619f4e983fed276d75735027be3bcf70a31dcf43e4f437",
    "defaults": "4ff60f3889aafa17503f0fc63199414c5af6ae31d425a77baae14ee2924361e3",
    "globals": {
     "F": "module:torch.nn.functional",
     "Ragged": "class:Ragged",
     "SURV_MILESTONES": "val:int:3089c464221340fe",
-    "collate_ragged": "func:collate_ragged:883047a86b66a328",
+    "collate_ragged": "func:collate_ragged:ac22c0590b13a8d5",
     "float": "class:builtins.float",
     "guarded_step": "func:guarded_step:b21e145f404bb453",
+    "hazard_update": "func:hazard_update:9c69ab5dde63b819",
     "int": "class:builtins.int",
     "len": "builtin:builtins.len",
     "max": "builtin:builtins.max",
@@ -9879,12 +10049,13 @@
   },
   "sts2rl.train:switch_groups_of": {
    "qualname": "switch_groups_of",
-   "module": "sts2rl.train",
-   "code": "7b682c93b48ad983e71e2fd62b1412581f1d805d6d58d64afaedf488b87ee79f",
-   "ast": "2255b0f6bd8b29ce3f4f8a06557e8f9e57158bd1455bc51d6113ee9cca523d2a",
+   "module": "sts2rl.optim_setup",
+   "code": "c378b2b12238d449be80c23b4612d2a623ebeaec0b657bb80046810d45ab5a8b",
+   "ast": "0a237511fa6b01024608764df26743da04719f62bfbaa313aba049330da48247",
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {
     "SWITCH_GROUPS": "val:tuple:8d6c6c296ae45bab",
+    "V5_GROUPS": "val:tuple:0e8d3a2c60b0b84e",
     "all": "builtin:builtins.all"
    }
   },
@@ -10035,7 +10206,7 @@
   "sts2rl.model:ModelConfig.__eq__": {
    "qualname": "ModelConfig.__eq__",
    "module": "sts2rl.model",
-   "code": "8c4ef60ee24c9447cde2d8bc28ff6eda1e37ad97cf7f0537007a60e56084d567",
+   "code": "9ca810a48e27a82960148be790811fa80afcc25a8de709b835586458cabf4795",
    "ast": null,
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {
@@ -10045,15 +10216,15 @@
   "sts2rl.model:ModelConfig.__init__": {
    "qualname": "ModelConfig.__init__",
    "module": "sts2rl.model",
-   "code": "5646012d1a1d4f799c82ac6db791edef58183531bc515f4e0f36eb14a5993977",
+   "code": "2cc32cf40d4397bc62ba25e0f46517d37fca6786bfa26384c42fbb94f7be157c",
    "ast": null,
-   "defaults": "18083a9ac5f5d5ce67f069805d227c264faef750f688661bd72b288f6880d69d",
+   "defaults": "4126ea14aab8434d91ee4f26d98b22fafbd8d46e979ec3ed9d4d7ff08167adea",
    "globals": {}
   },
   "sts2rl.model:ModelConfig.__repr__": {
    "qualname": "__create_fn__.<locals>.__repr__",
    "module": "sts2rl.model",
-   "code": "0ff8d510334d00000acde0439235f7cce2b14e9e43c688238cfbd12fdae4b16e",
+   "code": "ff48506b826c7e7c01fb74a54ff413aad0eea9fe3a6c1ef1cc931e438708aff0",
    "ast": null,
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {}
@@ -10061,8 +10232,8 @@
   "sts2rl.model:PolicyValueNet.__init__": {
    "qualname": "PolicyValueNet.__init__",
    "module": "sts2rl.model",
-   "code": "b2cf2614983f9f18c38901b296ff4bd742c60c291ac679ff2fa30b6145b13c40",
-   "ast": "9fb0c3752b34644f16dbe8f0d6f19c11cd47a0a9f7a11b88cadd2c0846580b95",
+   "code": "273875d12f487298fe23d20b1ca866fdd467730b0186cd32964191ba35b5a200",
+   "ast": "6b62f1c243cd96cc8374bdcddac0d35e06216b12bda478907e919da96fd069f3",
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {
     "CandAttnBlock": "class:CandAttnBlock",
@@ -10088,8 +10259,12 @@
     "XM_ROLES": "val:int:0c59629d81806b2b",
     "XM_SUBS": "val:int:6ce9d79a4ce259ad",
     "XRead": "class:XRead",
+    "_dc": "module:sts2rl.domain_calc",
     "_features": "module:sts2rl.features",
+    "_risk_head": "func:_risk_head:16e4f466294de5d3",
+    "_tc": "module:sts2rl.tactical_calc",
     "abs": "builtin:builtins.abs",
+    "bool": "class:builtins.bool",
     "content_table": "callable:_lru_cache_wrapper:sts2rl.content.content_table",
     "enumerate": "class:builtins.enumerate",
     "float": "class:builtins.float",
@@ -10100,6 +10275,7 @@
     "nn": "module:torch.nn",
     "np": "module:numpy",
     "range": "class:builtins.range",
+    "reset_hazard": "func:reset_hazard:e0c0f8bafda8e781",
     "set": "class:builtins.set",
     "super": "class:builtins.super",
     "torch": "module:torch",
@@ -10507,9 +10683,9 @@
   "sts2rl.model:PolicyValueNet.forward_all": {
    "qualname": "PolicyValueNet.forward_all",
    "module": "sts2rl.model",
-   "code": "3a4ef1ea2e853a8012ce10edfd14c7fff46792d7f34908c5dcb4156a950170f3",
-   "ast": "05eb684cfcfd84d5c279e5b0770d6a5e687efd67023a5cd573394ae03ba779fb",
-   "defaults": "650701927e6bd1d75fc3d48e0f67b6c81c129d39722fd0366c0b303e6dcfde0f",
+   "code": "cb1212c6a2e6b70cc4247389154fbc7134c5b30a910b0d6c5cc493e1b80e1f6f",
+   "ast": "b6f4dec632964515ce77507212d1cf45add064e85203fbafdc7008d76e32b0ce",
+   "defaults": "745e459bd8f55da9f3f6895e1dbb8ff7b93e6944c78b31bb3ef2c7e01359396d",
    "globals": {
     "F": "module:torch.nn.functional",
     "FUT_CODES": "val:int:8e9a85ddb3acd334",
@@ -10537,8 +10713,8 @@
   "sts2rl.model:PolicyValueNet.forward_phi": {
    "qualname": "PolicyValueNet.forward_phi",
    "module": "sts2rl.model",
-   "code": "130790e3600a0760e2bd4677114e1eb6d3b1c99c07b5f03666fbb83ce2316c4b",
-   "ast": "ce6e086eeec6846c2a183c24663f11ee3fbdb664635a349d29c62b4c30465354",
+   "code": "20c63e24c3fd50d2bd28a4977cbfa527e838407cd78ec372bc47b265fcce1e92",
+   "ast": "3d6db178cc3efa3a2979d46b29a3f351d51513d1e9755ee003d6771d5fbd2d20",
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {}
   },
@@ -10820,13 +10996,13 @@
   },
   "sts2rl.model:load_state": {
    "qualname": "load_state",
-   "module": "sts2rl.model",
-   "code": "a4e04de6764e3e6ad7619308cf05bd37c85513cd696fc094c1a463f2582c3a14",
-   "ast": "765dd7b9aaf41c0880add6af4196415526b1bd994232f05f8eea41e7f4643462",
+   "module": "sts2rl.model_state",
+   "code": "b89fa3923039f0cbc1bf636d768345885ea755a8d8a669b6fe2af65ded4024cb",
+   "ast": "ae93ff0b4db2208381cfd7d2cd703b5563752200ce5c53ad17d3a1b8b8c18b14",
    "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
    "globals": {
     "RuntimeError": "class:builtins.RuntimeError",
-    "_NEW_HEADS": "val:dict:66a3f51333288a6c",
+    "_NEW_HEADS": "val:dict:c3a32e56cd20cb6b",
     "_REMAP_SEEN": "state:set",
     "any": "builtin:builtins.any",
     "checkpoint_content_names": "func:checkpoint_content_names:7b05ec6266fda7cb",
@@ -10944,15 +11120,17 @@
   "sts2rl.actor:_actor_loop": {
    "qualname": "_actor_loop",
    "module": "sts2rl.actor",
-   "code": "1ddc35b3d397150a396d5088864b83dcb0885029bf26947c9670b715cd8fdead",
-   "ast": "1bbdb11fcbf73df44ec248b1e458bb87dea049766acef9a0f47d785e61883915",
-   "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
+   "code": "26c6f5ca58893bb62e335dfe06c8405842c1bcd040e28ae3e2c296579210d110",
+   "ast": "bff567b4a254e4b9e6cac91edfecb72e4b70a74c5ddb716a4e36a241623d1d7e",
+   "defaults": "7689cd8172f7b2e15617384320c2aa122d026bc62cb766d04e4032aa5fee0c5e",
    "globals": {
     "ActionKind": "class:ActionKind",
     "ActorProbe": "class:ActorProbe",
+    "ActorProf": "class:ActorProf",
     "Catalog": "class:Catalog",
     "CombatCurriculum": "class:CombatCurriculum",
     "CombatOutcomeHeads": "class:CombatOutcomeHeads",
+    "ConnectionError": "class:builtins.ConnectionError",
     "Counter": "class:collections.Counter",
     "CurriculumConfig": "class:CurriculumConfig",
     "DecisionKind": "class:DecisionKind",
@@ -10973,23 +11151,24 @@
     "_CO_LABELS": "state:list",
     "_DEDUP_MODE": "state:list",
     "_FH_LABELS": "state:list",
+    "_PROF": "val:list:f414cefa19988189",
     "_cur_version": "state:list",
-    "_finish": "func:_finish:1714fb4749a5fc26",
+    "_finish": "func:_finish:41d8ea91bd981bba",
     "all": "builtin:builtins.all",
     "ancient_offer": "func:ancient_offer:5317475c37d3dce9",
     "ancient_rows": "func:ancient_rows:dbbbef8a9a7c598f",
     "any": "builtin:builtins.any",
     "bool": "class:builtins.bool",
+    "boss3_first_reward": "func:boss3_first_reward:ee755f28688b9405",
     "cand_name": "func:cand_name:6a71c1065a68d60c",
     "card_offer": "func:card_offer:b30af00b462ef4de",
     "choice_key": "func:choice_key:170e3c22c0911b94",
-    "collate_ragged": "func:collate_ragged:883047a86b66a328",
+    "collate_ragged": "func:collate_ragged:ac22c0590b13a8d5",
     "combat_explore_choice": "func:combat_explore_choice:1d499382cc858e5d",
     "combat_explore_logmu": "func:combat_explore_logmu:343b0c973834005e",
     "combat_explore_spec": "func:combat_explore_spec:b4780382e777956a",
     "combat_explore_valid": "func:combat_explore_valid:bd6b90a0302d14d5",
-    "deck_potential": "func:deck_potential:779ab6d396db3f3e",
-    "deck_view": "func:deck_view:951ec2eb97d6b72e",
+    "deck_view": "func:deck_view:e4feb2c27d9ca5ec",
     "dedup_mode": "func:dedup_mode:6b29249e88e5b562",
     "dedup_rep": "func:dedup_rep:30352a5521487c2d",
     "dedup_valid": "func:dedup_valid:19caeac5110609b4",
@@ -11006,23 +11185,24 @@
     "held_potion_ids": "func:held_potion_ids:7597853fe4c991fd",
     "hp_potential": "func:hp_potential:f50206ddf78a49cd",
     "infer_autocast": "func:infer_autocast:a160e921ff9d4f07",
-    "infer_phi": "func:infer_phi:0a0259da384006af",
+    "infer_phi": "func:infer_phi:9fdf2a6f153f7d24",
     "int": "class:builtins.int",
     "is_macro": "func:is_macro:4d614c885b23aa12",
     "isinstance": "builtin:builtins.isinstance",
     "json": "module:json",
     "len": "builtin:builtins.len",
     "list": "class:builtins.list",
-    "load_weights": "func:load_weights:ee75a77d57eec3f0",
+    "load_weights": "func:load_weights:9314453ab4f3704e",
     "luck_ended": "func:luck_ended:568aaff8d1692f61",
     "luck_room": "func:luck_room:b3e771f82490a474",
     "max": "builtin:builtins.max",
-    "milestone_scale": "func:milestone_scale:543d0dc6da6d97e5",
+    "milestone_rewards": "func:milestone_rewards:37ab18fc4baa70d3",
     "min": "builtin:builtins.min",
     "next": "builtin:builtins.next",
     "np": "module:numpy",
     "open": "builtin:_io.open",
     "os": "module:os",
+    "policy_pmax": "func:policy_pmax:f99b55797353c73d",
     "potions_held": "func:potions_held:92fdb0f8ee01ce54",
     "print": "builtin:builtins.print",
     "ramp": "func:ramp:cff619f5eb4a2ae3",
@@ -11032,13 +11212,14 @@
     "reward_event": "func:reward_event:16e30d4ec5b31fe4",
     "round": "builtin:builtins.round",
     "save_run_replay": "func:save_run_replay:170d6175f74f9cbe",
-    "send_segment": "func:send_segment:5fdfd73707e434af",
+    "send_segment": "func:send_segment:d53a6e38eba75d0e",
     "set": "class:builtins.set",
     "set_dedup": "func:set_dedup:54c4701d3ac2da0c",
     "settle_discards": "func:settle_discards:abe5b8a73990743e",
+    "shape_deck": "func:shape_deck:bbd521b2e4091123",
+    "shape_hp_relic": "func:shape_hp_relic:b0ff7a3257dee766",
     "skipped_free": "func:skipped_free:f727b13e8c2fd800",
     "str": "class:builtins.str",
-    "sum": "builtin:builtins.sum",
     "time": "module:time",
     "torch": "module:torch",
     "tuple": "class:builtins.tuple",
@@ -11079,16 +11260,17 @@
   "sts2rl.actor:_finish": {
    "qualname": "_finish",
    "module": "sts2rl.actor",
-   "code": "1714fb4749a5fc267af83084a6aaf0d0caadf2f8c11cbe48ed88b30192ce441d",
-   "ast": "b46cd1f71a14bbba90b7e0d855409870737b2c9b0e788db7e9b895e6dc364fbc",
+   "code": "41d8ea91bd981bba4e1189ad569423ac7c261879b11d65e20134b2d83b506b28",
+   "ast": "f40b614a63c8522f89403e1d27bb013df80c2259a8af76f3c092c62d2015ea3d",
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {
     "MODE_RUN": "val:int:e79e418e48623569",
     "Ragged": "class:Ragged",
     "TokenKind": "class:TokenKind",
     "Zone": "class:Zone",
+    "_prof_key": "func:_prof_key:ed564a9e12ab2050",
     "_put": "func:_put:90e1a4aaf0a8be06",
-    "_steps": "func:_steps:10652844fb6aa03a",
+    "_steps": "func:_steps:94a704049824e053",
     "bool": "class:builtins.bool",
     "boss_score": "func:boss_score:6cad11b6185a8093",
     "dict": "class:builtins.dict",
@@ -11096,14 +11278,10 @@
     "getattr": "builtin:builtins.getattr",
     "int": "class:builtins.int",
     "len": "builtin:builtins.len",
-    "milestone_scale": "func:milestone_scale:543d0dc6da6d97e5",
     "min": "builtin:builtins.min",
-    "next": "builtin:builtins.next",
     "np": "module:numpy",
     "offer_counts": "func:offer_counts:463100037099c3ea",
-    "reversed": "class:builtins.reversed",
-    "reward_event": "func:reward_event:16e30d4ec5b31fe4",
-    "str": "class:builtins.str",
+    "settle_terminal": "func:settle_terminal:034a71de13a09ec6",
     "sum": "builtin:builtins.sum",
     "time": "module:time"
    }
@@ -11123,9 +11301,9 @@
   "sts2rl.actor:_steps": {
    "qualname": "_steps",
    "module": "sts2rl.actor",
-   "code": "10652844fb6aa03a404815dfbe686013b4431e3d0b3eef208bbf3eeee53abdab",
-   "ast": "a2db0d942fa2b498f5d3825567fa5d1058fd53fd403079103ee38e6454f0bd56",
-   "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
+   "code": "94a704049824e053d9583d0cf369faf4d098fa49519f3fc8fb50fca18b082630",
+   "ast": "a68623f2b0b91dc062abfa3c258fe459d64b3dc8aaf721c76ee1bee6ea70445c",
+   "defaults": "7689cd8172f7b2e15617384320c2aa122d026bc62cb766d04e4032aa5fee0c5e",
    "globals": {
     "MODE_RUN": "val:int:e79e418e48623569",
     "Ragged": "class:Ragged",
@@ -11133,6 +11311,7 @@
     "_DEDUP_MODE": "state:list",
     "_FH_LABELS": "state:list",
     "_cur_version": "state:list",
+    "any": "builtin:builtins.any",
     "bool": "class:builtins.bool",
     "co_labels": "func:co_labels:d263b056e3e1fbc2",
     "combat_aux_labels": "func:combat_aux_labels:b1fc78b5823b7ee4",
@@ -11652,15 +11831,15 @@
   "sts2rl.actor:run_actor": {
    "qualname": "run_actor",
    "module": "sts2rl.actor",
-   "code": "5e8972b703eb2e827c553f5c78c774a70728d004b8af12ece95bdcb6c6d515e8",
-   "ast": "c16d971b15c3c9c18c2847ed21f0ee02f32ee02599821962ababefe686242fad",
-   "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
+   "code": "20ef40911709e9573153c64d5f127a9ffbd38b053c89a89d5cf2d88877a2f453",
+   "ast": "f9f65bd2d7ba4c28a3e21be8367384d9e637f2932a67f28c83033b2ff5e4f046",
+   "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
    "globals": {
     "Exception": "class:builtins.Exception",
     "OSError": "class:builtins.OSError",
     "SystemExit": "class:builtins.SystemExit",
     "_STOP": "state:NoneType",
-    "_actor_loop": "func:_actor_loop:1ddc35b3d397150a",
+    "_actor_loop": "func:_actor_loop:26c6f5ca58893bb6",
     "contextlib": "module:contextlib",
     "open": "builtin:_io.open",
     "os": "module:os",
@@ -11691,12 +11870,13 @@
   "sts2rl.actor:send_segment": {
    "qualname": "send_segment",
    "module": "sts2rl.actor",
-   "code": "5fdfd73707e434afac7fe2e15fd18a911534e080554add65bbd883f3a2c35e8b",
-   "ast": "98c13907b32e1a77182daf900783af017aedb300c2a4611d24259929c2c8d3ec",
-   "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
+   "code": "d53a6e38eba75d0e6a777340c9a37fa012bc46083060e1df2236f3307e9d0136",
+   "ast": "c61f93c5cd8caf61f4504de40ad4b14e36f25f50d32794e9d54ec22c6263c638",
+   "defaults": "7689cd8172f7b2e15617384320c2aa122d026bc62cb766d04e4032aa5fee0c5e",
    "globals": {
+    "_prof_key": "func:_prof_key:ed564a9e12ab2050",
     "_put": "func:_put:90e1a4aaf0a8be06",
-    "_steps": "func:_steps:10652844fb6aa03a",
+    "_steps": "func:_steps:94a704049824e053",
     "float": "class:builtins.float",
     "len": "builtin:builtins.len"
    }
@@ -11743,7 +11923,7 @@
   "sts2rl.config:TrainConfig.__eq__": {
    "qualname": "TrainConfig.__eq__",
    "module": "sts2rl.config",
-   "code": "3df8faa06392fc4e5e165b12f1d81a83bd16e3b44915f4dd2e6f5206ff568598",
+   "code": "43861ae6f9d1d8c33cf9c2e187515b7c4e5fcd1f724fef6470f69da139fc6d93",
    "ast": null,
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {
@@ -11753,9 +11933,9 @@
   "sts2rl.config:TrainConfig.__init__": {
    "qualname": "TrainConfig.__init__",
    "module": "sts2rl.config",
-   "code": "a26d36807bc6ce4242bb81f71a9b9ad6915403e567aa9bbdfb0d91e86118e0a5",
+   "code": "07f3be056403a1d4ec2265d77d38b903a9e968d87169675ed826f8549ceb3028",
    "ast": null,
-   "defaults": "902e84c709d9ce454e9ebaf04001b403d4b90198a95dcce90cf238888da799f1",
+   "defaults": "66e13d369b3c868c28d6c08020c6b3cb9309c2c6388e142a2094e6f3888d6d8d",
    "globals": {}
   },
   "sts2rl.config:TrainConfig.__post_init__": {
@@ -11771,7 +11951,7 @@
   "sts2rl.config:TrainConfig.__repr__": {
    "qualname": "__create_fn__.<locals>.__repr__",
    "module": "sts2rl.config",
-   "code": "9f94e30a2d08ab2c2c0c7b434426d53c95f503a8085b33e4d5920f22598413dc",
+   "code": "01a65fcf668ac72614b6a67a0f2322c7f2ff1ba3c0835f8479438fe313c001d0",
    "ast": null,
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {}
@@ -11789,18 +11969,20 @@
   "sts2rl.config:TrainConfig.from_args": {
    "qualname": "TrainConfig.from_args",
    "module": "sts2rl.config",
-   "code": "ee8239f473c4eda0d6de490c662c6cc29843965f1103920589c304fc8d2289b7",
-   "ast": "8da63651789ccda87f6a83865928fc1d7fdb5779da9de017be8c2d038979f282",
+   "code": "367cfd02b1dcfccfec6c532db468ed796a209afb32e5c7f72102c0dfc151cef2",
+   "ast": "1f26b7fe2dc8bb95a257a8ad5812fc00d13ca801a076eca1cef16e537f5d7133",
    "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
    "globals": {
     "ModelConfig": "class:ModelConfig",
     "TrainConfig": "class:TrainConfig",
     "ValueError": "class:builtins.ValueError",
     "_parse_bool": "func:_parse_bool:031e2ef329eba37d",
+    "any": "builtin:builtins.any",
     "argparse": "module:argparse",
     "bool": "class:builtins.bool",
     "dataclasses": "module:dataclasses",
     "dedup_mode": "func:dedup_mode:6b29249e88e5b562",
+    "float": "class:builtins.float",
     "getattr": "builtin:builtins.getattr",
     "int": "class:builtins.int",
     "isinstance": "builtin:builtins.isinstance",
@@ -11828,8 +12010,8 @@
   "sts2rl.config:TrainConfig.to_dict": {
    "qualname": "TrainConfig.to_dict",
    "module": "sts2rl.config",
-   "code": "ff4afd8c0f83f3c2d793f7e18cf10600b895912a21380af51f1920ded9531c90",
-   "ast": "6d743799bd9509380580b12fee5a893e34da1235bf2d7f9e84c6eeba70b9b485",
+   "code": "b9e054c2a6abccb834c86936b782d82212c936e8f1106a1cf3e09d86eb37fbf7",
+   "ast": "bcc5405d47c3f47d535c746c0d1a7650b96ae93b836442b5572633ce6b006bd8",
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {
     "dataclasses": "module:dataclasses"
