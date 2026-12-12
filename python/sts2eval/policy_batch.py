@@ -4,6 +4,7 @@ import importlib.util
 import os
 import subprocess
 from copy import copy
+from math import prod
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +18,8 @@ from .contract import EpisodeKind
 from .policy import PolicyRunner, Precision, PrecisionError, assert_not_bf16_grid
 
 VALUE_MODES = ("contract", "v_pub", "v_pub_hl", "v_pub_blend", "v_pub_lcb")
+_GRID_MIN_N = 32                # 격자 검사에 필요한 최소 표본 수
+_HOST_MIN_NUMEL = 1 << 16       # 출력 호스트 버퍼 하한(float32 256 KiB): 보통 배치에서는 다시 키우지 않는다
 
 
 class _FP32Head(torch.nn.Module):
@@ -94,12 +97,37 @@ def _pad(array, width):
     return np.pad(array, ((0, 0), (0, width - array.shape[1])))
 
 
+class _HostPool:
+    """출력 수신용 호스트 버퍼 풀. 고정 메모리 할당(cudaHostAlloc)은 비싸므로 collect가 돌려준 버퍼를 다음 submit이 다시 쓰고, 모자랄 때만 키운다.
+    버퍼는 collect가 내용을 복사한 뒤에만 돌아오므로 진행 중인 작업끼리는 겹치지 않고, 버퍼 수는 동시 진행 작업 수를 넘지 않는다."""
+    def __init__(self, pin):
+        self.pin = pin
+        self.free = []
+
+    def take(self, numel):
+        buf = self.free.pop() if self.free else None
+        if buf is None or buf.numel() < numel:
+            size = max(_HOST_MIN_NUMEL, 1 << (numel - 1).bit_length())
+            buf = torch.empty(size, dtype=torch.float32, pin_memory=self.pin)
+        return buf
+
+
+class _Job:
+    __slots__ = ("event", "offsets", "steps", "slots", "pool", "buf", "shapes", "result")
+
+    def __init__(self, event, offsets, steps, slots, pool, buf, shapes):
+        self.event, self.offsets, self.steps, self.slots = event, offsets, steps, slots
+        self.pool, self.buf, self.shapes = pool, buf, shapes
+        self.result = None
+
+
 class BatchPolicy:
     """submit/ready/collect는 기존 서버의 비동기 배치 인터페이스다."""
     def __init__(self, policy, *, buckets=BUCKETS, value_mode="contract", lcb_beta=0.25):
         self.policy = policy
         self.runner = BucketNet(policy, buckets, value_mode=value_mode, lcb_beta=lcb_beta, surv=False)
         self.graphs = self.runner.stages
+        self.host = _HostPool(self.runner.device.type == "cuda")
         self.batches = self.next_check = 0
 
     @property
@@ -139,37 +167,47 @@ class BatchPolicy:
         with self.policy._ctx(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=self.runner.bf16):
             logits, value, aux, fh, public = self.runner(batch.to("cpu"))
             if self.batches >= self.next_check:
-                checked = assert_not_bf16_grid(public, "공개 가치")
-                if self.policy.net.cfg.combat_aux:
-                    assert_not_bf16_grid(aux, "aux")
+                # 표본이 모자라면 검사는 아무것도 하지 않는데, 안의 불리언 색인은 장치를 동기화한다. 그런 배치에서는 부르지 않는다
+                checked = public.numel() >= _GRID_MIN_N and assert_not_bf16_grid(public, "공개 가치", _GRID_MIN_N)
+                if self.policy.net.cfg.combat_aux and aux.numel() >= _GRID_MIN_N:
+                    assert_not_bf16_grid(aux, "aux", _GRID_MIN_N)
                 self.next_check = self.batches + (1000 if checked else 1)
             self.batches += 1
             if aux.shape[1] != 2 or fh.shape[1] != 5:
                 raise ValueError("ADINFER1은 aux 2열과 fh 5열을 요구합니다")
-            cpu = []
-            for output in (logits, value, aux, fh):
-                host = torch.empty_like(output, device="cpu", pin_memory=output.is_cuda)
-                host.copy_(output, non_blocking=True)
-                cpu.append(host)
+            outputs = (logits, value, aux, fh)          # 모두 float32(BucketNet.forward)
+            buf = self.host.take(sum(o.numel() for o in outputs))
+            pos = 0
+            for output in outputs:
+                buf[pos:pos + output.numel()].view(output.shape).copy_(output, non_blocking=True)
+                pos += output.numel()
             event = torch.cuda.current_stream(device).record_event() if device.type == "cuda" else None
-        return event, ragged.cand_off, batch.cand_step, batch.cand_slot, cpu
+        return _Job(event, ragged.cand_off, batch.cand_step, batch.cand_slot, self.host, buf, [o.shape for o in outputs])
 
     @staticmethod
     def ready(job):
-        return job[0] is None or job[0].query()
+        return job.result is not None or job.event is None or job.event.query()
 
     @staticmethod
     def collect(job):
-        event, offsets, steps, slots, cpu = job
-        if event is not None:
-            event.synchronize()
-        logits, value, aux, fh = (t.numpy() for t in cpu)
+        if job.result is not None:
+            return job.result
+        if job.event is not None:
+            job.event.synchronize()
+        sizes = [prod(shape) for shape in job.shapes]
+        # 반환 배열은 풀 버퍼와 분리된 사본이다: 버퍼를 돌려준 뒤의 submit이 덮어써도 바뀌지 않는다
+        flat = job.buf[:sum(sizes)].numpy().copy()
+        job.pool.free.append(job.buf)
+        job.buf = None
+        logits, value, aux, fh = (part.reshape(shape) for part, shape in zip(np.split(flat, np.cumsum(sizes[:-1])), job.shapes))
+        offsets = job.offsets
         if len(fh) != offsets[-1]:
             dense = np.zeros((offsets[-1], 5), np.float32)
-            dense[offsets[steps] + slots] = fh
+            dense[offsets[job.steps] + job.slots] = fh
             fh = dense
-        return [(logits[i, :e-s], float(value[i]), aux[i], fh[s:e])
-                for i, (s, e) in enumerate(zip(offsets, offsets[1:]))]
+        job.result = [(logits[i, :e-s], float(value[i]), aux[i], fh[s:e])
+                      for i, (s, e) in enumerate(zip(offsets, offsets[1:]))]
+        return job.result
 
 
 def _transport_path():
