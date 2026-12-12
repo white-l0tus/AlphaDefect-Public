@@ -157,6 +157,7 @@ def _baseline_model_path():
     return Path(p) if p and Path(p).exists() else None
 
 
+@pytest.mark.integration
 @pytest.mark.skipif(_baseline_model_path() is None, reason="没给 STS2_BASELINE_MODEL（改动前的 model.py）")
 @pytest.mark.parametrize("kw", [{}, FULL])
 def test_default_off_bitwise_vs_baseline(kw):
@@ -180,6 +181,7 @@ def test_default_off_bitwise_vs_baseline(kw):
             assert torch.equal(ob[0], on[0]) and torch.equal(ob[1], on[1]), (dedup, fn)
 
 
+@pytest.mark.integration
 def test_default_off_has_no_ca_params():
     net = make_net()
     assert not any(n.startswith("ca_") for n in net.state_dict())
@@ -188,6 +190,7 @@ def test_default_off_has_no_ca_params():
 
 # ================================================================ 2. 清零初始化：打开后输出逐位相同
 
+@pytest.mark.integration
 @pytest.mark.parametrize("kw", [{}, FULL, {**FULL, "cand_attn_cross": False}, {**FULL, "cand_attn_layers": 1, "cand_attn_heads": 1}])
 @pytest.mark.parametrize("fast", [False, True])
 @pytest.mark.parametrize("bf16", [False, True])
@@ -210,6 +213,7 @@ def _real_ckpt():
     return p if p.exists() else None
 
 
+@pytest.mark.e2e
 @pytest.mark.skipif(_real_ckpt() is None, reason="没有真实检查点")
 @pytest.mark.parametrize("fast", [False, True])
 @pytest.mark.parametrize("bf16", [False, True])
@@ -240,6 +244,7 @@ def _loss(net, b):
     return -(lp.sum()) + (v.float() ** 2).sum()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("cross", [True, False])
 def test_gradient_flow(cross):
     net = make_net(**FULL, cand_attn=True, cand_attn_cross=cross).train()
@@ -271,6 +276,7 @@ def test_gradient_flow(cross):
 
 # ================================================================ 4. 候选之间确实互相看到，且不跨步
 
+@pytest.mark.unit
 def test_candidate_interaction_and_no_leak():
     obs = [varied_frame(5, 0), varied_frame(4, 1), select_frame()]
     modes = [MODE_COMBAT, MODE_COMBAT, MODE_RUN]
@@ -294,6 +300,7 @@ def test_candidate_interaction_and_no_leak():
 
 # ================================================================ 5. 边界情况：没有 NaN / Inf
 
+@pytest.mark.integration
 @pytest.mark.parametrize("kw", [dict(), dict(FULL), {**FULL, "cand_attn_cross": False}, {**FULL, "macro_attend": True}])
 @pytest.mark.parametrize("dedup", ["off", "all"])
 def test_edge_cases_finite(kw, dedup):
@@ -323,6 +330,7 @@ def test_edge_cases_finite(kw, dedup):
                    for s in range(len(obs)) if bool(b["has_cand"][s]))
 
 
+@pytest.mark.unit
 def test_k_zero_core_tokens_direct():
     """核心记录的列数为 0（K = 0）时直接调 _cand_attn：交叉注意力只剩占位键，输出有限。"""
     net = make_net(seed=3, randomize=True, cand_attn=True)
@@ -348,6 +356,7 @@ def test_k_zero_core_tokens_direct():
     assert B == len(obs)
 
 
+@pytest.mark.integration
 def test_dedup_invariance():
     """去重时代表候选的键加 ln(等价类大小)：代表候选的对数几率与不去重时相同（数值误差内）。"""
     net = make_net(seed=4, randomize=True, **NOREC, cand_attn=True)
@@ -366,6 +375,7 @@ def test_dedup_invariance():
     assert float((l_nm[rep] - l_off[rep]).abs().max()) > 1e-4
 
 
+@pytest.mark.integration
 def test_load_state_drops_ca_when_off():
     on = make_net(seed=5, cand_attn=True)
     off = make_net(seed=5)
@@ -373,6 +383,7 @@ def test_load_state_drops_ca_when_off():
     assert not any(k.startswith("ca_") for k in off.state_dict())
 
 
+@pytest.mark.integration
 def test_muon_excludes_ca():
     net = make_net(d=64, cand_attn=True)
     names = [n for n, _, _ in muon_select(net)]
@@ -488,6 +499,7 @@ def _state_by_name(net, opt):
     return out
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("sf,use_muon", [(False, False), (False, True), (True, False), (True, True)])
 def test_optimizer_state_inherited(sf, use_muon):
     old_net, old_opt, old_muon, old_fh, blob = _old_run(sf, use_muon)
@@ -537,6 +549,7 @@ def test_optimizer_state_inherited(sf, use_muon):
         assert torch.isfinite(p).all()
 
 
+@pytest.mark.integration
 def test_sf_state_unaligned_would_crash():
     """对照：免调度的状态不按组对齐就载入，打开 cand_attn 续训会因参数组数不同报错（这次补上的对齐就是为此）。"""
     _, _, _, _, blob = _old_run(True, False)
@@ -549,6 +562,7 @@ def test_sf_state_unaligned_would_crash():
         AdamScheduleFree.from_adam(adam, lr=1e-3, sf_state=blob["opt_sf"])
 
 
+@pytest.mark.integration
 def test_resume_without_change_is_identity():
     """开关没变（cand_attn 关→关）时 align_opt_groups 不改任何东西。"""
     _, _, _, _, blob = _old_run(False, False)
@@ -560,6 +574,7 @@ def test_resume_without_change_is_identity():
             assert torch.equal(v, sd["state"][i][k])
 
 
+@pytest.mark.integration
 def test_skip_step_unfused_groups_falls_back():
     """融合 Adam 载入了 fused=None 的组（免调度存的 adam_state_dict）时：found_inf 不起作用，改为同步判断，bad 时确实跳过。"""
     p = torch.nn.Parameter(torch.ones(3))
@@ -583,6 +598,7 @@ def _shape_batches():
     return out
 
 
+@pytest.mark.integration
 @pytest.mark.slow
 @pytest.mark.skipif(os.environ.get("STS2_CA_SKIP_COMPILE") == "1", reason="STS2_CA_SKIP_COMPILE=1")
 @pytest.mark.parametrize("dedup", ["off", "all"])
@@ -614,6 +630,8 @@ def _bench(net, b, reps):
     return (time.perf_counter() - t) / reps
 
 
+@pytest.mark.integration
+@pytest.mark.perf
 def test_overhead_benchmark(capsys):
     big = os.environ.get("STS2_CA_BENCH") == "1"
     d, layers, n_steps = (256, 6, 256) if big else (64, 2, 64)
@@ -724,6 +742,7 @@ SPECS_ALL = [(3, 5), (16, 24), (0, 7), (5, 0), (17, 10), (32, 32), (2, 30), (70,
 LAYOUT_ALL = [(8, 16, False), (16, 24, False), (8, 80, False), (70, 100, True)]      # 尾桶：(max n_cand, max n_core)，不取整
 
 
+@pytest.mark.unit
 def test_meta_partition_and_buckets():
     b = synth_batch(SPECS_ALL)
     meta = M.cand_attn_meta(*(_np(b[k]) for k in ("core_idx", "core_mask", "cand_step", "cand_slot")), b["width"])
@@ -751,6 +770,7 @@ def test_meta_partition_and_buckets():
         assert g["core_mask"].dtype == bool
 
 
+@pytest.mark.unit
 def test_meta_dense_remap_gapped_slots():
     """动作去重留下的 cand_slot 有空位：步内重排成 0..n−1，40 个槽里剩 5 个的步进第 0 桶（W = 8），不进尾桶。"""
     cs = np.zeros(5, np.int64); sl = np.array([0, 7, 19, 33, 39], np.int64)
@@ -765,6 +785,7 @@ def test_meta_dense_remap_gapped_slots():
     assert pos == {3: 0, 1: 1, 2: 8, 0: 9}
 
 
+@pytest.mark.unit
 def test_meta_tail_tight_and_k_floor():
     """尾桶按实际最大值铺（不按 16 取整）；尾桶的步都没有核心记录时 K = 1（全 False 的一列），核心记录有 0 列时也一样。"""
     for K_all in (0, 3):
@@ -775,6 +796,7 @@ def test_meta_tail_tight_and_k_floor():
         assert gs[0]["core_mask"].shape == (2, 1) and not gs[0]["core_mask"].any() and not gs[0]["core_idx"].any()
 
 
+@pytest.mark.integration
 def test_catail_lazy_dynamo_and_pickle():
     """导入 model 不导入 torch._dynamo（采集、组批进程不付这 ≈ 1 秒）；建出 CaTail 后才装上即时执行的尾桶路径（另起进程检查）。
     CaTail 经 pickle 往返仍是 CaTail、内容不变（__reduce__ 走 __init__）。"""
@@ -802,12 +824,14 @@ def test_catail_lazy_dynamo_and_pickle():
     assert set(u) == {"c_idx", "W", "eager"} and len(u) == 3
 
 
+@pytest.mark.unit
 def test_meta_empty():
     assert M.cand_attn_meta(np.zeros((0, 3), np.int64), np.zeros((0, 3), bool), np.zeros(0, np.int64), np.zeros(0, np.int64), 1) == {"ca_groups": []}
     # 有步、没有候选（全部 has_cand 为假）
     assert M.cand_attn_meta(np.zeros((3, 2), np.int64), np.ones((3, 2), bool), np.zeros(0, np.int64), np.zeros(0, np.int64), 1) == {"ca_groups": []}
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("cross", [True, False])
 @pytest.mark.parametrize("gaps", [False, True])
 @pytest.mark.parametrize("mult", [False, True])
@@ -819,6 +843,7 @@ def test_bucket_parity_all_buckets(cross, gaps, mult):
     assert [(g["W"], g["K"], g["eager"]) for g in bb["ca_groups"]] == LAYOUT_ALL
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("specs", [
     [(3, 4), (5, 0), (1, 1)],                       # 只有第 0 桶 (8, 16)
     [(12, 20), (14, 3), (3, 24)],                   # 只有第 1 桶 (16, 24)
@@ -837,6 +862,7 @@ def test_bucket_parity_single_bucket_and_edges(specs, mult):
     assert (len(bb["ca_groups"]) == 1) if n_steps else (bb["ca_groups"] == [])
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("mult", [False, True])
 def test_bucket_parity_general_layout(mult):
     """组批以外的布局（核心记录不在前缀、候选行不按步排序）走 cand_attn_meta 的一般路径，结果同样一致。"""
@@ -854,6 +880,7 @@ def test_bucket_parity_general_layout(mult):
     assert [(g["W"], g["K"], g["eager"]) for g in bb["ca_groups"]] == LAYOUT_ALL
 
 
+@pytest.mark.integration
 def test_bucket_parity_empty_batch():
     net = ca_net(seed=13)
     b = synth_batch([])
@@ -862,6 +889,7 @@ def test_bucket_parity_empty_batch():
     assert r.shape == (0,)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("dedup", ["off", "all"])
 @pytest.mark.parametrize("no_mult", [False, True])
 def test_bucket_parity_forward_all(dedup, no_mult):
@@ -896,6 +924,7 @@ def test_bucket_parity_forward_all(dedup, no_mult):
     assert float(g1["ca_out.weight"].abs().sum()) > 0
 
 
+@pytest.mark.integration
 def test_bucket_bf16_autocast_close():
     """bf16 自动混合精度下分桶的输出类型与不分桶相同（ca_norm 之后拼回的 f 不被降成半精度）。"""
     net = ca_net(seed=15).eval()
@@ -908,6 +937,7 @@ def test_bucket_bf16_autocast_close():
     assert float((r0.float() - r1.float()).abs().max()) < 5e-2
 
 
+@pytest.mark.integration
 def test_minibatches_attach_ca_groups():
     """train.minibatches(cand_attn=True)：组批线程附上 ca_groups（张量、整数原样），与直接算的相同；关时没有这一项。"""
     obs, modes = mixed_obs()
@@ -971,6 +1001,7 @@ def _old_layout(nc, nk):
     return [o for o in out if o[0]]
 
 
+@pytest.mark.unit
 def test_bucket_flops_run7b_like():
     """仿 run7b 分布的 4096 步：新分桶的自注意力 Σ B·W² 与交叉注意力 Σ B·W·(K + 1) 都明显小于改动前的三桶
     （真实 batch_dump.pkl 上实测 3.87× / 2.93×；这里只防布局退化）。"""
@@ -987,6 +1018,8 @@ def test_bucket_flops_run7b_like():
     assert r_self > 3.0 and r_cross > 2.0 and eff(new) > 0.5
 
 
+@pytest.mark.integration
+@pytest.mark.perf
 def test_meta_cost():
     """组批线程里的开销：仿 run7b 分布的 4096 步一次 < 0.8 ms 为目标（打印实测）；断言放宽到 5 ms，只防退化成逐步 Python 循环。"""
     nc, nk = run7b_like(4096, seed=1)
@@ -1002,6 +1035,7 @@ def test_meta_cost():
     assert dt < 5e-3
 
 
+@pytest.mark.integration
 @pytest.mark.slow
 @pytest.mark.skipif(os.environ.get("STS2_CA_SKIP_COMPILE") == "1", reason="STS2_CA_SKIP_COMPILE=1")
 def test_compile_dynamic_bucketed_direct():
@@ -1048,6 +1082,7 @@ def _fixed_sizes_distinct(b, n_ctx=200, d=32):
     return len(set(sizes)) == len(sizes) and not (set(sizes) & consts)
 
 
+@pytest.mark.integration
 @pytest.mark.slow
 @pytest.mark.skipif(os.environ.get("STS2_CA_SKIP_COMPILE") == "1", reason="STS2_CA_SKIP_COMPILE=1")
 def test_compile_tail_shapes_no_recompile():
@@ -1085,6 +1120,7 @@ def test_compile_tail_shapes_no_recompile():
     assert seen == TAIL_SHAPES + [(24, 1), (17, 16), (40, 9), (64, 24)]
 
 
+@pytest.mark.integration
 @pytest.mark.slow
 @pytest.mark.skipif(os.environ.get("STS2_CA_SKIP_COMPILE") == "1", reason="STS2_CA_SKIP_COMPILE=1")
 def test_compile_forward_all_tail_shapes_no_recompile():
@@ -1118,6 +1154,7 @@ def test_compile_forward_all_tail_shapes_no_recompile():
     assert len(set(counts[1:])) == 1, counts
 
 
+@pytest.mark.integration
 @pytest.mark.slow
 @pytest.mark.skipif(os.environ.get("STS2_CA_SKIP_COMPILE") == "1", reason="STS2_CA_SKIP_COMPILE=1")
 @pytest.mark.parametrize("dedup", ["off", "all"])

@@ -2,6 +2,8 @@ import pytest
 import torch
 from sts2rl.search_kl import gumbel_delta_target, gumbel_search_kl, paired_sigma
 
+pytestmark = pytest.mark.unit
+
 
 def test_paired_gate():
     d = torch.tensor([0.0, 0.5, 0.11, 0.5, 0.04])

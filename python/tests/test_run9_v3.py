@@ -21,6 +21,7 @@ def source(net):
             "content_names": list(net.content_names), "vocab_n": 2048, "obs_format": 27}
 
 
+@pytest.mark.integration
 def test_legacy_and_warmstart():
     b = batch_of(*mixed_obs())
     legacy = make_net(layers=6)
@@ -40,6 +41,7 @@ def test_legacy_and_warmstart():
             torch.testing.assert_close(baseline, grown, atol=1e-5, rtol=0)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("detach", [True, False])
 def test_public_value(detach):
     net = make_net(layers=8, public_value_head=True, pub_val_stop_grad=detach, value_hl=True)
@@ -66,6 +68,7 @@ def test_public_value(detach):
         assert any(k.startswith("encoder.") for k in grads)
 
 
+@pytest.mark.integration
 def test_onnx(tmp_path):
     for name in ("onnx", "onnxruntime"):        # 내보내기·대조 스크립트의 선택 의존성(학습 venv 에는 없다)
         pytest.importorskip(name, reason=f"{name} 가 설치돼 있지 않아 ONNX 대조를 건너뜀")
@@ -77,6 +80,7 @@ def test_onnx(tmp_path):
                     str(tmp_path / "v3.onnx")], check=True, timeout=120)
 
 
+@pytest.mark.e2e
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
     torch.cuda.device_count() < 3 or not torch.distributed.is_nccl_available(), reason="NCCL GPU 3장 필요"))])
 def test_rust_ddp(tmp_path, rust_config, device):
@@ -107,6 +111,7 @@ def test_rust_ddp(tmp_path, rust_config, device):
                            initial)
 
 
+@pytest.mark.integration
 @pytest.mark.slow
 def test_compile_run9_width():
     from torch._dynamo.utils import counters

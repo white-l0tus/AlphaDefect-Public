@@ -188,6 +188,7 @@ def _assert_plan_matches_reference(net, cfg, rank, tag=""):
     return plan
 
 
+@pytest.mark.integration
 def test_baseline_anchors_present():
     """대조에 쓰는 기준선 식이 기준선 소스에 글자 그대로 있다(M3 조각의 시작·끝 포함)."""
     _need_baseline()
@@ -208,6 +209,7 @@ def _model_grid():
     return [(name, {**over, **SCALE}) for name, over in FP.model_grid()]
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("name,over", _model_grid(), ids=[n for n, _ in _model_grid()])
 def test_plan_matches_baseline_main(name, over):
     """F3 ①: 모델 격자 × 학습 설정 32종 × rank 0/1 에서 계획 = 기준선 main() 의 그룹·Muon·fh·surv·phi·no_step·own_clip, 그리고 시작 단언 통과."""
@@ -231,6 +233,7 @@ def _prod_cfg(tmp_path) -> TrainConfig:
     return TrainConfig.from_args(RP.child_argv(cfgd, tmp_path / "config.json"))
 
 
+@pytest.mark.integration
 def test_prod_model_b1(tmp_path):
     """운영 모델 설정(run10_v4a, 실물 크기): 기준선 main() 과 같고, 부록 B.1 의 집계와 같다."""
     _need_baseline()
@@ -267,6 +270,7 @@ def _variant_cfg(variant: str, tmp_path) -> TrainConfig:
     return TrainConfig.from_args(RP.child_argv(cfgd, tmp_path / "config.json"))
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("variant", list(RP.VARIANTS))
 def test_f3_baseline_snapshot(variant, tmp_path):
     """F3: 생성 함수만으로 만든 옵티마이저의 소유 스냅숏(클래스, 그룹 → 이름, 그룹 크기, no_step_params, opt.muon 유무, Muon 대상)이
@@ -309,6 +313,7 @@ def test_f3_baseline_snapshot(variant, tmp_path):
             assert stepped[a] & stepped[c] <= dual, (a, c)
 
 
+@pytest.mark.integration
 def test_builder_hyperparameters_match_baseline(tmp_path):
     """생성 함수의 하이퍼파라미터(그룹별 lr·eps·fused·betas·weight_decay 등)가 기준선 식(BASELINE_ANCHORS)으로 만든 것과 같다(V-A, V-B)."""
     _need_baseline()
@@ -363,6 +368,7 @@ def _va_cfg(mc, **kw):
     return _tcfg(mc, **{**pick, **kw})
 
 
+@pytest.mark.integration
 def test_positive_control_passes_with_scan():
     mc, net = _small()
     cfg = _va_cfg(mc)
@@ -372,6 +378,7 @@ def test_positive_control_passes_with_scan():
     assert rep["warnings"] and all("LEGACY_DUAL" in w for w in rep["warnings"])
 
 
+@pytest.mark.unit
 def test_negative_same_param_two_optimizers():
     """② 같은 파라미터를 두 옵티마이저에 넣기."""
     mc, net = _small()
@@ -383,6 +390,7 @@ def test_negative_same_param_two_optimizers():
         _verify(plan, net, b, scan=False)
 
 
+@pytest.mark.unit
 def test_negative_param_missing():
     """② 파라미터 하나 빼기(주 옵티마이저 그룹에서)."""
     mc, net = _small()
@@ -399,6 +407,7 @@ def test_negative_param_missing():
         _verify(plan, net, b, scan=False)
 
 
+@pytest.mark.unit
 def test_negative_surv_rule_removed_reproduces_d1(monkeypatch):
     """② surv_head 규칙 지우기(부록 D.1 재현): 계획은 surv_head 를 주 옵티마이저 소유로 보고 no_step 을 비우는데, opt_surv 는
     기준선 식(net.surv_head.parameters())으로 따로 만들어진다 → 주 옵티마이저 ∩ opt_surv 이중 소유로 시작 단계에서 멈춘다."""
@@ -416,6 +425,7 @@ def test_negative_surv_rule_removed_reproduces_d1(monkeypatch):
         _verify(plan, net, b, scan=False)
 
 
+@pytest.mark.unit
 def test_negative_surv_rule_removed_builders_only(monkeypatch):
     """② (1C 리뷰) surv_head 규칙을 지운 채 생성 함수만 그대로 부르면 opt_surv 가 안 만들어지고(None) surv_head 는 MAIN 으로 빠진다.
     survival_head · survival_coef > 0 · rank 0 이면 전용 소유자(SURV) 누락으로 계획 단계에서 멈춘다. 계획이 어긋난 채 만들어져도
@@ -439,6 +449,7 @@ def test_negative_surv_rule_removed_builders_only(monkeypatch):
         assert pl.dedicated == () and set(pl.names(O.NONE)) == {n for n in pl.order if n.startswith("surv_head.")}
 
 
+@pytest.mark.unit
 def test_frozen_param_excluded_from_effective_sets():
     """(1C 리뷰) 동결 파라미터(requires_grad=False)는 그룹 배열에 그대로 두되(체크포인트 위치 번호) 실효 스텝 집합에서는 빠진다 → 정상 통과."""
     mc, net = _small()
@@ -450,6 +461,7 @@ def test_frozen_param_excluded_from_effective_sets():
     assert rep["steppers"][O.MAIN] == len(plan.names(O.MAIN))
 
 
+@pytest.mark.unit
 def test_negative_optimizer_outside_table():
     """② net 파라미터로 표 밖 옵티마이저 만들기: 살아 있는 옵티마이저 훑기(scan)가 잡는다."""
     mc, net = _small()
@@ -475,6 +487,7 @@ def _select_without(prefix: str):
     return ("optim_setup", lambda: (tuple(x for x in p if x != prefix), s))
 
 
+@pytest.mark.unit
 def test_negative_muon_deny_without_fh(monkeypatch):
     """② Muon 제외 목록에서 fh_ 빼기: Muon 이 fh_opt 소유의 fh_pred.0.weight 를 골라 규칙 충돌 — plan_ownership 에서 예외.
     d=128 이어야 fh_pred.0(Linear(512, 64))이 Muon 모양 조건(두 차원 ≥ 64)을 만족한다."""
@@ -488,6 +501,7 @@ def test_negative_muon_deny_without_fh(monkeypatch):
         O.plan_ownership(net, cfg, 0)
 
 
+@pytest.mark.unit
 def test_negative_muon_table_stricter_than_select(monkeypatch):
     """(+α) 표의 Muon 제외 목록이 muon.select 보다 엄격해도(두 원천이 어긋남) 계획에서 예외. 1Z 전까지 남는 muon.py 사본을 지킨다."""
     mc, net = _small()
@@ -499,6 +513,7 @@ def test_negative_muon_table_stricter_than_select(monkeypatch):
         O.plan_ownership(net, cfg, 0)
 
 
+@pytest.mark.unit
 def test_negative_muon_not_attached():
     """(+α) opt.muon 을 붙이지 않으면 주 옵티마이저가 Muon 대상까지 밟는다 → 이중 소유."""
     mc, net = _small()
@@ -509,6 +524,7 @@ def test_negative_muon_not_attached():
         _verify(plan, net, b, scan=False)
 
 
+@pytest.mark.unit
 def test_unregistered_new_head_is_main_only():
     """새 헤드를 어느 표에도 등록하지 않고 넣으면 결과는 이중 소유가 아니라 주 옵티마이저(또는 Muon) 단독 소유다."""
     mc, net = _small()
@@ -529,6 +545,7 @@ def _zero_grad_step(net, b, own):
     S.guarded_step(net, b["opt"], 1.0, own)
 
 
+@pytest.mark.integration
 def test_audit_first_version_passes_and_reports_main():
     mc, net = _small()
     cfg = _va_cfg(mc)
@@ -540,6 +557,7 @@ def test_audit_first_version_passes_and_reports_main():
     assert set(stepped) == set(plan.names(O.MAIN))
 
 
+@pytest.mark.integration
 def test_audit_catches_d1_zero_grad_step():
     """③ no_step_params 가 없으면(부록 D.1 이전) 0 기울기로 SF-Adam 이 surv_head 를 밟는다 → 감사가 검출."""
     mc, net = _small()
@@ -553,6 +571,7 @@ def test_audit_catches_d1_zero_grad_step():
         O.audit_first_version(plan, net, b["opt"], before)
 
 
+@pytest.mark.integration
 def test_audit_catches_muon_params_stepped_by_main():
     """③ opt.muon 이 빠져 SF-Adam 이 Muon 대상을 밟아도 검출(재개 체크포인트의 과거 스텝 수와 무관하게 증분으로)."""
     mc, net = _small()
@@ -566,6 +585,7 @@ def test_audit_catches_muon_params_stepped_by_main():
         O.audit_first_version(plan, net, b["opt"], before)
 
 
+@pytest.mark.integration
 def test_audit_plain_adam_counts_step():
     """순수 Adam(V-B)에서는 state['step'](텐서)으로 센다."""
     mc, net = _small()
@@ -587,17 +607,20 @@ def test_audit_plain_adam_counts_step():
 MOVED = (("guarded_step", S), ("clip_groups_", S), ("skip_step", S), ("switch_groups_of", O), ("align_opt_groups", O))
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("name,mod", MOVED, ids=[n for n, _ in MOVED])
 def test_moved_function_identical(name, mod):
     """옮긴 함수가 train.py 의 것과 바이트코드·AST·기본값·전역 해석까지 같다(F0-e 와 같은 지문)."""
     assert FP.func_record(getattr(mod, name), closure=True) | {"module": None} == FP.func_record(getattr(T, name), closure=True) | {"module": None}
 
 
+@pytest.mark.integration
 def test_moved_constants_and_function_attribute():
     assert O.SWITCH_GROUPS == T.SWITCH_GROUPS
     assert hasattr(S.guarded_step, "last_bad_host")
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("mod", ["sts2rl.optim_setup", "sts2rl.optim_step"])
 def test_new_module_imports_alone(mod):
     """새 모듈은 새 인터프리터에서 단독으로 임포트된다(순환 임포트 0, F0-d)."""
@@ -606,6 +629,7 @@ def test_new_module_imports_alone(mod):
     assert r.returncode == 0, r.stderr[-2000:]
 
 
+@pytest.mark.unit
 def test_muon_select_deny_matches_table():
     """muon.select 의 제외 접두사·접미사 = optim_setup.muon_deny()(1Z 가 muon.select 를 표에 연결하기 전까지 남는 사본을 대조)."""
     src = inspect.getsource(_muon.select)
@@ -653,6 +677,7 @@ def _optimizer_sites(path: Path) -> set:
     return sites
 
 
+@pytest.mark.integration
 def test_no_optimizer_construction_outside_optim_setup():
     found = set()
     for f in sorted((ROOT / "python" / "sts2rl").glob("*.py")):

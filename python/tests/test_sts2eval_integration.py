@@ -18,6 +18,8 @@ from sts2eval import (CAPS_CSHARP, CAPS_RUST_ENVD, EpisodeKind, Limits, PolicyRu
                       load_policy, open_pool, read_runs)
 from sts2eval.driver_py import run_identity  # noqa: E402
 
+pytestmark = pytest.mark.e2e
+
 ROOT = Path(__file__).resolve().parents[2]
 CKPT_NAME = "weights/files_v5/fool_ema_v24181.pt"
 

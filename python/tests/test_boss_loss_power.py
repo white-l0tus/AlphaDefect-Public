@@ -8,6 +8,8 @@ import pytest
 from sts2rl.catalog import Catalog
 from sts2rl.curriculum import CombatCurriculum, CurriculumConfig, SnapshotPools
 
+pytestmark = pytest.mark.unit
+
 
 def _make_curriculum(seed: int = 0) -> CombatCurriculum:
     cat = Catalog()

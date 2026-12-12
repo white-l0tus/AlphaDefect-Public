@@ -35,6 +35,7 @@ from test_hard_case import _Queue, _RunEnv, _frame  # noqa: E402
 
 # ---------------------------------------------------------------- 1. 설정·상호 배제·램프
 
+@pytest.mark.unit
 def test_config_defaults_and_ramp():
     c = TrainConfig.from_args([])
     assert c.combat_temperature == 1.0
@@ -53,6 +54,7 @@ def test_config_defaults_and_ramp():
     assert c3.current_combat_temp(5200, start_version=5200) == pytest.approx(0.8)
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("bad_cfg", [
     {"combat_temperature": 0.0},
     {"combat_temperature": -0.5},
@@ -73,6 +75,7 @@ def test_config_rejections(bad_cfg, tmp_path):
 
 # ---------------------------------------------------------------- 2. 로짓 온도 패리티 & 표본 분포
 
+@pytest.mark.unit
 def test_tempered_logp_parity_with_neg_inf_mask():
     torch.manual_seed(42)
     B, K = 64, 12
@@ -107,6 +110,7 @@ def test_tempered_logp_parity_with_neg_inf_mask():
     assert float((learner_lp[~is_macro] - raw_dist.log_prob(acts)[~is_macro]).abs().max()) > 1e-3
 
 
+@pytest.mark.unit
 def test_tempered_sampling_frequency_matches_softmax():
     torch.manual_seed(0)
     logits = torch.tensor([1.2, 0.4, -0.5, float("-inf"), float("-inf")], dtype=torch.float32)
@@ -121,6 +125,7 @@ def test_tempered_sampling_frequency_matches_softmax():
 
 # ---------------------------------------------------------------- 3. 액터·큐·load_weights 비트 동일성 및 온도 전파
 
+@pytest.mark.integration
 def test_actor_temp_default_vs_active(tmp_path, monkeypatch):
     def run_once(temp: float):
         cfg = TrainConfig(run_dir=str(tmp_path), character="FOOL", envs_per_actor=1, run_fraction=1.0,
@@ -153,6 +158,7 @@ def test_actor_temp_default_vs_active(tmp_path, monkeypatch):
                 assert np.allclose(t_arr[~macro], 0.8)
 
 
+@pytest.mark.integration
 def test_load_weights_extra_out_and_use_ema(tmp_path):
     mcfg = ModelConfig(d=32, layers=1, heads=2)
     net1 = PolicyValueNet(mcfg).eval()
@@ -171,6 +177,7 @@ def test_load_weights_extra_out_and_use_ema(tmp_path):
 
 # ---------------------------------------------------------------- 4. SF-Adam + SF-Muon 옵티마이저 상태 무손실
 
+@pytest.mark.integration
 def test_sf_adam_and_muon_checkpoint_roundtrip(tmp_path):
     torch.manual_seed(0)
     mcfg = ModelConfig(d=32, layers=1, heads=2)

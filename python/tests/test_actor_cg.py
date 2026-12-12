@@ -9,6 +9,8 @@ from test_v4_a1_arch import A1, bare_frame, rich_combat_frame, deck_only_frame, 
 from sts2rl.actor_cg import CUDAGraphActorRunner, StaticBatch
 from sts2rl.model import load_state
 
+pytestmark = pytest.mark.integration
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "experiments/advisor"))
 try:
     from batchnet_v4 import BatchFrameNetV4

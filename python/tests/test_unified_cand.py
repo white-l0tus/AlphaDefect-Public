@@ -134,6 +134,7 @@ def _ref_layout(core_mask, cand_step):
     return np.array(L), dc, np.array(dp), dcand
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("shuffle", [False, True])
 def test_unified_packed_meta_layout(shuffle):
     rng = np.random.default_rng(0)
@@ -168,6 +169,7 @@ def test_unified_packed_meta_layout(shuffle):
         assert np.array_equal(np.asarray(m0["upk_" + k]), np.asarray(pk["pk_" + k])), k
 
 
+@pytest.mark.unit
 def test_unified_packed_meta_empty():
     m = M.unified_packed_meta(np.zeros((3, 2), np.int64), np.ones((3, 2), bool), np.zeros(0, np.int64))
     assert m["upk_dest_cand"].shape == (0,) and m["upk_dest_cand"].dtype == np.int64
@@ -176,6 +178,8 @@ def test_unified_packed_meta_empty():
     assert e["upk_T"] == 0 and e["upk_max"] == N_POOLS and e["upk_dest_cand"].shape == (0,)
 
 
+@pytest.mark.integration
+@pytest.mark.perf
 def test_unified_packed_meta_cost(capsys):
     """组批线程里的开销（仿 run7b 分布 4096 步）：打印实测，断言放宽到 5 ms（只防退化成逐步 Python 循环）。"""
     nc, nk = run7b_like(4096, seed=2)
@@ -201,6 +205,7 @@ def test_unified_packed_meta_cost(capsys):
 KWS = [UC, {**UC, "cand_attn": True}, {**UC, **ARCH2}, {**UC, **ARCH2, **NOREC}, {**UC, **ARCH2, **FULL}]
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("kw", KWS, ids=["uc", "uc_ca", "uc_arch2", "uc_arch2_norec", "uc_arch2_full"])
 @pytest.mark.parametrize("dedup", ["off", "all"])
 @pytest.mark.parametrize("meta", ["upk", "fly"])
@@ -228,6 +233,7 @@ def test_grouped_vs_packed_parity(kw, dedup, meta):
         assert float(g0["uc_mult_emb"].abs().sum()) > 0
 
 
+@pytest.mark.integration
 def test_grouped_vs_packed_all_empty_candidates():
     """一个候选都没有（C = 0：全是局面视图 / 已结束的对局 / 只有牌组）：两条路径都不出错、结果一致；deck_score 照常（读 _encode 的 [2]）。"""
     net = uc_net(seed=2, **ARCH2).eval()
@@ -247,6 +253,7 @@ def test_grouped_vs_packed_all_empty_candidates():
         assert torch.equal(ds_g, out_g[2])
 
 
+@pytest.mark.integration
 def test_attend_packed_direct_upk_vs_fly():
     """_attend_packed 直接调用：用预先算好的 upk_* 与在前向里现算的结果相同（含候选的上下文表示 c_ctx）。"""
     net = packed_cpu(uc_net(seed=3)).eval()
@@ -262,6 +269,7 @@ def test_attend_packed_direct_upk_vs_fly():
 
 # ================================================================ 2. forward_all 与 forward_infer 逐位相同
 
+@pytest.mark.integration
 @pytest.mark.parametrize("kw", KWS, ids=["uc", "uc_ca", "uc_arch2", "uc_arch2_norec", "uc_arch2_full"])
 @pytest.mark.parametrize("dedup", ["off", "all"])
 @pytest.mark.parametrize("path", ["grouped", "packed", "bucketed"])
@@ -277,6 +285,7 @@ def test_forward_all_vs_infer_exact(kw, dedup, path):
     assert torch.equal(l0, l1) and torch.equal(v0, v1), (maxdiff(l0, l1), float((v0 - v1).abs().max()))
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("kw", [{}, {"cand_attn": True}, ARCH2, {**ARCH2, **FULL}])
 def test_forward_all_vs_infer_exact_without_uc(kw):
     """架构 2 单独打开（unified_cand 关）时 forward_all 与 forward_infer 同样逐位相同。"""
@@ -289,6 +298,7 @@ def test_forward_all_vs_infer_exact_without_uc(kw):
             assert torch.equal(l0, l1) and torch.equal(v0, v1)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("kw", [{**UC, **ARCH2}, {**UC, **ARCH2, **FULL}], ids=["uc_arch2", "uc_arch2_full"])
 def test_bf16_autocast(kw):
     """bf16 自动混合精度（学习端 learner_bf16 / 推理）：两种前向逐位相同、有限；打包与分组相近。"""
@@ -306,6 +316,7 @@ def test_bf16_autocast(kw):
 
 # ================================================================ 3. 价值 V(s) 看得到候选特征
 
+@pytest.mark.integration
 @pytest.mark.parametrize("uc", [True, False])
 @pytest.mark.parametrize("kw", [{}, ARCH2, {**ARCH2, **FULL}], ids=["plain", "arch2", "arch2_full"])
 def test_value_grad_from_cand_feats(uc, kw):
@@ -330,6 +341,7 @@ def test_value_grad_from_cand_feats(uc, kw):
     assert gl is not None and float(gl.abs().sum()) > 0
 
 
+@pytest.mark.integration
 def test_value_sees_candidate_set():
     """unified_cand：同一局面去掉一个候选，价值就变（候选集合进了 g）；关时价值不变。"""
     for uc in (True, False):
@@ -345,6 +357,7 @@ def test_value_sees_candidate_set():
 
 # ================================================================ 4. 成对关系偏置（cand_edge_bias）
 
+@pytest.mark.integration
 @pytest.mark.parametrize("uc", [False, True])
 @pytest.mark.parametrize("dedup", ["off", "all"])
 @pytest.mark.parametrize("bucketed", [False, True])
@@ -379,6 +392,7 @@ def _probe_net(heads=8):
     return net
 
 
+@pytest.mark.unit
 def test_edge_bias_features_exact():
     """7 维特征逐项核对：同一 A（≥ 0）、同一 B、同一动作、同一 ID（> 0）、费用之和（特征 0）、总伤害之和（特征 6）、格挡之和（特征 8）；无效的对为 0。"""
     net = _probe_net()
@@ -412,6 +426,7 @@ def test_edge_bias_features_exact():
     assert float(d[3].sum()) > 0 and float(d[:, 3].sum()) > 0 and float(d[:3, :3].sum()) == 0
 
 
+@pytest.mark.unit
 def test_edge_bias_old_feature_width():
     """候选特征不到 9 列（旧格式）：缺的列按 0，不报错。"""
     net = _probe_net()
@@ -421,6 +436,7 @@ def test_edge_bias_old_feature_width():
     assert cf.shape == (3, 3) and torch.equal(cf[:, 0], torch.ones(3)) and float(cf[:, 1:].abs().sum()) == 0
 
 
+@pytest.mark.integration
 def test_edge_bias_reacts_in_forward():
     """随机的 ca_edge_mlp：同一步别的候选的 A / 费用变了，这个候选的对数几率跟着变；别的步一点不变。"""
     net = make_net(seed=10, randomize=True, **NOREC, cand_attn=True, cand_edge_bias=True)
@@ -439,6 +455,7 @@ def test_edge_bias_reacts_in_forward():
     assert float(d[0, [0, 1, 3, 4]].max()) > 1e-6 and float(d[1].max()) == 0.0
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("kw", [{}, UC, {**UC, **FULL}, {"macro_attend": True}])
 @pytest.mark.parametrize("dedup", ["off", "all"])
 @pytest.mark.parametrize("bucketed", [False, True])
@@ -460,6 +477,7 @@ def test_edge_bias_finite_edge_cases(kw, dedup, bucketed):
     assert float(net.ca_edge_mlp[2].weight.grad.abs().sum()) > 0 and float(net.ca_edge_mlp[0].weight.grad.abs().sum()) > 0
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("uc", [False, True])
 def test_edge_bias_bucket_parity(uc):
     """分桶（含尾桶 CaTail）与整批铺满：输出与全部参数的梯度相差 < 1e-5（成对偏置按 c_idx 取出的逐行输入与整批一致）。"""
@@ -479,6 +497,7 @@ def test_edge_bias_bucket_parity(uc):
 
 # ================================================================ 5. 零和（cand_zero_sum）
 
+@pytest.mark.unit
 @pytest.mark.parametrize("kw", [{}, UC, {"cand_attn": True, "cand_edge_bias": True}, {**UC, **ARCH2, **FULL}])
 @pytest.mark.parametrize("dedup", ["off", "all"])
 def test_zero_sum_mean_and_softmax(kw, dedup):
@@ -503,6 +522,7 @@ def test_zero_sum_mean_and_softmax(kw, dedup):
             assert torch.equal(v0, v1)
 
 
+@pytest.mark.unit
 def test_zero_sum_function_edge_cases():
     s = torch.tensor([1.0, 3.0, -2.0, 5.0])
     cs = torch.tensor([0, 0, 2, 2])
@@ -526,6 +546,7 @@ def _compile_batches():
     return out
 
 
+@pytest.mark.integration
 @pytest.mark.slow
 @pytest.mark.skipif(SKIP_COMPILE, reason="STS2_CA_SKIP_COMPILE=1")
 @pytest.mark.parametrize("kw", [{**UC, **ARCH2, **FULL}, ARCH2], ids=["uc_arch2_full", "arch2"])
@@ -578,6 +599,7 @@ def _teacher_blob(seed=15, with_ema=True, **kw):
     return blob
 
 
+@pytest.mark.integration
 def test_build_teacher_uses_own_config_and_ema():
     blob = _teacher_blob(**FULL)
     student_cfg = ModelConfig(d=32, layers=1, heads=2, **FULL, **UC, **ARCH2)
@@ -604,12 +626,14 @@ def test_build_teacher_uses_own_config_and_ema():
     assert T.teacher_model_config({"state": {}, "config": {}}, student_cfg) is student_cfg
 
 
+@pytest.mark.integration
 def test_build_teacher_macro_attend_mismatch():
     blob = _teacher_blob(macro_attend=True)
     with pytest.raises(SystemExit):
         T.build_teacher(blob, ModelConfig(d=32, layers=1, heads=2, **UC), torch.device("cpu"))
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("dedup", ["off", "all"])
 def test_cross_arch_teacher_kl(packed, dedup):
@@ -659,6 +683,7 @@ def test_cross_arch_teacher_kl(packed, dedup):
         assert all(q.grad is None for q in teacher.parameters())
 
 
+@pytest.mark.integration
 def test_minibatches_upk_attached():
     """train.minibatches：packed 且 unified_cand 时附上 upk_*（与直接算的相同），pk_* 照常；不打包或关时没有 upk_*。"""
     obs, modes = big_obs()
@@ -677,6 +702,7 @@ def test_minibatches_upk_attached():
         assert "pk_offsets" in b
 
 
+@pytest.mark.unit
 def test_search_kl_signature():
     import inspect
     from sts2rl.search_kl import SearchKL
@@ -685,6 +711,7 @@ def test_search_kl_signature():
 
 # ================================================================ 8. 载入与向后兼容
 
+@pytest.mark.integration
 def test_default_flags_off_and_no_new_params():
     cfg = ModelConfig()
     assert (cfg.unified_cand, cfg.cand_edge_bias, cfg.cand_zero_sum) == (False, False, False)
@@ -695,6 +722,7 @@ def test_default_flags_off_and_no_new_params():
     assert not any(k.startswith("ca_") for k in make_net(cand_edge_bias=True).state_dict())
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("extra", [UC, {"cand_attn": True, "cand_edge_bias": True}, {**UC, **ARCH2}])
 def test_new_modules_registered_last(extra):
     """新层放在最后注册：同一种子建网时，原有参数的随机初值逐位相同（旧配置的随机数序列不变），去掉新层后的名字顺序也不变。
@@ -708,6 +736,7 @@ def test_new_modules_registered_last(extra):
     assert all(k.startswith(("uc_", "ca_edge_")) for k in sb if k not in sa) and len(sb) > len(sa)
 
 
+@pytest.mark.integration
 def test_zero_sum_default_off_bitwise():
     """只开 cand_zero_sum 不建任何层；关时（默认）对数几率与改动前的写法逐位相同（同一组权重，cand_zero_sum 开关只在打分之后起作用）。"""
     a = make_net(seed=17, randomize=True, **FULL)
@@ -715,6 +744,7 @@ def test_zero_sum_default_off_bitwise():
     assert list(a.state_dict()) == list(b.state_dict())
 
 
+@pytest.mark.integration
 def test_load_state_compat():
     # 旧检查点（没有 uc_ / ca_edge_）载入新网络：缺的层保持初值，不报错
     old = make_net(seed=18, cand_attn=True)
@@ -742,6 +772,7 @@ def test_load_state_compat():
         assert torch.equal(l0, l1) and torch.equal(v0, v1)
 
 
+@pytest.mark.integration
 def test_optimizer_groups_and_muon():
     """学习端的参数组（照 train.main 的源码执行）：uc_ 各层单独成可开关组（排在 ca 之后，SWITCH_GROUPS 的 "uc"），ca_edge_mlp 在 ca 组；
     Muon 管 uc_in.weight（二维），不管 uc_type_emb / uc_mult_emb（一维）与 ca_edge_mlp。"""
@@ -764,6 +795,7 @@ def test_optimizer_groups_and_muon():
     assert ns0["uc_params"] == [] and len(ns0["groups"]) == len(groups) - 1
 
 
+@pytest.mark.integration
 def test_resume_turning_on_unified_cand_aligns_optimizer():
     """续训时新开 unified_cand（+ cand_attn）：Adam 状态按可开关组对齐，原有参数的状态逐位接上，ca、uc 两组从零开始。"""
     mc_old = ModelConfig(d=64, layers=1, heads=2, **NOREC)
@@ -802,6 +834,7 @@ def _baseline_model_path():
     return Path(p) if p and Path(p).exists() else None
 
 
+@pytest.mark.integration
 @pytest.mark.skipif(_baseline_model_path() is None, reason="没给 STS2_BASELINE_MODEL（改动前的 model.py）")
 @pytest.mark.parametrize("kw", [{}, FULL])
 def test_default_off_bitwise_vs_baseline(kw):
@@ -886,6 +919,7 @@ def ca_edge_net(seed=0, cross=True, **kw):
 
 # ---------------------------------------------------------------- 9.1 cand_attn_meta(cross=False)
 
+@pytest.mark.unit
 def test_meta_nocross_layout():
     """cross=False：只按候选数分桶（8、16、尾桶），core_idx / core_mask 为 None、K = 0；
     地图步 (n_cand ≤ 8, n_core = 65)、(2, 30)、(8, 80) 都并进 W = 8 的桶（cross 时它们单开 (8, 80)）。"""
@@ -917,6 +951,7 @@ def test_meta_nocross_layout():
     assert type(t[-1]) is M.CaTail
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("gaps", [False, True])
 @pytest.mark.parametrize("mult", [False, True])
 @pytest.mark.parametrize("edge", [False, True])
@@ -936,6 +971,7 @@ def test_meta_nocross_parity(gaps, mult, edge):
     assert g1["ctx"] is None or float(g1["ctx"].abs().sum()) == 0          # 没有交叉注意力：ctx 没有梯度
 
 
+@pytest.mark.integration
 def test_meta_nocross_on_cross_net_raises():
     """cand_attn_cross=True 的网络拿到 cross=False 的桶（没有 core_idx）：明确报错，不悄悄算错。"""
     net = ca_edge_net(seed=32, cross=True)
@@ -945,6 +981,7 @@ def test_meta_nocross_on_cross_net_raises():
         net._cand_attn(_meta(b, cross=False), zc, ctx, cmac)
 
 
+@pytest.mark.integration
 def test_minibatches_nocross_ca_groups():
     """train.minibatches(cand_attn_cross=False)：桶与直接算的相同、不带 core_idx / core_mask；默认（True）与改动前相同。"""
     obs, modes = big_obs()
@@ -963,6 +1000,7 @@ def test_minibatches_nocross_ca_groups():
 
 # ---------------------------------------------------------------- 9.2 pk_* 按需（need_pk / need_upk / batch_needs）
 
+@pytest.mark.unit
 def test_batch_needs():
     legacy = ModelConfig(d=32, layers=1, heads=2)
     uc = ModelConfig(d=32, layers=1, heads=2, **UC, cand_attn=True, cand_attn_cross=False)
@@ -974,6 +1012,7 @@ def test_batch_needs():
     assert T.batch_needs(legacy, uc) == {"need_pk": True, "need_upk": True, "cand_attn_cross": False}
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("dedup", ["off", "all"])
 def test_minibatches_need_pk_false(dedup):
     """minibatches(unified_cand=True, need_pk=False)：不附 pk_*、照附 upk_*（与直接算的相同）；架构 1 学生（打包路径）的输出、梯度逐位相同。
@@ -1007,6 +1046,7 @@ def test_minibatches_need_pk_false(dedup):
         assert grad_maxdiff(g0, g1) == 0.0
 
 
+@pytest.mark.unit
 def test_search_kl_need_flags():
     """SearchKL：need_pk / need_upk / cand_attn_cross 的默认值与改动前相同（pk_* 总附、upk_* 跟 unified_cand、cross=True）。"""
     import inspect
@@ -1025,6 +1065,7 @@ def _force_multi(net):
     return n2
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("kw", [UC, {**UC, **ARCH2}, {**UC, **ARCH2, **FULL}], ids=["uc", "uc_arch2", "uc_arch2_full"])
 @pytest.mark.parametrize("dedup", ["off", "all"])
 def test_single_group_fast_path_parity(kw, dedup):
@@ -1056,6 +1097,7 @@ def test_single_group_fast_path_parity(kw, dedup):
         assert x.shape == y.shape and torch.equal(x, y)
 
 
+@pytest.mark.unit
 def test_single_group_empty_candidates():
     """C = 0（全是局面视图 / 已结束 / 只有牌组）：快路径不碰空张量的 bincount / argsort / max，结果与一般路径、打包路径一致。"""
     net = uc_net(seed=35, **ARCH2).eval()
@@ -1073,6 +1115,7 @@ def test_single_group_empty_candidates():
         assert torch.isfinite(x).all() and maxdiff(x, y) == 0.0 and maxdiff(x, z) < 1e-5
 
 
+@pytest.mark.unit
 def test_single_group_permuted_and_partial_fallback():
     """순서가 바뀐 단일 그룹도 일반 경로로 계산한다.
     一组不含全部步、或多组时不走快路径（回到一般路径）。"""
@@ -1128,6 +1171,7 @@ def _compact_slots(b):
 SPECS_ACTOR = [(7, 12), (3, 10), (12, 14), (0, 9), (5, 0), (1, 65), (9, 13), (2, 11), (6, 16), (4, 12), (8, 20), (5, 12), (11, 9), (3, 15), (6, 12), (2, 8)]
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("cross", [True, False])
 @pytest.mark.parametrize("mult", [False, True])
 @pytest.mark.parametrize("specs", [SPECS_ACTOR, SPECS_ALL], ids=["actor16", "all_buckets"])
@@ -1152,6 +1196,7 @@ def test_dense_width_compaction_parity(cross, mult, specs):
     assert float(g_new["ca_edge_mlp.0.weight"].abs().sum()) > 0
 
 
+@pytest.mark.unit
 def test_dense_width_compaction_unsorted_and_empty():
     """候选行不按步排序（一般布局）同样一致；一个候选都没有时返回 [0]。"""
     net = ca_edge_net(seed=38)
@@ -1170,6 +1215,7 @@ def test_dense_width_compaction_unsorted_and_empty():
     assert net._cand_attn(e, zc, ctx, cmac).shape == (0,)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("kw", [{}, UC], ids=["legacy", "uc"])
 def test_dense_width_compaction_forward_all(kw):
     """整个网络（真实组批，去重留下空槽位）：不分桶的 forward_all 与分桶的对数几率、价值、梯度一致，forward_infer 与 forward_all 逐位相同。"""
@@ -1187,6 +1233,7 @@ def test_dense_width_compaction_forward_all(kw):
     assert torch.equal(la, li) and torch.equal(va, vi)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("mask", [[], [False]*5, [True]*5, [True, False, False, True, False]],
                          ids=["empty", "combat", "macro", "mixed"])
 @pytest.mark.parametrize("k", [0, 128])
@@ -1221,6 +1268,7 @@ def test_split_indexed_parity(mask, k):
         assert torch.count_nonzero(rows.grad[unused]) == 0
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize("k", [0, 128])
 def test_split_autocast_dtype(device, k):
@@ -1234,6 +1282,7 @@ def test_split_autocast_dtype(device, k):
         assert result.dtype == heads[0](x).dtype == heads[1](x).dtype == torch.bfloat16
 
 
+@pytest.mark.integration
 @pytest.mark.slow
 @pytest.mark.skipif(SKIP_COMPILE, reason="STS2_CA_SKIP_COMPILE=1")
 def test_forward_all_compiles_split(monkeypatch):
@@ -1250,6 +1299,7 @@ def test_forward_all_compiles_split(monkeypatch):
     torch.testing.assert_close(actual[3]["hl_logits"], expected[3]["hl_logits"])
 
 
+@pytest.mark.integration
 def test_precomputed_dense_indices_and_edge_bias():
     obs, modes = big_obs()
     net = uc_net(**ARCH2, cand_attn_cross=False)
@@ -1272,6 +1322,7 @@ def test_precomputed_dense_indices_and_edge_bias():
     torch.testing.assert_close(original, shuffled, rtol=0, atol=0)
 
 
+@pytest.mark.integration
 @pytest.mark.slow
 def test_packed_forward_dynamic_bucket_layout():
     from torch._dynamo.testing import CompileCounter
@@ -1374,6 +1425,7 @@ def _cpu_stress_net(net):
     return net
 
 
+@pytest.mark.integration
 @pytest.mark.slow
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA SDPA 필요"))])
@@ -1414,6 +1466,7 @@ def test_run8_packed_compile_stability(device):
         torch._dynamo.reset()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("sizes", [[0], [3, 9, 17], [4, 6]])
 def test_packed_scratch_rows_gradients(sizes):
     net = packed_cpu(uc_net(**ARCH2, cand_attn_cross=False))

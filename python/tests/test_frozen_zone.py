@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.integration
+
 ROOT = Path(__file__).resolve().parents[2]
 BASELINE = ROOT / "tools" / "refactor_gate" / "baseline" / "f0.json"
 N_FUNCS, N_CONSTS = 56, 36

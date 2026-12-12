@@ -9,6 +9,8 @@ from sts2rl.train import (align_opt_groups, hl_target, load_resume_weights,
                           save_checkpoint, switch_groups_of)
 from test_cand_attn import _train_groups, batch_of, make_net, mixed_obs
 
+pytestmark = pytest.mark.integration
+
 
 def network(enabled=True):
     return make_net(d=64, value_hl=True, public_value_head=True, public_value_hl=enabled,

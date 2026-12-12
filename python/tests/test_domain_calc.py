@@ -93,6 +93,7 @@ def _net(seed=0, dc=False, **kw):
 
 # ================================================================ 조립
 
+@pytest.mark.integration
 def test_default_off_bit_identical(monkeypatch):
     obs, modes = _obs()
     r = Ragged.from_obs(obs, modes)
@@ -125,6 +126,7 @@ def test_default_off_bit_identical(monkeypatch):
     _net(dc=False); assert FEAT.DOMAIN_CALC is False
 
 
+@pytest.mark.unit
 def test_next_hand_hypergeometric():
     X, Y, _ = _ids()
     atk = lambda z, **f: card(X, z, f0=1.0, f5=6.0, f6=0.0, **f)
@@ -150,6 +152,7 @@ def test_next_hand_hypergeometric():
     assert np.all(g2[0, :5] == 0) and np.all(g2[1, :20] == 0)
 
 
+@pytest.mark.unit
 def test_deck_curve_and_candidate_copies():
     X, Y, _ = _ids()
     o = _ooc_card_frame()
@@ -169,6 +172,7 @@ def test_deck_curve_and_candidate_copies():
     assert np.all(cb == 0)
 
 
+@pytest.mark.unit
 def test_public_only_and_dedup_rows():
     obs, modes = _obs()
     r = Ragged.from_obs(obs, modes)
@@ -185,6 +189,7 @@ def test_public_only_and_dedup_rows():
     assert np.array_equal(dd.cand_dc, full.cand_dc[keep == np.arange(len(keep))])
 
 
+@pytest.mark.integration
 def test_attend_and_xmem_collate():
     obs, modes = _obs()
     for kw in (dict(attend=True), dict(xmem=True), dict(attend=True, xmem=True)):
@@ -192,6 +197,8 @@ def test_attend_and_xmem_collate():
         assert b.glob_dc.shape[0] == len(b.glob_tok) and b.cand_dc.shape[0] == len(b.cand_step)
 
 
+@pytest.mark.integration
+@pytest.mark.perf
 def test_assembly_speed_128_frames():
     """CPU 조립 비용(목표 1 ms 미만, 공유 VM 잡음을 감안해 테스트는 5 ms 상한만 건다)."""
     import time
@@ -227,6 +234,7 @@ def _assert_same(a: dict, b: dict):
         assert torch.equal(a[k], b[k]), (k, float((a[k] - b[k]).nan_to_num().abs().max()))
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("arch", ["run9", "a1", "plain"])
 def test_step0_exact_identity(arch):
     kw = {"run9": {}, "a1": dict(A1), "plain": dict(unified_cand=False, cand_attn=False, cand_edge_bias=False, cand_zero_sum=False)}[arch]
@@ -250,6 +258,7 @@ def test_step0_exact_identity(arch):
         on.forward_all(b_off)
 
 
+@pytest.mark.integration
 def test_nonzero_gradient_flow():
     net = _net(0, dc=True).train()
     with torch.no_grad():
@@ -268,6 +277,7 @@ def test_nonzero_gradient_flow():
     assert int(gg[:, :20].count_nonzero()) > 0 and int(gg[:, 26:].count_nonzero()) > 0
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("v4", [False, True])
 @torch.no_grad()
 def test_cuda_graph_runner_cpu_parity(v4):
@@ -289,6 +299,7 @@ def test_cuda_graph_runner_cpu_parity(v4):
     assert runner.fallbacks == 0
 
 
+@pytest.mark.integration
 def test_packed_attention_path_parity():
     """학습기 fast=True(打包注意力) 경로도 전역 기록의 dc 가산을 똑같이 본다(CPU 대체 SDPA)."""
     net = _net(1, dc=True, unified_cand=False, cand_attn=False, cand_edge_bias=False, cand_zero_sum=False)
@@ -303,6 +314,7 @@ def test_packed_attention_path_parity():
 
 # ================================================================ 무손실 재개(옵티마이저)
 
+@pytest.mark.integration
 def test_dc_group_is_adam_tail_and_not_muon():
     net = _net(0, dc=True)
     cfg = dataclasses.replace(TrainConfig(), model=net.cfg, optimizer="muon")
@@ -321,6 +333,7 @@ def test_dc_group_is_adam_tail_and_not_muon():
     O.align_opt_groups(sd, ["pub_hl"], ["pub_hl", "dc"], [1, 1, 1])
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("schedule_free", [False, True])
 def test_lossless_resume_into_domain_calc(tmp_path, schedule_free):
     """공개 HL(value_pub_hl)이 있는 끈 검사점(v5200·v7000 형) → domain_calc=True: opt·opt_sf·muon(sf) 상태와 그룹 초매개변수 보존."""
@@ -388,6 +401,7 @@ def test_lossless_resume_into_domain_calc(tmp_path, schedule_free):
 
 # ================================================================ 실물 v5200_full.pt(있을 때만)
 
+@pytest.mark.e2e
 @pytest.mark.skipif(not CKPT.exists(), reason=f"{CKPT} 없음(REFACTOR_GATE 캐시)")
 def test_real_checkpoint_resume_and_step0(tmp_path):
     """실제 재개 경로(plan_ownership → build_adam → load_resume → finish_optimizers)를 같은 검사점으로 끈 망·켠 망 두 번 밟아
@@ -429,6 +443,7 @@ def test_real_checkpoint_resume_and_step0(tmp_path):
     _assert_same(_outs(n0, _batch(obs, modes, False, **kw)), _outs(n1, _batch(obs, modes, True, **kw)))
 
 
+@pytest.mark.unit
 def test_contract_and_teacher_flags():
     from sts2eval.contract import EvalContract
     net = _net(0, dc=False)
@@ -449,6 +464,7 @@ def test_contract_and_teacher_flags():
         build_teacher({"config": {"model": {**dataclasses.asdict(net.cfg), "domain_calc": True}}, "state": {}}, net.cfg, "cpu")
 
 
+@pytest.mark.integration
 @pytest.mark.slow
 def test_compiled_forward_backward_cpu():
     """학습기 컴파일 경로(torch.compile(forward_all, dynamic=True))에서도 eager 와 같은 출력, 유한한 기울기, dc.* 기울기 0 아님."""

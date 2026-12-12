@@ -47,11 +47,13 @@ def entry(seed="HC0000001", act=0, floor=9, actions=(0, 1, 0), death=15) -> dict
 
 # ---------------------------------------------------------------- 설정
 
+@pytest.mark.unit
 def test_config_default_is_off():
     c = TrainConfig.from_args([])
     assert c.hard_case_frac == 0.0 and c.hard_case_bank == ""
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("frac", ["0.01", "0.5"])
 def test_config_accepts_bounds_with_rust(frac, tmp_path):
     c = TrainConfig.from_args(["--env-backend", "rust", "--hard-case-frac", frac, "--hard-case-bank", "b.jsonl"])
@@ -61,6 +63,7 @@ def test_config_accepts_bounds_with_rust(frac, tmp_path):
     assert TrainConfig.from_args(["--config", str(p)]).hard_case_frac == float(frac)
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("argv", [
     ["--env-backend", "rust", "--hard-case-frac", "-0.1", "--hard-case-bank", "b"],
     ["--env-backend", "rust", "--hard-case-frac", "0.51", "--hard-case-bank", "b"],
@@ -74,6 +77,7 @@ def test_config_rejected(argv):
         TrainConfig.from_args(argv)
 
 
+@pytest.mark.unit
 def test_config_rejects_run_start_probs_with_hard_case(tmp_path):
     p = tmp_path / "cfg.json"
     p.write_text(json.dumps({"env_backend": "rust", "hard_case_frac": 0.2, "hard_case_bank": "b.jsonl", "run_start_probs": [0.5, 0.5, 0.0]}))
@@ -83,6 +87,7 @@ def test_config_rejects_run_start_probs_with_hard_case(tmp_path):
 
 # ---------------------------------------------------------------- 은행
 
+@pytest.mark.integration
 def test_bank_matching_header_loads_and_samples(tmp_path):
     p = tmp_path / "b.jsonl"
     H.write_bank(p, header(), [entry("HC0000001"), entry("HC0000002", act=1, floor=22)])
@@ -97,6 +102,7 @@ def test_bank_matching_header_loads_and_samples(tmp_path):
     assert not list(tmp_path.glob(".*tmp"))
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("key,value", [("engine_commit", "f" * 40), ("adapter_source_sha256", "b" * 64), ("game_mode", "dread"),
                                        ("ascension", 9), ("character", "DEFECT"), ("route_summary", False)])
 def test_bank_mismatch_refused(tmp_path, key, value):
@@ -106,6 +112,7 @@ def test_bank_mismatch_refused(tmp_path, key, value):
         H.HardCaseBank(p, META)
 
 
+@pytest.mark.integration
 def test_bank_requires_header(tmp_path):
     p = tmp_path / "b.jsonl"
     p.write_text(json.dumps(entry()) + "\n")
@@ -123,6 +130,7 @@ def _touch(p: Path, text: str, ns: int) -> None:
     os.utime(p, ns=(ns, ns))
 
 
+@pytest.mark.integration
 def test_bank_hot_reload_partial_lines_and_bad_replacement(tmp_path):
     p = tmp_path / "b.jsonl"
     lines = lambda *es, **h: "".join(json.dumps(x) + "\n" for x in (header(**h), *es))
@@ -143,6 +151,7 @@ def test_bank_hot_reload_partial_lines_and_bad_replacement(tmp_path):
     assert not bank.reload() and len(bank) == 1
 
 
+@pytest.mark.integration
 def test_bank_empty_and_cut_flag_warning(tmp_path):
     p = tmp_path / "b.jsonl"
     H.write_bank(p, header(), [])
@@ -152,6 +161,7 @@ def test_bank_empty_and_cut_flag_warning(tmp_path):
     assert any("cut_flags" in m for m in log)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("seed", ["W1_0001", "w1abc", "RV1_3", "VAL0000", "CANARY7", "EVAL000"])
 def test_bank_refuses_eval_prefix_seeds(tmp_path, seed):
     with pytest.raises(H.HardCaseError):
@@ -162,6 +172,7 @@ def test_bank_refuses_eval_prefix_seeds(tmp_path, seed):
         H.HardCaseBank(p, META)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("pool", ["W1", "RV1"])
 def test_bank_refuses_fixed_eval_pool_seeds(tmp_path, pool):
     """W1·RV1 풀의 실제 시드는 접두사가 없는 임의 문자열이다."""
@@ -272,6 +283,7 @@ HC_REQ_KEYS = {"replay", "reseed_ooc", "fallback_seed"}
 HC_ITEM_KEYS = {"hard_case", "hc_fallback", "hc_mismatch"}
 
 
+@pytest.mark.integration
 def test_actor_frac_zero_adds_nothing(tmp_path, monkeypatch):
     monkeypatch.setattr(H.HardCaseBank, "for_config", classmethod(lambda *a: pytest.fail("bank opened with frac=0")))
     r = _run_actor(tmp_path, monkeypatch, 0.0, runs=6)
@@ -283,6 +295,7 @@ def test_actor_frac_zero_adds_nothing(tmp_path, monkeypatch):
     assert len(r.added) == 6 and len(r.probed) == 12
 
 
+@pytest.mark.integration
 def test_actor_hard_case_runs_are_separated(tmp_path, monkeypatch):
     r = _run_actor(tmp_path, monkeypatch, 0.5, runs=24)
     hc = [q for q in r.reqs if "replay" in q]
@@ -308,6 +321,7 @@ def test_actor_hard_case_runs_are_separated(tmp_path, monkeypatch):
     assert {cur_key(t) for t in done_hc} == {"mid"} and {cur_key(t) for t in done} == {"run"}
 
 
+@pytest.mark.integration
 def test_actor_fallback_counts_as_normal_run(tmp_path, monkeypatch, capsys):
     r = _run_actor(tmp_path, monkeypatch, 0.5, runs=16, hc_ok=False)
     n_hc = sum("replay" in q for q in r.reqs)
@@ -318,6 +332,7 @@ def test_actor_fallback_counts_as_normal_run(tmp_path, monkeypatch, capsys):
     assert "hard-case 재생 실패" in capsys.readouterr().out
 
 
+@pytest.mark.integration
 def test_actor_mismatch_counts_as_normal_run(tmp_path, monkeypatch, capsys):
     r = _run_actor(tmp_path, monkeypatch, 0.5, runs=16, hc_ok=True, hc_mismatch=True)
     n_hc = sum("replay" in q for q in r.reqs)
@@ -331,11 +346,13 @@ def test_actor_mismatch_counts_as_normal_run(tmp_path, monkeypatch, capsys):
     assert rec["hc_mismatch"] == n_hc and rec["hc_n"] == 0
 
 
+@pytest.mark.integration
 def test_actor_reply_without_marker_is_an_error(tmp_path, monkeypatch):
     with pytest.raises(H.HardCaseError, match="hard_case.ok"):
         _run_actor(tmp_path, monkeypatch, 0.5, hc_ok=None)
 
 
+@pytest.mark.integration
 def test_actor_requires_rust_backend(tmp_path, monkeypatch):
     cfg = TrainConfig(run_dir=str(tmp_path), character="FOOL", hard_case_frac=0.2, hard_case_bank="b",
                       model=ModelConfig(d=32, layers=1, heads=2))
@@ -363,6 +380,7 @@ def _record(cfg, ended):
     return rec
 
 
+@pytest.mark.unit
 def test_record_separates_hard_case_win_rate(tmp_path, monkeypatch):
     r = _run_actor(tmp_path, monkeypatch, 0.5, runs=24)
     ended = [slim_summary(t) for t in r.ended]          # 비동기 조립 경로에서도 표지가 남는다
@@ -376,6 +394,7 @@ def test_record_separates_hard_case_win_rate(tmp_path, monkeypatch):
     assert _record(r.cfg, ended)["hc_fallback"] == 1
 
 
+@pytest.mark.unit
 def test_record_has_no_hard_case_keys_when_off(tmp_path, monkeypatch):
     r = _run_actor(tmp_path, monkeypatch, 0.0, runs=4)
     rec = _record(r.cfg, r.ended)
@@ -384,6 +403,7 @@ def test_record_has_no_hard_case_keys_when_off(tmp_path, monkeypatch):
 
 # ---------------------------------------------------------------- scout
 
+@pytest.mark.unit
 @pytest.mark.parametrize("prefix,start", [("W1", 0), ("RV1_", 0), ("val", 0), ("CANARY", 0), ("EVAL", 0), ("W", 1_000_000),
                                           ("RV", 1_000_000)])
 def test_scout_forbids_eval_seed_prefixes(prefix, start):
@@ -391,6 +411,7 @@ def test_scout_forbids_eval_seed_prefixes(prefix, start):
         SCOUT.scout_seeds(prefix, start, 3)
 
 
+@pytest.mark.integration
 def test_scout_cli_rejects_eval_prefix_before_loading(tmp_path):
     with pytest.raises(SystemExit, match="평가 시드"):
         SCOUT.main(["--ckpt", str(tmp_path / "missing.pt"), "--out", str(tmp_path / "b.jsonl"), "--seeds-prefix", "W1"])
@@ -398,12 +419,14 @@ def test_scout_cli_rejects_eval_prefix_before_loading(tmp_path):
     assert SCOUT.scout_seeds("HC", 5, 2) == ["HC0000005", "HC0000006"]
 
 
+@pytest.mark.unit
 def test_scout_defaults():
     a = SCOUT.parse_args(["--ckpt", "c", "--out", "o"])
     assert (a.seeds_prefix, a.start_seed, a.num_runs, a.workers, a.envs_per_worker) == ("HC", 0, 5000, 8, 16)
     assert (a.floor_min, a.floor_max, a.max_per_run, a.route_summary, a.game_mode, a.device) == (12, 46, 3, True, "standard", "cpu")
 
 
+@pytest.mark.unit
 def test_scout_select_snapshots():
     c = list(range(25))
     assert SCOUT.select_snapshots(c, 3) == [0, 12, 24] and SCOUT.select_snapshots(c[:2], 3) == [0, 1]
@@ -453,6 +476,7 @@ def _scout_run(seeds, envs=2, **kw):
     return got, made
 
 
+@pytest.mark.integration
 def test_scout_saves_only_lost_runs_within_floor_range():
     got, _ = _scout_run(["HC1L", "HC2W", "HC3S", "HC4L", "HC5W"])
     by = {r["seed"]: r for r in got}
@@ -465,6 +489,7 @@ def test_scout_saves_only_lost_runs_within_floor_range():
     assert len(_scout_run(["HC1L"], max_per_run=2)[0][0]["entries"]) == 2
 
 
+@pytest.mark.integration
 def test_scout_restarts_after_engine_failure():
     got, made = _scout_run(["HC1L", "HC2L", "HC3L", "HC4L"], fail_at=3)
     assert len(made) == 2
@@ -472,6 +497,7 @@ def test_scout_restarts_after_engine_failure():
     assert sorted(r["seed"] for r in got if "entries" in r) == ["HC3L", "HC4L"]
 
 
+@pytest.mark.integration
 def test_scout_picks_weights():
     full = {"opt": 1, "state": {"w": 1}, "ema": {"w": 2}, "sf_x": {"w": 3}}
     assert SCOUT.pick_weights(full, "auto") == "sf_x"
@@ -492,6 +518,7 @@ def _envd() -> Path:
     return Path(p)
 
 
+@pytest.mark.e2e
 def test_scout_real_engine_bank_replays_and_loads(tmp_path):
     """작은 무작위 망으로 scout를 돌린다. 은행의 행동을 그대로 걸어가면 기록한 층의 지도 결정에 닿고, 학습 설정으로 열린다."""
     from sts2env.rust_collector import RustCollector

@@ -13,6 +13,8 @@ import sts2trace as st  # noqa: E402
 from sts2rl import hard_case as H  # noqa: E402
 from sts2trace import exporter, importer, seedguard  # noqa: E402
 
+pytestmark = pytest.mark.integration
+
 KEY = {"arm": "g", "asc": 10, "character": "FOOL"}
 
 

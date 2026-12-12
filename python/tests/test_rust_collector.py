@@ -36,12 +36,14 @@ def cfg(tmp_path):
     return cfg
 
 
+@pytest.mark.integration
 def test_unsupported_setting(cfg):
     cfg.luck_cv = True
     with pytest.raises(EngineError, match="luck_cv"):
         RustCollector(cfg, subprocess.DEVNULL)
 
 
+@pytest.mark.e2e
 def test_snapshot_boss_practice(cfg):
     with closing(RustCollector(cfg, subprocess.DEVNULL)) as env:
         env.send(0, dict(op="reset", mode="run", character="FOOL", ascension=10,
@@ -64,6 +66,7 @@ def test_snapshot_boss_practice(cfg):
         assert practice.in_combat and practice.hp == obs.hp and practice.bosses[0] > 0
 
 
+@pytest.mark.e2e
 def test_actor_rollouts(tmp_path, cfg):
     weights = tmp_path / "weights.pt"
     with torch.random.fork_rng(devices=[]):
@@ -103,7 +106,11 @@ def test_actor_rollouts(tmp_path, cfg):
         server = Path("/proc") / children[0]
         assert (server / "exe").resolve() == Path(cfg.rust_bin).resolve()
         actor.terminate()
+        deadline = time.monotonic() + 5
         actor.join(5)
+        # 액터가 끝나도 서버의 종료와 /proc 정리가 뒤따를 수 있다.
+        while server.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
         assert not server.exists()
     finally:
         stop.set()
@@ -115,6 +122,7 @@ def test_actor_rollouts(tmp_path, cfg):
     assert actor.exitcode == 0
 
 
+@pytest.mark.e2e
 def test_three_rank_resume(tmp_path, cfg):
     path = tmp_path / "config.json"
     checkpoint = tmp_path / "latest.pt"

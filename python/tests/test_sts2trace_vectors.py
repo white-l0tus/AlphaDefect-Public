@@ -19,6 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import sts2trace as st  # noqa: E402
 from sts2trace import codec, schema  # noqa: E402
 
+pytestmark = pytest.mark.integration
+
 REPO = Path(__file__).resolve().parents[2]
 VECTOR_DIR = next((p for p in (Path(os.environ.get("STS2TRACE_VECTORS") or "/nonexistent"),
                                REPO.parent / "spire-mentor/sts2-rs/crates/sts2-trace/tests/vectors")

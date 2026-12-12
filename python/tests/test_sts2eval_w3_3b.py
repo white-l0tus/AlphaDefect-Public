@@ -111,12 +111,14 @@ def drive(hook, seeds=("S",)):
 
 # ------------------------------------------------------- OocRegretHook ----
 
+@pytest.mark.unit
 def test_top2_skips_invalid_and_breaks_ties_by_index():
     assert top2(np.array([0.0, -np.inf, 0.5, 0.5]), 4) == (2, 3, 0.0)
     assert top2(np.array([1.0, -np.inf]), 2) is None
     assert top2(np.array([0.0, -0.25, 9.0]), 2) == (0, 1, 0.25)          # num_actions 밖 열은 보지 않는다
 
 
+@pytest.mark.unit
 def test_stable_hash_sampling_is_deterministic():
     assert stable_hash("a", 3) == stable_hash("a", 3) != stable_hash("a", 4)
     h = OocRegretHook(stride=7)
@@ -127,6 +129,7 @@ def test_stable_hash_sampling_is_deterministic():
     assert {Cap.REPLAY, Cap.BRANCH, Cap.FIRST} <= OocRegretHook.requires
 
 
+@pytest.mark.integration
 def test_hook_spawns_crn_pairs_for_ooc_decisions_only():
     recs, pool = drive(OocRegretHook(stride=1, worlds=4))
     parent = next(r for r in recs if r["key"]["parent"] is None)
@@ -145,6 +148,7 @@ def test_hook_spawns_crn_pairs_for_ooc_decisions_only():
     assert json.loads(child["key"]["parent"])["seed"] == "S" and child["key"]["tag"]["probe"] == "ooc_regret"
 
 
+@pytest.mark.integration
 def test_hook_threshold_keeps_contested_only():
     _, pool = drive(OocRegretHook(stride=1, worlds=2, threshold=0.3))
     kids = [s for s in pool.specs if s.first is not None]
@@ -153,6 +157,7 @@ def test_hook_threshold_keeps_contested_only():
     assert {s.tag["kind"] for s in pool.specs if s.first is not None} == {"CARD_REWARD"}
 
 
+@pytest.mark.integration
 def test_end_to_end_regret_aggregation():
     recs, _ = drive(OocRegretHook(stride=1, worlds=4), seeds=("S", "U"))
     s = aggregate_ooc_regret(recs)
@@ -172,6 +177,7 @@ def _child(parent, step, rank, world, win, *, played=None, margin=0.1, stuck=Fal
     return {"key": {"parent": parent, "seed": "S", "tag": tag}, "result": {"win": win, "stuck": stuck}, "hooks": {}}
 
 
+@pytest.mark.unit
 def test_aggregate_crn_pairing_split_half_and_played_rank():
     # 월드 3의 2순위가 정체: 그 월드는 짝에서 빠진다. 남은 월드 0–2, 5에서 두 후보가 같다 → 이득 0
     recs = [_child("P", 4, r, w, w % 2 == 0, stuck=(r == 1 and w == 3)) for r in (0, 1) for w in (0, 1, 2, 3, 5)]
@@ -187,6 +193,7 @@ def test_aggregate_crn_pairing_split_half_and_played_rank():
     assert s["all"]["per_run"] == pytest.approx(1.0 * 1 / 1 * 7)
 
 
+@pytest.mark.unit
 def test_aggregate_split_half_is_not_fooled_by_noise():
     # 월드마다 승자가 엇갈리는 순수 잡음: 전 월드 최대는 위로 치우치지만(naive > 0) 절반 선택의 이득은 평균 0 근처
     rng = np.random.default_rng(0)
@@ -219,11 +226,13 @@ def run_line(seed, fights=()):
             "fights": list(fights), "s": 1.5}
 
 
+@pytest.mark.unit
 def test_on_bf16_grid():
     assert on_bf16_grid(1.5) and on_bf16_grid(0.75390625) and on_bf16_grid(-3.0)
     assert not on_bf16_grid(f32(0.7312345)) and not on_bf16_grid(0.0) and not on_bf16_grid(math.nan)
 
 
+@pytest.mark.unit
 def test_jitter_curse_cliff_from_synthetic_decisions():
     rows = [
         # 결정론적 그리디 수: 모든 월드 q1이 같다 → 지터 abs(V − Q1) = 0.03
@@ -243,6 +252,7 @@ def test_jitter_curse_cliff_from_synthetic_decisions():
     assert s["cliff"]["real_drift"]["n"] == 1 and s["cliff"]["real_drift"]["mean"] == pytest.approx(0.4)
 
 
+@pytest.mark.unit
 def test_tie_rate_and_lattice_detect_bf16():
     rng = np.random.default_rng(1)
 
@@ -274,6 +284,7 @@ def test_tie_rate_and_lattice_detect_bf16():
     assert lint_markdown(rep.markdown) == [] and "경합 형제 동점률" in rep.markdown
 
 
+@pytest.mark.unit
 def test_adapter_groups_decisions_and_drops_unfinished_runs():
     raw = [dec("A", 1.0, [[1.0] * 4, [0.9] * 4]), run_line("A"),
            dec("B", 1.0, [[1.0] * 4, [0.9] * 4]), dec("B", 2.0, [[2.0] * 4, [1.9] * 4]), run_line("B", [{"v_last": 1, "v_post": 0.5}]),
@@ -286,6 +297,7 @@ def test_adapter_groups_decisions_and_drops_unfinished_runs():
     assert a == b and a["decisions"] == 3 and a["cliff"]["real_drift"]["n"] == 1
 
 
+@pytest.mark.integration
 def test_value_audit_driver_command_and_chunk(tmp_path, monkeypatch):
     seeds = tmp_path / "W1.json"
     seeds.write_text(json.dumps({"seeds": ["skip", "A", "B"]}))

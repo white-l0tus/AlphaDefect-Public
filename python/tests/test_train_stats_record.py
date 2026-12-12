@@ -22,6 +22,8 @@ import sts2rl.aux_phases as AP  # noqa: E402
 import sts2rl.train as T  # noqa: E402
 import sts2rl.train_stats as TS  # noqa: E402
 
+pytestmark = pytest.mark.integration
+
 
 def _calls(fn, name: str) -> list[ast.Call]:
     tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))

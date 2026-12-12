@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -49,6 +50,7 @@ def _softmax_max(logits: np.ndarray) -> np.ndarray:
     return p.max(-1)
 
 
+@pytest.mark.unit
 def test_policy_pmax_matches_softmax_with_masks_and_single_candidate():
     g = torch.Generator().manual_seed(0)
     logits = torch.randn(64, 12, generator=g) * 3
@@ -67,6 +69,7 @@ def test_policy_pmax_matches_softmax_with_masks_and_single_candidate():
     assert A.policy_pmax(ext)[0] == 1.0
 
 
+@pytest.mark.unit
 def test_policy_pmax_ignores_temperature_forced_action_and_rng():
     """pmax 는 T=1 원 로짓의 함수다: 표본화 온도·뽑힌/강제 행동과 무관하고, 호출 여부가 표본화 난수열을 바꾸지 않는다."""
     g = torch.Generator().manual_seed(1)
@@ -98,6 +101,7 @@ def test_policy_pmax_ignores_temperature_forced_action_and_rng():
     assert np.array_equal(A.policy_pmax(logits), pm) and acts.sum() == 0
 
 
+@pytest.mark.unit
 def test_trajectory_slot_and_config_default_off():
     t = A.Trajectory(A.MODE_COMBAT, 0, {})
     assert t.pmax == [] and "pmax" in A.Trajectory.__slots__
@@ -125,6 +129,7 @@ def _prep(cfg, n_batches=2, seed=3, **kw):
     return [T.collect_and_prep(st, src, 10 + i, cfg, **{**PREP_KW, **kw}) for i in range(n_batches)]
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("kw", [dict(), dict(combat_value_frac=0.5), dict(macro_cross_segment=False, run_group=1), dict(combat_only_pi=True)])
 def test_prep_bit_identical_with_telemetry_on_off(kw):
     np.random.seed(99)
@@ -145,6 +150,7 @@ def test_prep_bit_identical_with_telemetry_on_off(kw):
         assert set(a.per_step) == set(b.per_step) and "pmax" not in b.per_step      # 학습 배치 딕셔너리에 새 키 없음
 
 
+@pytest.mark.integration
 def test_stage0_dict_is_json_ready_and_has_all_keys():
     B = _prep(make_cfg(stage0_telemetry=True), n_batches=1)[0]
     assert tuple(B.stage0) == STAGE0_KEYS
@@ -156,10 +162,11 @@ def test_stage0_dict_is_json_ready_and_has_all_keys():
     assert set(s["kind"]) <= {d.name for d in DecisionKind}
 
 
+@pytest.mark.integration
 def test_stage0_survives_shared_memory_round_trip():
     from sts2rl.prep_worker import pack_batch, unpack_batch
     B = _prep(make_cfg(stage0_telemetry=True), n_batches=1)[0]
-    meta, h = pack_batch(B, "sts2prep_test_prop5_stage0")
+    meta, h = pack_batch(B, f"sts2prep_test_prop5_stage0_{os.getpid()}")
     try:
         U = unpack_batch(meta)
         same(B.stage0, U.stage0, "stage0")
@@ -173,6 +180,7 @@ def test_stage0_survives_shared_memory_round_trip():
                 pass
 
 
+@pytest.mark.integration
 def test_legacy_trajectories_without_pmax():
     """pmax 키가 없는 궤적만 오면(구 액터): 학습은 그대로이고 계측의 pmax 항목만 None, OOC 항목은 계산된다."""
     items = make_items(3, version=10, n_groups=40, n_combat=80)
@@ -230,6 +238,7 @@ def _ppo_step(net, B):
     return logits.detach().clone(), loss.detach().clone(), {n: p.grad.clone() for n, p in net.named_parameters() if p.grad is not None}
 
 
+@pytest.mark.integration
 def test_real_net_ppo_step_bit_identical_with_telemetry_on_off():
     net, items_a = _real_items()
     _, items_b = _real_items()
@@ -256,6 +265,7 @@ def _masks(n, **over):
     return base
 
 
+@pytest.mark.unit
 def test_pmax_stats_exact_eligibility_and_kappa():
     #            0     1     2     3     4     5     6     7     8     9    10    11
     pmax = np.array([1.0, 0.995, 0.985, 0.97, 0.96, 0.5, 0.999, 0.999, 0.999, 0.999, np.nan, 0.999], np.float32)
@@ -280,6 +290,7 @@ def test_pmax_stats_exact_eligibility_and_kappa():
     assert s["kappa_t99_k25"] == pytest.approx(1 - 2 / 11 * 0.75, abs=1e-4)
 
 
+@pytest.mark.unit
 def test_value_ratio_stats_exact():
     n = 6
     pmax = np.array([0.99, 0.995, 1.0, 0.4, 0.5, 0.6], np.float32)           # 확신 3, 비확신 3
@@ -298,6 +309,7 @@ def test_value_ratio_stats_exact():
     assert s["rho_pi"] == pytest.approx(pi_c / pi_n, abs=1e-3)
 
 
+@pytest.mark.unit
 def test_kind_variance_decomposition_exact():
     rng = np.random.default_rng(5)
     names = [DecisionKind.CARD_REWARD, DecisionKind.MAP, DecisionKind.REST_SITE]
@@ -333,6 +345,7 @@ def test_kind_variance_decomposition_exact():
     assert s3["kind_between_ratio"] is None
 
 
+@pytest.mark.unit
 def test_per_act_ev_exact():
     rng = np.random.default_rng(2)
     n = 900

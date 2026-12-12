@@ -121,6 +121,7 @@ def pre_boss(rig: Rig, v: bool = True) -> Rig:
 
 # ---------------------------------------------------------------- T-F1 헬퍼별 좌표
 
+@pytest.mark.unit
 def test_f1_helper_coordinates():
     hp = tok(T.POTION, "POTION.FIRE_POTION", Z.ALLY, f={0: 0, 1: 1})
     gone = tok(T.POTION, "POTION.FIRE_POTION", Z.OFFER, f={0: -1})
@@ -154,6 +155,7 @@ def test_f1_helper_coordinates():
     assert H.card_type(frame(D.COMBAT, toks=[tok(T.CARD, POWER, Z.HAND)]), 1) == "Power"
 
 
+@pytest.mark.unit
 def test_f1_vocab_ids_by_name():
     names, ids = H._vocab()
     assert names[ids["POWER.ENRAGE_POWER"]] == "POWER.ENRAGE_POWER" and ids["POWER.ENRAGE_POWER"] == 1344
@@ -180,6 +182,7 @@ def rest(hp=40, act=0, heal=0.2, smith=0.9, with_heal=True, with_smith=True, ext
     return frame(D.REST_SITE, act=act, hp=hp, mhp=100, toks=toks, cands=cands)
 
 
+@pytest.mark.unit
 def test_f4_heal_late():
     rig = pre_boss(Rig("heal_late_65"))
     # 정책이 강화(1)를 고른다 → 회복(0)으로 바꾼다
@@ -210,6 +213,7 @@ def test_f4_heal_late():
     assert pre_boss(Rig("heal_late_65")).step(two, [NEG, 1.0, 9.0]) == 1
 
 
+@pytest.mark.unit
 def test_f4_smith_early():
     k = "smith_early_75"
     assert Rig(k).step(rest(hp=80), [5.0, 0.0]) == 1                                                  # 강화로 바꾼다
@@ -241,6 +245,7 @@ def map_frame(hp=30, act=0, kinds=("MAPNODE:Elite", "MAPNODE:Monster", "MAPNODE:
     return frame(D.MAP, act=act, hp=hp, mhp=100, toks=toks, cands=cands)
 
 
+@pytest.mark.unit
 def test_f4_no_elite_a1_lowhp():
     k = "no_elite_a1_lowhp_50"
     r = Rig(k)
@@ -278,6 +283,7 @@ CARD = lambda a=1, left=45, kill=0, blk=0, **f: cand(2, a=a, f={7: kill, 8: blk,
 POT = lambda left=45: cand(3, a=1, f={10: 5, 11: left})                                                # noqa: E731
 
 
+@pytest.mark.unit
 def test_f4_potion_reserve_b2():
     k = "potion_reserve_b2_1"
     cs = [END(), CARD(), POT(), cand(4, a=1)]
@@ -298,6 +304,7 @@ def test_f4_potion_reserve_b2():
     assert Rig(k).step(boss_combat(cs), [1.0, 2.0, 0.0, 0.0]) is None                                  # 정책이 포션이 아니면 무관
 
 
+@pytest.mark.unit
 def test_f4_potion_dump_final():
     k = "potion_dump_final_2"
     cs = [END(), CARD(), POT(), POT()]
@@ -317,6 +324,7 @@ def test_f4_potion_dump_final():
     assert rr.counts() == {"trigger": 2, "override": 1, "no_target": 0, "loop_guard": 1}
 
 
+@pytest.mark.unit
 def test_f4_lethal_potion_save_and_f7_bound():
     k = "lethal_potion_save"
     # 방어를 전부 써도 못 산다: 체력 20, 턴 종료 시 피해 30, 방어 카드 없음 → bound = -10
@@ -355,6 +363,7 @@ def card_reward(deck=30, skip=True, extra=()):
     return frame(D.CARD_REWARD, deck=deck, toks=toks, cands=cands)
 
 
+@pytest.mark.unit
 def test_f4_deck_cap_and_f5_f6():
     k = "deck_cap_30"
     r = Rig(k)
@@ -387,6 +396,7 @@ def enrage_combat(cands, *, enrage=True, alive=True, cards=None, extra=()):
     return frame(D.COMBAT, toks=toks + list(extra), cands=cands)
 
 
+@pytest.mark.unit
 def test_f4_enrage_discipline():
     # 카드 기록: 인덱스 1 = 적, 2 = 격분 능력, 3 = 스킬, 4 = 공격
     cs = [END(), cand(2, a=3, f={8: 0, 7: 0, 10: 5, 11: 45}), cand(2, a=4, f={8: 0, 7: 0}), POT()]
@@ -421,6 +431,7 @@ def test_f4_enrage_discipline():
     assert Rig("enrage_discipline_strict").step(base, [9.0, 1.0, 3.0, 0.5]) is None
 
 
+@pytest.mark.unit
 def test_f4_lethal_now():
     en = tok(T.CREATURE, None, Z.ENEMY, f={0: 10, 1: 90, 3: 1})
     cs = [END(), CARD(a=2, kill=1), CARD(a=2, kill=1), CARD(a=2, kill=0)]
@@ -442,6 +453,7 @@ def test_f4_lethal_now():
     assert Rig("lethal_now").step(o, [9.0, NEG, NEG, 5.0]) is None                                      # 유한한 처치 후보가 없으면 목표가 없다(개입 없음)
 
 
+@pytest.mark.unit
 def test_f4_survive_eot():
     k = "survive_eot"
     cs = [END(loss=60, left=-10), CARD(left=3), CARD(left=9), CARD(left=-4)]
@@ -457,6 +469,7 @@ def test_f4_survive_eot():
     assert Rig(k).step(frame(D.COMBAT, hp=50, mhp=80, cands=[END(loss=50, left=0), CARD(left=3)]), [9, 1]) == 1       # 피해 == 체력도 죽는다
 
 
+@pytest.mark.unit
 def test_f6_combat_turn_cap():
     k = "survive_eot"
     rr = Rig(k)
@@ -467,6 +480,7 @@ def test_f6_combat_turn_cap():
     assert rr.step(o3, [9.0, 1.0]) == 1                                                                 # 다음 턴은 다시 허용
 
 
+@pytest.mark.unit
 def test_noop_when_non_run_or_no_finite():
     rig = Rig("survive_eot")
     rig.run.kind = EpisodeKind.COMBAT
@@ -478,6 +492,7 @@ def test_noop_when_non_run_or_no_finite():
 
 # ---------------------------------------------------------------- 추적 상태·사망 분류
 
+@pytest.mark.unit
 def test_pre_boss_tracking_and_room():
     tr = H.Track()
     m = map_frame(kinds=("MAPNODE:RestSite", "MAPNODE:Monster"), row=15, boss_row=16)
@@ -502,6 +517,7 @@ def test_pre_boss_tracking_and_room():
     assert rig.st["track"].pre_boss and rig.step(rest(hp=50), [0.0, 5.0]) == 0
 
 
+@pytest.mark.unit
 def test_death_classification():
     def death(act, room, left, won, win=False, final_act=None):
         tr = H.Track()
@@ -618,6 +634,7 @@ def sig(r):
     return (r["result"]["win"], r["result"]["floor"], r["result"]["steps"], r["trace"]["hash"], tuple(r["trace"]["actions"]))
 
 
+@pytest.mark.integration
 def test_i1_shadow_identical_to_no_hook():
     plain = play([])
     shadow = play([H.shadow()])
@@ -633,6 +650,7 @@ def test_i1_shadow_identical_to_no_hook():
         assert 0 < fired[k] < len(SEEDS), (k, fired)
 
 
+@pytest.mark.integration
 def test_i2_nonfiring_hook_identical_and_no_overrides_key():
     plain = play([])
     quiet = play([H.ARMS["enrage_discipline_strict"]()])
@@ -641,6 +659,7 @@ def test_i2_nonfiring_hook_identical_and_no_overrides_key():
     assert all(sig(plain[s]) == sig(quiet2[s]) for s in SEEDS) and all("overrides" not in r for r in quiet2.values())
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("key", ["heal_late_90", "survive_eot", "deck_cap_30", "smith_early_75", "no_elite_a1_lowhp_70"])
 def test_i4_i5_arm_matches_shadow_and_is_deterministic(key):
     plain = play([])
@@ -673,6 +692,7 @@ def HS_prefix(rec, step):
     return trace_hash(rec["trace"]["actions"][:step])
 
 
+@pytest.mark.unit
 def test_i3_same_target_is_not_an_override():
     """목표가 정책 행동과 같으면 choose는 None이고 overrides는 오르지 않는다(드라이버 계수 정합)."""
     rig = pre_boss(Rig("heal_late_90"))
@@ -687,6 +707,7 @@ def test_i3_same_target_is_not_an_override():
         assert hk["trigger_steps"] >= hk["override_steps"]
 
 
+@pytest.mark.integration
 def test_i7_fingerprint_separation_and_resume_mismatch(tmp_path):
     a, b = H.ARMS["heal_late_65"](), H.ARMS["heal_late_80"]()
     assert a.name != b.name and a.name == "habit.heal_late@0.65"
@@ -702,6 +723,7 @@ def test_i7_fingerprint_separation_and_resume_mismatch(tmp_path):
 
 # ================================================================ 통계·집계·보고 ====
 
+@pytest.mark.unit
 def test_s1_bh_fdr_holm_mcnemar():
     p = [0.01, 0.04, 0.03, 0.005]
     q = bh_fdr(p)
@@ -786,6 +808,7 @@ def make_sweep():
     return key, order, base, arm
 
 
+@pytest.mark.unit
 def test_s2_s3_aggregation_exact():
     key, order, base, arm = make_sweep()
     s = HS.analyze_arm(key, base, arm, order)
@@ -821,6 +844,7 @@ def test_s2_s3_aggregation_exact():
     assert s4["override_runs"] == 0 and s4["late"] is None and s4["delta_wr"] == 0.0 and s4["p_raw"] == 1.0 and s4["mcnemar_z"] == 0.0
 
 
+@pytest.mark.unit
 def test_audit_sample_deterministic():
     seeds = [f"x{i}" for i in range(1000)]
     a = HS.audit_sample(seeds, 1000)
@@ -828,6 +852,7 @@ def test_audit_sample_deterministic():
     assert len(HS.audit_sample(seeds, 5000)) == 100 and len(HS.audit_sample(seeds[:7], 1000)) == 7 and HS.audit_sample([], 10) == []
 
 
+@pytest.mark.unit
 def test_stage_a_promotion_and_classification():
     def S(arm, b, c, m, N=3000, habit=None, p_habit=0.05, **kw):
         habit = habit or H.ARM_DEFS[arm][0].habit_id
@@ -861,6 +886,7 @@ def test_stage_a_promotion_and_classification():
     assert HS.classify({**nul, "delta_ci95": [-0.02, 0.02]}, stage="A")["disposition"] == "neutral"
 
 
+@pytest.mark.unit
 def test_stage_b_confirmation():
     def S(arm, b, c, m, N=7000):
         d = (b - c) / N
@@ -888,6 +914,7 @@ def test_stage_b_confirmation():
     assert wrong[0]["p_one_sided"] > 0.99 and not wrong[0]["confirmed"]
 
 
+@pytest.mark.integration
 def test_s4_report_lints_and_summary(tmp_path):
     key, order, base, arm = make_sweep()
     sm = HS.analyze_sweep(base, {key: arm}, order, stage="A", game_mode="dread", keys=[key, "survive_eot"], ref_rate=0.9)
@@ -902,6 +929,7 @@ def test_s4_report_lints_and_summary(tmp_path):
     assert lint_markdown(tb) == [] and "단계 B" in tb and "Holm" in tb
 
 
+@pytest.mark.integration
 def test_toml_and_spec_generation(tmp_path):
     base = HS.load_base(None, "dread")
     seeds = [f"S{i}" for i in range(5)]
@@ -926,6 +954,7 @@ def _write(tmp_path, spec):
     return p
 
 
+@pytest.mark.integration
 def test_cli_dry_run_writes_specs_and_rejects_bad_stage_b(tmp_path, capsys):
     ck = tmp_path / "c.pt"
     ck.write_bytes(b"x")
@@ -967,6 +996,7 @@ def _fabricate(out: Path, n: int, *, b_big: int, c_big: int, stage_seeds: list[s
     return aff
 
 
+@pytest.mark.integration
 def test_offline_stage_a_then_b_pipeline(tmp_path):
     pool = [f"P{i:04d}" for i in range(400)]
     pf = tmp_path / "pool.json"
@@ -1004,6 +1034,7 @@ def test_offline_stage_a_then_b_pipeline(tmp_path):
         HS.promoted_from(b_dir, "dread", pool[200:300])
 
 
+@pytest.mark.integration
 def test_promoted_from_reads_directions(tmp_path):
     sa = {"stage": "A", "game_mode": "dread", "seeds": ["a", "b"],
           "arms": {"heal_late_65": {"promoted": True, "direction": 1}, "survive_eot": {"promoted": False, "direction": -1},
@@ -1024,6 +1055,7 @@ def _blob(**cfg):
     return {"config": {"model": {}, "character": "FOOL", **cfg}, "obs_format": 27}
 
 
+@pytest.mark.integration
 def test_i6_fingerprints_unchanged():
     specs = ROOT / "python" / "sts2eval" / "specs"
     assert load_spec(specs / "val1000_csharp.toml").fingerprint() == BASE_FP["val1000_csharp"]
@@ -1039,6 +1071,7 @@ def test_i6_fingerprints_unchanged():
     assert "game_mode" not in d0                                                                          # 표준 모드 명세에는 game_mode 키가 없다
 
 
+@pytest.mark.e2e
 def test_dread_cap_on_rust_envd():
     from sts2eval.contract import CAPS_CSHARP, CAPS_RUST_ENVD, Cap
     assert Cap.DREAD in CAPS_RUST_ENVD and CAPS_CSHARP - CAPS_RUST_ENVD == {Cap.ANY_CHARACTER, Cap.OBS_FORMAT, Cap.AUTO_GOLD_OFF, Cap.REPLAY,
@@ -1050,6 +1083,7 @@ def test_dread_cap_on_rust_envd():
     assert sp.backend == "rust-envd" and sp.game_mode == "dread"
 
 
+@pytest.mark.unit
 def test_g1_g2_guardrails():
     for p in (ROOT / "python" / "sts2rl").rglob("*.py"):
         src = p.read_text(encoding="utf-8")
@@ -1169,6 +1203,7 @@ DREAD_SEEDS = ["DR0", "DR1", "DR2", "DR3", "DR4", "DR5", "DR6", "DR7"]
 STD_SEEDS = ["W1INT0", "W1INT1", "W1INT2", "W1INT3"]
 
 
+@pytest.mark.e2e
 @pytest.mark.slow
 @pytest.mark.skipif(not HAVE_TORCH, reason="torch 없음")
 @pytest.mark.parametrize("backend,mode", REAL)
@@ -1221,6 +1256,7 @@ def test_real_frames_constants_and_coordinates(backend, mode):
         assert pr.enrage, "공포 모드 시드에서 격분 기록이 한 번도 보이지 않았다"
 
 
+@pytest.mark.e2e
 @pytest.mark.slow
 @pytest.mark.skipif(not HAVE_TORCH, reason="torch 없음")
 @pytest.mark.parametrize("backend", ["rust-envd", "csharp"])
@@ -1261,6 +1297,7 @@ def test_e1_shadow_equals_no_hook_on_real_engine(backend, monkeypatch):
     assert pairs >= 5 and noisy <= max(1, pairs // 5), (noisy, pairs)
 
 
+@pytest.mark.unit
 @pytest.mark.slow
 @pytest.mark.skipif(not HAVE_TORCH, reason="torch 없음")
 @pytest.mark.parametrize("backend", ["rust-envd", "csharp"])
@@ -1310,6 +1347,7 @@ def test_f10_skip_then_reward_screen_reentry(backend):
     print(f"\n[{backend}] skip 뒤 첫 프레임: {after[0]}, 재진입 후보 있음 = {reopen}")
 
 
+@pytest.mark.e2e
 @pytest.mark.slow
 @pytest.mark.skipif(not HAVE_TORCH, reason="torch 없음")
 @pytest.mark.parametrize("backend", ["rust-envd", "csharp"])

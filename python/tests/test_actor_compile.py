@@ -19,6 +19,7 @@ def make_batch(size, n, seed):
     return batch_of(obs, [int(i % 3 == 1) for i in range(size)], dedup="all")
 
 
+@pytest.mark.integration
 @pytest.mark.slow
 @torch.no_grad()
 def test_dynamic_actor(tmp_path):
@@ -53,6 +54,7 @@ def test_dynamic_actor(tmp_path):
         torch._dynamo.reset()
 
 
+@pytest.mark.e2e
 @torch.no_grad()
 def test_actor_compile_bf16(monkeypatch, rust_config, tmp_path):
     cfg = rust_config

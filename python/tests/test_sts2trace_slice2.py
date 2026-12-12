@@ -148,6 +148,7 @@ def _raw(**kw):
     return {"name": "n", "backend": "csharp", "seeds": ["A"], "weights": "ema", **kw}
 
 
+@pytest.mark.integration
 def test_spec_trace_is_off_by_default_and_keeps_the_old_fingerprint():
     s = parse_spec(_raw())
     assert (s.trace, s.trace_out) == ("off", None) and not {"trace", "trace_out"} & set(s.as_dict())
@@ -161,17 +162,20 @@ def test_spec_trace_is_off_by_default_and_keeps_the_old_fingerprint():
     assert again == on
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("kw", [{"trace": "all"}, {"trace": "off", "trace_out": "t"}, {"backend": "rust-eval", "trace": "full"}])
 def test_spec_rejects_bad_trace(kw):
     with pytest.raises(SpecError):
         parse_spec(_raw(**kw))
 
 
+@pytest.mark.integration
 def test_cli_trace_flag_refuses_rust_eval():
     with pytest.raises(SpecError):
         parse_spec(_raw(backend="rust-eval")).with_trace("/t")
 
 
+@pytest.mark.integration
 def test_trace_off_imports_no_zstandard():
     code = "import sys, sts2eval.hooks, sts2rl.hard_case; sys.exit('zstandard' in sys.modules)"
     assert subprocess.run([sys.executable, "-c", code], env={**os.environ, "PYTHONPATH": str(REPO / "python")}).returncode == 0
@@ -179,6 +183,7 @@ def test_trace_off_imports_no_zstandard():
 
 # ---------------------------------------------------------------- G2-2: 이중 기록 동치
 
+@pytest.mark.integration
 @pytest.mark.parametrize("keep_actions", [False, True])
 def test_dual_write_leaves_jsonl_unchanged_and_roundtrips(tmp_path, keep_actions):
     drive(tmp_path / "off", trace=None, keep_actions=keep_actions)
@@ -196,6 +201,7 @@ def test_dual_write_leaves_jsonl_unchanged_and_roundtrips(tmp_path, keep_actions
         assert rec.core.seed_class == schema.SeedClass.EVAL
 
 
+@pytest.mark.integration
 def test_probe_summary_and_extensions(tmp_path):
     drive(tmp_path)
     recs = assert_same_records(tmp_path)
@@ -228,6 +234,7 @@ def test_probe_summary_and_extensions(tmp_path):
     assert "deck.final/1" not in recs["S2T003"].ext                                    # 전투 중에 끊긴 런
 
 
+@pytest.mark.integration
 def test_summary_mode_has_no_tape(tmp_path):
     drive(tmp_path, trace="summary", keep_actions=True)
     for rec in assert_same_records(tmp_path).values():
@@ -242,6 +249,7 @@ class _Spawn(Hook):
             run.spawn(ResetSpec(EpisodeKind.RUN, run.spec.seed, replay=(0,), branch=5, first=0, tag="child"), "child")
 
 
+@pytest.mark.integration
 def test_prefix_children_carry_the_whole_tape(tmp_path):
     drive(tmp_path, seeds=["S2T000"], hooks=[_Spawn()])
     recs = assert_same_records(tmp_path)
@@ -252,6 +260,7 @@ def test_prefix_children_carry_the_whole_tape(tmp_path):
     assert child.core.enc_step0[0] == 2 + 2 and child.core.hp_start is None
 
 
+@pytest.mark.integration
 def test_combat_tasks_are_recorded_too(tmp_path):
     contract, clock = Contract(route_summary=False), Clock()
     pool = ScriptPool(1, contract, {"fight": [combat(1, 50, 1), frame(D.GAME_OVER, done=True, victory=True)]}, clock)
@@ -265,6 +274,7 @@ def test_combat_tasks_are_recorded_too(tmp_path):
     assert rec.core.kind == schema.Kind.COMBAT and list(rec.actions) == [0] and not rec.core.enc_id
 
 
+@pytest.mark.integration
 def test_resume_rewrites_only_what_the_trace_lost(tmp_path):
     drive(tmp_path, seeds=SEEDS[:4])
     jsonl = (tmp_path / "runs" / "w000.jsonl").read_bytes()
@@ -278,6 +288,7 @@ def test_resume_rewrites_only_what_the_trace_lost(tmp_path):
     assert recs == [] and driver.skipped == 4
 
 
+@pytest.mark.integration
 def test_resume_refuses_another_trace_mode(tmp_path):
     drive(tmp_path, seeds=SEEDS[:1])
     with pytest.raises(ResumeMismatch):
@@ -355,6 +366,7 @@ def scout_both_ways(tmp_path, seeds, *, fail_at=None, header=HEADER, max_steps=6
 SCOUT_SEEDS = ["HC7L", "HC1L", "HC2W", "HC3S", "HC4L", "HC5C", "HC6L"]
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("fail_at", [None, 3])
 def test_bank_view_is_byte_identical_to_scout_bank(tmp_path, fail_at):
     old, tally = scout_both_ways(tmp_path, SCOUT_SEEDS, fail_at=fail_at)
@@ -371,6 +383,7 @@ def test_bank_view_is_byte_identical_to_scout_bank(tmp_path, fail_at):
         assert tally.errors == 2 and list(results.values()).count(schema.Result.ERROR) == 2
 
 
+@pytest.mark.integration
 def test_bank_view_other_limits_and_derived_act(tmp_path):
     scout_both_ways(tmp_path, ["HC1L"])
     ds = dataset.open_dataset(tmp_path / "trace")
@@ -384,6 +397,7 @@ def test_bank_view_other_limits_and_derived_act(tmp_path):
     assert bank.map_acts(derived) == [min(2, (s > 17) + (s > 33)) for s in core.map_step]
 
 
+@pytest.mark.integration
 def test_scout_trace_refuses_eval_seed_and_nonempty_dir(tmp_path):
     trace = SCOUT.ScoutTrace(tmp_path / "trace", HEADER, hello=HEADER, obs_format=27, max_steps=10)
     with pytest.raises(seedguard.EvalSeedError):
@@ -392,11 +406,13 @@ def test_scout_trace_refuses_eval_seed_and_nonempty_dir(tmp_path):
         SCOUT.main(["--ckpt", str(tmp_path / "x.pt"), "--out", str(tmp_path / "b.jsonl"), "--trace-out", str(tmp_path / "trace")])
 
 
+@pytest.mark.unit
 def test_scout_defaults_trace_off():
     assert SCOUT.parse_args(["--ckpt", "c", "--out", "o"]).trace_out == ""
     assert "trace" not in SCOUT.RunRecord("HC1", 6, 30).finish(frame(D.GAME_OVER, floor=9, done=True), 3)
 
 
+@pytest.mark.integration
 def test_eval_trace_cannot_become_a_training_bank(tmp_path):
     engine = {"backend": "rust-envd", "hello": {"engine_commit": "e" * 40, "adapter_source_sha256": "a" * 64}}
     drive(tmp_path, seeds=SEEDS[:4], engine=engine)
@@ -425,6 +441,7 @@ def no_pool(request, tmp_path, monkeypatch):
     return root
 
 
+@pytest.mark.integration
 def test_hard_case_fails_closed_without_seed_pool(no_pool, tmp_path):
     for call in (H.eval_pool_seeds, lambda: H.check_not_eval_seed("HC0000001")):
         with pytest.raises(H.HardCaseError):
@@ -440,6 +457,7 @@ def test_hard_case_fails_closed_without_seed_pool(no_pool, tmp_path):
         SCOUT.scout_seeds("HC", 0, 1)
 
 
+@pytest.mark.integration
 def test_hard_case_pool_override_and_bench_pool(monkeypatch, tmp_path):
     monkeypatch.delenv(seedguard.ENV_POOL_DIR, raising=False)
     bench = json.loads((REPO / "seeds" / "sts2bench_v1_10k.json").read_text())["seeds"]
@@ -452,6 +470,7 @@ def test_hard_case_pool_override_and_bench_pool(monkeypatch, tmp_path):
     H.check_not_eval_seed(bench[-1])
 
 
+@pytest.mark.integration
 def test_bank_view_fails_closed_without_seed_pool(tmp_path):
     scout_both_ways(tmp_path, ["HC1L"])
     with pytest.raises(seedguard.SeedPoolUnavailable):
@@ -495,6 +514,7 @@ def _check_replay(trace_dir: Path, tmp_path: Path) -> None:
         assert r["replayed"] == r["runs"] > 0 and set(r.get("diff_fields") or {}) <= {"enc_hp0"}, r.get("diff_fields")
 
 
+@pytest.mark.e2e
 def test_real_engine_dual_write_through_the_cli_unit(tmp_path):
     from sts2eval.__main__ import Unit
     envd = _env_file("STS2_RUST_BIN")
@@ -514,6 +534,7 @@ def test_real_engine_dual_write_through_the_cli_unit(tmp_path):
     _check_replay(out / "trace", tmp_path)
 
 
+@pytest.mark.e2e
 def test_real_engine_scout_bank_matches_view(tmp_path):
     envd = _env_file("STS2_RUST_BIN")
     ckpt = _tiny_ckpt(tmp_path, envd)

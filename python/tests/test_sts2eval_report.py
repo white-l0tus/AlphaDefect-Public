@@ -44,6 +44,7 @@ def names(names_root):
 
 # ---------------------------------------------------------------- KorNames ----
 
+@pytest.mark.integration
 @pytest.mark.parametrize("key, expect", [
     ("CARD.HOBBLING_SHOT", "발목 사격"), ("CHARACTER.FOOL", "풀"), ("ACT.GLORY", "영광"), ("EVENT.SLIPPERY_BRIDGE", "미끄러운 다리"),
     ("EVENT.TANX", "탄스"), ("EVENT.DARV", "다브"), ("ENCOUNTER.AEONGLASS_BOSS", "영겁의 모래시계"), ("MONSTER.TEST_SUBJECT", "실험체"),
@@ -53,6 +54,7 @@ def test_official_names(names, key, expect):
     assert names.name(key) == expect and not names.missing
 
 
+@pytest.mark.integration
 def test_unresolved_is_not_guessed(names):
     assert names.name("CARD.NO_SUCH_CARD") == "CARD.NO_SUCH_CARD"
     assert names.md("CARD.NO_SUCH_CARD") == "`NO_SUCH_CARD`"
@@ -60,6 +62,7 @@ def test_unresolved_is_not_guessed(names):
     assert names.md("CARD.HOBBLING_SHOT") == "**발목 사격** (`HOBBLING_SHOT`)"
 
 
+@pytest.mark.integration
 def test_resolution_rate_over_vocab(names):
     """리포트에 쓰는 종류는 허용 목록 밖의 미해결이 없고, 허용 목록에 죽은 항목도 없다(G2-g)."""
     prefixes = ("CARD.", "RELIC.", "EVENTOPT:", "ENCOUNTER.", "EVENT.", "POTION.")
@@ -70,6 +73,7 @@ def test_resolution_rate_over_vocab(names):
     assert lint_markdown(md_table(["명칭"], cells)) == []
 
 
+@pytest.mark.integration
 def test_missing_data_reports_searched_paths(tmp_path, monkeypatch):
     monkeypatch.setenv("STS2_LOCALIZATION_KOR", str(tmp_path))
     with pytest.raises(FileNotFoundError, match="names_"):
@@ -100,10 +104,12 @@ a ~ b $$x$$ **(x)**은 | y
 """
 
 
+@pytest.mark.unit
 def test_lint_clean():
     assert lint_markdown(CLEAN) == []
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("text, code", [
     ("손실은 $$L = x$$ 이다", "latex"), ("인라인 $x^2$ 항", "latex"),
     ("범위는 3~5이다", "tilde"), ("~~취소~~", "tilde"),
@@ -118,12 +124,14 @@ def test_lint_violations(text, code):
     assert all(i.line >= 3 for i in issues)
 
 
+@pytest.mark.unit
 def test_bold_helper_keeps_punctuation_outside():
     assert bold("포션의 미래?") + "는" == "**포션의 미래**?는"
     for s in ("포션의 미래?", "(괄호)", "51%", "상?인"):
         assert lint_markdown(f"값 {bold(s)} 은") == []
 
 
+@pytest.mark.integration
 def test_table_csv_and_report_gate(tmp_path, names):
     with pytest.raises(ValueError):
         md_table(["a"], [["x|y"]])
@@ -216,6 +224,7 @@ def records(tmp_path):
     return collect(tmp_path, games)
 
 
+@pytest.mark.integration
 def test_hook_records(records):
     by = {r["key"]["seed"]: r["hooks"] for r in records}
     assert by["S0"]["card_stats"] == {"_SCREEN": [1, 0, 0, 0, 0, 0], "HOBBLING_SHOT": [1, 0, 0, 1, 0, 0],
@@ -226,6 +235,7 @@ def test_hook_records(records):
     assert by["S0"]["route"] == []
 
 
+@pytest.mark.unit
 def test_card_stats(records, names, tmp_path):
     s = CardStats().reduce(records)
     assert (s["runs"], s["wins"]) == (2, 1) and s["counts"]["HOBBLING_SHOT"] == [1, 1, 0, 1, 0, 0]
@@ -238,6 +248,7 @@ def test_card_stats(records, names, tmp_path):
     assert rows[1] == ["HOBBLING_SHOT", "발목 사격", "1", "1", "0", "1", "0", "0"]
 
 
+@pytest.mark.unit
 def test_ancient_stats_counts_neow_and_later_acts(records, names):
     s = AncientStats().reduce(records)
     assert s["counts"] == {"_SCREEN": [1, 1, 1, 0, 0, 0], "ARCANE_SCROLL": [1, 0, 0, 0, 0, 0], "BOOMING_CONCH": [1, 0, 0, 1, 0, 0],
@@ -246,6 +257,7 @@ def test_ancient_stats_counts_neow_and_later_acts(records, names):
     assert not lint_markdown(AncientStats().render(s, names).markdown) and not names.missing
 
 
+@pytest.mark.unit
 def test_event_stats_splits_rerolls(records, names):
     assert reroll_split([HOLD0, HOLD1, OVERCOME]) == (2, (OVERCOME,))
     s = EventStats().reduce(records)
@@ -259,6 +271,7 @@ def test_event_stats_splits_rerolls(records, names):
     assert not lint_markdown(rep.markdown) and not names.unresolved()
 
 
+@pytest.mark.integration
 def test_route_hook(names):
     """첫 지도 결정에서 경로 요약의 최댓값을 잡고 Boss까지 간 막만 남긴다."""
     def step(node, floor):
@@ -281,6 +294,7 @@ def test_route_hook(names):
     assert not lint_markdown(RouteStats().render(s, names).markdown)
 
 
+@pytest.mark.unit
 def test_hooks_ignore_combat_tasks_and_in_combat_frames():
     class Run:
         kind, state = EpisodeKind.COMBAT, {}
@@ -293,6 +307,7 @@ def test_hooks_ignore_combat_tasks_and_in_combat_frames():
     assert hook.on_run_end(Run, None, {}) == {}
 
 
+@pytest.mark.integration
 def test_aggregator_refuses_mixed_arms_and_missing_hook():
     def rec(arm, parent=None, hooks=None):
         return {"key": {"arm": arm, "seed": "S", "parent": parent, "kind": "run"}, "result": {"win": True},
@@ -305,6 +320,7 @@ def test_aggregator_refuses_mixed_arms_and_missing_hook():
     assert CardStats().reduce([rec("a"), rec("b", parent="p")])["runs"] == 1      # 자식 런은 세지 않는다
 
 
+@pytest.mark.integration
 def test_builtin_tables():
     assert set(HOOKS) == set(AGGREGATORS) == {"card_stats", "event_stats", "ancient_stats", "route"}
     for cls in HOOKS.values():

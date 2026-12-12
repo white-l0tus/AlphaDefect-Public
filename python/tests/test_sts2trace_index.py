@@ -12,6 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import sts2trace as st  # noqa: E402
 from sts2trace import ext, index, stats  # noqa: E402
 
+pytestmark = pytest.mark.integration
+
 WIN, LOSS = st.Result.WIN, st.Result.LOSS
 
 

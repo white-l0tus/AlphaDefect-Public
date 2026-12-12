@@ -180,6 +180,7 @@ def raw_conn(sock: TT.TrajSock) -> socket.socket:
 
 # ---------------------------------------------------------------- 부호화
 
+@pytest.mark.unit
 def test_codec_matches_queue_pickle_bitwise():
     items = rich_items()
     assert any(it[2].get("segment") for it in items) and any(it[2]["surv_ragged"] is not None for it in items)
@@ -190,12 +191,14 @@ def test_codec_matches_queue_pickle_bitwise():
         strict_same(via_queue(got), ref, f"item{i} 재전송")       # 복원한 것을 다시 큐로 보내도 같다(뷰 배열의 pickle)
 
 
+@pytest.mark.unit
 def test_error_and_plain_items_roundtrip():
     for it in (("error", 7, "Traceback (most recent call last):\n  engine died\n" * 50), ("traj", 0, {}), ("traj", 1, {"len": 0, "wp": None}),
                ("traj", 2, {"len": 1, "x": np.zeros(1, np.float32)})):
         strict_same(via_queue(it), TT.decode_frame(TT.encode(it)))
 
 
+@pytest.mark.unit
 def test_out_of_band_arrays_writable_aligned_and_views():
     it = rich_items()[0]
     frame = TT.encode(it)
@@ -212,6 +215,7 @@ def test_out_of_band_arrays_writable_aligned_and_views():
     assert got["readonly"].flags.writeable       # 큐(pickle)와 같다: 읽기 전용 표시는 건너가지 않는다
 
 
+@pytest.mark.unit
 def test_inband_keys_do_not_pin_frame():
     it = next(x for x in rich_items() if x[2]["surv_ragged"] is not None and x[2]["phi_label"] is not None)
     hdr_len = TT._HDR.size
@@ -228,6 +232,7 @@ def test_inband_keys_do_not_pin_frame():
     strict_same(via_queue(it)[2]["surv_ragged"], sr)
 
 
+@pytest.mark.unit
 def test_bad_frames_rejected():
     frame = TT.encode(("traj", 0, {"x": np.arange(100, dtype=np.float32)}))
     with pytest.raises(ValueError):
@@ -241,6 +246,7 @@ def test_bad_frames_rejected():
         TT.decode(narr, skel_len, body)
 
 
+@pytest.mark.integration
 def test_trajsock_pickles_to_address_only():
     s = TT.TrajSock()
     s2 = pickle.loads(pickle.dumps(s))
@@ -249,6 +255,7 @@ def test_trajsock_pickles_to_address_only():
     assert pickle.loads(bytes(ForkingPickler.dumps(s))).addr == s.addr
 
 
+@pytest.mark.integration
 @pytest.mark.skipif(not os.environ.get("STS2_TRAJ_PKL"), reason="STS2_TRAJ_PKL(녹화한 실제 궤적) 없음")
 def test_recorded_trajectories_roundtrip():
     with open(os.environ["STS2_TRAJ_PKL"], "rb") as f:
@@ -262,6 +269,7 @@ def test_recorded_trajectories_roundtrip():
 
 # ---------------------------------------------------------------- Feeder(TrajSock)
 
+@pytest.mark.unit
 def test_config_default_and_validation():
     assert TrainConfig().traj_transport == "queue"
     assert TrainConfig.from_args(["--traj-transport", "sock"]).traj_transport == "sock"
@@ -270,6 +278,7 @@ def test_config_default_and_validation():
         T.check_entry(bad)
 
 
+@pytest.mark.integration
 def test_feeder_delivers_identical_items_in_order_per_connection():
     items = rich_items()
     parts = [items[k::3] for k in range(3)]
@@ -291,6 +300,7 @@ def test_feeder_delivers_identical_items_in_order_per_connection():
             strict_same(via_queue((kind, k, d)), out, f"conn{k}[{i}]")
 
 
+@pytest.mark.integration
 def test_backpressure_and_resumed_put():
     """버퍼가 차면 수신이 멈추고 보내는 쪽 put 이 queue.Full; 같은 건으로 다시 부르면 이어 보내고, 빠지거나 겹치는 건이 없다."""
     n_items, big = 60, 1 << 20
@@ -324,6 +334,8 @@ def test_backpressure_and_resumed_put():
             assert o[2]["x"].shape == (big,) and int(o[2]["x"][0]) == it[2]["i"] % 251 and int(o[2]["x"][-1]) == it[2]["i"] % 251
 
 
+@pytest.mark.integration
+@pytest.mark.perf
 def test_put_timeout_without_receiver_then_delivers():
     sock = TT.TrajSock()
     s = pickle.loads(pickle.dumps(sock))
@@ -340,6 +352,8 @@ def test_put_timeout_without_receiver_then_delivers():
         s.close(); feeder.stop.set(); feeder.thread.join(5)
 
 
+@pytest.mark.integration
+@pytest.mark.perf
 def test_clean_shutdown_under_two_seconds():
     """연결이 여럿 붙어 있고(한가한 것, 프레임 중간에 멈춘 것, 버퍼가 차서 막힌 것) 버퍼가 가득일 때 정지: 2 초 안에 스레드가 모두 끝나고
     듣는 소켓이 없어진다. 막혀 있던 보내는 쪽은 queue.Full 로 돌아온다."""
@@ -369,6 +383,7 @@ def test_clean_shutdown_under_two_seconds():
     s.close(); idle.close(); half.close()
 
 
+@pytest.mark.integration
 def test_truncated_frame_and_garbage_header():
     """보내다 끊긴 프레임은 조용히 버리고 다른 연결은 계속 받는다; 머리가 깨진 연결은 오류 건(rank -1)을 내고 닫힌다."""
     good = [("traj", 5, {"len": 1, "i": i, "x": np.arange(1000 + i, dtype=np.float32)}) for i in range(20)]
@@ -396,6 +411,7 @@ def test_truncated_frame_and_garbage_header():
         s.close(); bad.close()
 
 
+@pytest.mark.integration
 def test_corrupt_skeleton_becomes_error_item():
     frame = bytearray(TT.encode(("traj", 0, {"x": np.arange(10, dtype=np.float32)})))
     magic, narr, skel_len, n = TT._HDR.unpack_from(frame, 0)
@@ -409,11 +425,14 @@ def test_corrupt_skeleton_becomes_error_item():
         c.close()
 
 
-def _producer(rank: int, sock, stop, n: int, big: int) -> None:
+def _producer(rank: int, sock, stop, n: int, big: int, resume=None) -> None:
     from sts2rl import actor
     actor._STOP = stop
     try:
         for i in range(n):
+            # 느리게 시작한 상대 프로세스가 전송하기 전에 400건을 모두 보내지 않도록 한다.
+            if i == 20 and resume is not None:
+                assert resume.wait(60)
             if stop.is_set():
                 return
             actor._put(sock, ("traj", rank, {"len": 1, "i": i, "x": np.full(big, (rank * 31 + i) % 251, np.uint8)}))
@@ -421,13 +440,16 @@ def _producer(rank: int, sock, stop, n: int, big: int) -> None:
         sock.cancel_join_thread()
 
 
+@pytest.mark.integration
 def test_killed_actor_process_does_not_disturb_others():
     """수집 프로세스 둘(spawn, actor._put 그대로). 하나를 보내는 도중에 SIGKILL: 다른 하나의 건은 순서대로 다 오고, 죽은 쪽은 온 데까지만
     순서대로 온다(오류 건·반쪽 건 없음). 받는 쪽을 멈추면 살아 있는 수집 프로세스는 정지 신호로 스스로 끝난다."""
     ctx = mp.get_context("spawn")
     sock, stop = TT.TrajSock(), ctx.Event()
     n, big = 400, 1 << 19
-    procs = [ctx.Process(target=_producer, args=(r, sock, stop, n if r == 0 else 10 ** 9, big), daemon=True) for r in range(2)]
+    resume = ctx.Event()
+    procs = [ctx.Process(target=_producer, args=(0, sock, stop, n, big, resume), daemon=True),
+             ctx.Process(target=_producer, args=(1, sock, stop, 10 ** 9, big), daemon=True)]
     feeder = Feeder(sock, 4)
     try:
         for p in procs:
@@ -439,8 +461,9 @@ def test_killed_actor_process_does_not_disturb_others():
             assert kind == "traj", d
             assert d["x"].shape == (big,) and int(d["x"][0]) == int(d["x"][-1]) == (rank * 31 + d["i"]) % 251
             got[rank].append(d["i"])
-            if not killed and len(got[1]) >= 20:
+            if not killed and len(got[0]) >= 20 and len(got[1]) >= 20:
                 procs[1].kill(); procs[1].join(10); killed = True
+                resume.set()
         assert killed and got[0] == list(range(n)) and got[1] == list(range(len(got[1])))
         procs[0].join(20)
         assert procs[0].exitcode == 0
@@ -453,6 +476,7 @@ def test_killed_actor_process_does_not_disturb_others():
     assert unix_names() == []
 
 
+@pytest.mark.integration
 def test_actor_stops_when_receiver_is_gone():
     """받는 쪽이 없어진 뒤(학습 종료) 수집 프로세스는 정지 신호를 보고 1–2 초 안에 끝난다(actor._put 의 반복과 같다)."""
     ctx = mp.get_context("spawn")
@@ -481,6 +505,7 @@ PARITY_KW = [{}, {"combat_value_frac": 1.0, "luck_cv_apply": True, "run_group": 
              {"macro_cross_segment": False, "run_group": 1, "long_keep_steps": None}]
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("kw", PARITY_KW)
 def test_collect_and_prep_identical_to_queue(kw):
     cfg = A.make_cfg(**kw)
@@ -496,6 +521,8 @@ def test_collect_and_prep_identical_to_queue(kw):
     assert st.group_c == st_a.group_c and len(st.macro_pending) == len(st_a.macro_pending) and len(st.group_pending) == len(st_a.group_pending)
 
 
+@pytest.mark.integration
+@pytest.mark.perf
 @pytest.mark.parametrize("kw", PARITY_KW[:2])
 def test_prep_process_identical_to_queue(kw):
     """async_prep_proc: 조립 프로세스 안의 Feeder 가 소켓을 연다(주 프로세스는 주소만 넘긴다). 결과는 동기 조립과 비트 단위로 같다."""
@@ -529,6 +556,7 @@ def test_prep_process_identical_to_queue(kw):
     assert A.shm_blocks(pipe.tag) == [] and unix_names() == []
 
 
+@pytest.mark.integration
 def test_prep_process_error_item_and_shutdown():
     sock = TT.TrajSock()
     pipe = T.PrepProcessPipeline(sock, A.make_cfg(), prefetch_items=8, **A.PREP_KW)

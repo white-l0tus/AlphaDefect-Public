@@ -161,6 +161,7 @@ def _pre_v4_module():
     return mod
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("arch", ["run9_v3", "legacy_grouped"])
 def test_all_v4_off_bitwise_vs_pre_v4(arch):
     base = _pre_v4_module()
@@ -195,6 +196,7 @@ def test_all_v4_off_bitwise_vs_pre_v4(arch):
     assert set(go) == set(gn) and all(torch.equal(go[k], gn[k]) for k in go)
 
 
+@pytest.mark.unit
 def test_off_batch_has_no_memory_and_flags_default_off():
     cfg = ModelConfig()
     assert not (cfg.xmem_attn or cfg.typed_stem or cfg.shared_id_emb or cfg.survival_head)
@@ -207,6 +209,7 @@ def test_off_batch_has_no_memory_and_flags_default_off():
 
 # ---------------------------------------------------------------- 메모리 배치 구성
 
+@pytest.mark.integration
 def test_memory_collate_roles_and_empty_rows():
     obs, modes = v4_obs()
     r = Ragged.from_obs(obs, modes)
@@ -243,6 +246,7 @@ EXPECT_GRAD = {
 }
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("arm", list(ARMS))
 def test_arm_forward_backward_finite(arm):
     net = net_of(**ARMS[arm]).train()
@@ -272,6 +276,7 @@ def test_arm_forward_backward_finite(arm):
         assert g["sid_emb.weight"].count_nonzero() > 0
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("arm", list(ARMS))
 def test_arm_eval_infer_consistency_and_bf16(arm):
     net = net_of(**ARMS[arm])
@@ -292,6 +297,7 @@ def test_arm_eval_infer_consistency_and_bf16(arm):
     torch.testing.assert_close(out[0].float()[fin], lg[fin], atol=0.15, rtol=0.05)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("arm", ["xmem", "typed_stem", "shared_id", "a1"])
 @pytest.mark.parametrize("precomputed", [False, True])
 def test_packed_path_matches_padded(arm, precomputed):
@@ -316,6 +322,7 @@ def test_packed_path_matches_padded(arm, precomputed):
     torch.testing.assert_close(c[3]["g"], a[3]["g"], atol=2e-5, rtol=1e-4)
 
 
+@pytest.mark.integration
 def test_grouped_multi_matches_single():
     """B ≥ MIN_GROUPED 의 다중 그룹 패딩 경로(_attend_multi_uc, 그룹마다 메모리 행을 골라 읽음) = 단일 그룹 경로."""
     obs, modes = v4_obs()
@@ -335,6 +342,7 @@ def test_grouped_multi_matches_single():
         torch.testing.assert_close(v[k * n:(k + 1) * n], vs, atol=2e-5, rtol=1e-4)
 
 
+@pytest.mark.integration
 def test_empty_memory_batch_finite():
     """배치 전체에 메모리가 하나도 없어도(폭 1, null 키만) NaN 없이 순·역전파."""
     net = net_of(**A1).train()
@@ -348,6 +356,7 @@ def test_empty_memory_batch_finite():
     assert grads(net)["xm_null"].count_nonzero() > 0
 
 
+@pytest.mark.integration
 def test_memory_read_sees_inactive_tokens():
     """메모리 읽기가 실제로 주의 밖 토큰을 본다: 뽑을 더미 카드 하나의 특징만 바꿔도(5슬롯 평균 경로는 그대로 두기 위해 같은 ID) 출력이 바뀌는데,
     xmem을 끈 망에서는 그 변화가 평균으로만 들어간다. 여기서는 xm_read 게이트를 0으로 만들면 차이가 메모리 경로 몫만큼 줄어드는지 본다."""
@@ -364,6 +373,7 @@ def test_memory_read_sees_inactive_tokens():
     assert d_on > 0 and not torch.isclose(d_on, d_off)
 
 
+@pytest.mark.unit
 def test_typed_stem_subtype_separation():
     """전투 계수 하위 유형 0과 4가 같은 열 값을 가져도 유형별 스템에서는 다른 블록을 탄다(열 의미 충돌 해소)."""
     net = net_of(typed_stem=True)
@@ -382,6 +392,7 @@ def test_typed_stem_subtype_separation():
     assert torch.allclose(p[1, :2], torch.ones(2)) and 0 < p[1, 2] < 1 and p[1, 3:].sum() == 0
 
 
+@pytest.mark.unit
 def test_shared_id_roles_and_unk_fold():
     net = net_of(shared_id_emb=True, shared_id_rows=64)
     ids = torch.tensor([0, 5, 63, 64, 4000])
@@ -402,6 +413,7 @@ def _n(**kw):
     return sum(p.numel() for p in PolicyValueNet(ModelConfig(**RUN9_FULL, **kw)).parameters())
 
 
+@pytest.mark.integration
 def test_param_counts_full_size():
     n9 = _n()
     assert n9 == 22_832_436                                              # run9_v3 (경량화 보고서 1.1절)
@@ -419,6 +431,7 @@ def _blob(net):
     return {"state": net.state_dict(), "config": {"model": vars(net.cfg)}, "content_names": list(net.content_names), "version": 3800}
 
 
+@pytest.mark.integration
 def test_cross_arch_teacher_kl(tmp_path):
     teacher_src = net_of(seed=1)                                         # run9_v3 구조(모든 v4 플래그 끔)
     path = tmp_path / "teacher.pt"
@@ -467,6 +480,7 @@ def test_cross_arch_teacher_kl(tmp_path):
 
 # ---------------------------------------------------------------- 4. torch.compile(dynamic=True)
 
+@pytest.mark.integration
 @pytest.mark.slow
 def test_compile_cpu_padded_a1():
     from torch._dynamo.utils import counters
@@ -495,6 +509,7 @@ def test_compile_cpu_padded_a1():
         net_of()
 
 
+@pytest.mark.integration
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA 필요(학습기의 패킹 경로 + BF16)")
 def test_compile_cuda_packed_bf16_a1():
     """학습기와 같은 조건: fast(패킹 + 중첩 텐서 SDPA), packed_learner_layout, BF16 autocast, torch.compile(dynamic=True).
@@ -537,6 +552,7 @@ def test_compile_cuda_packed_bf16_a1():
 
 # ---------------------------------------------------------------- 5. 생존 라벨·학습기 통합
 
+@pytest.mark.unit
 def test_survival_label():
     lab = T.survival_label
     assert lab({"mode": MODE_COMBAT, "win": True}) is None
@@ -553,6 +569,7 @@ def test_survival_label():
     assert lab({"mode": MODE_RUN, "win": False, "final_act": 1, "floor": 99})[1] == SURV_BINS - 2
 
 
+@pytest.mark.integration
 def test_optimizer_groups_cover_all_params():
     """train.main 의 그룹 구성 규칙(SWITCH_GROUPS 끝에 xm/ts/surv, 공유 ID 표는 주 그룹)이 모든 파라미터를 정확히 한 번 덮는다.
     실제 A1 망에 train.main 과 같은 계획(optim_setup.plan_ownership)으로 주 Adam 을 만들어 덮임을 센다: 주 그룹 안 중복 0,
@@ -580,6 +597,7 @@ def test_optimizer_groups_cover_all_params():
     assert sid and set(sid) <= set(plan.layout[0][1])          # 공유 ID 표는 주 그룹
 
 
+@pytest.mark.unit
 def test_config_cli_v4_flags():
     from sts2rl.config import TrainConfig
     cfg = TrainConfig.from_args(["--model-xmem-attn", "true", "--model-xmem-layers", "1,3,5,7", "--model-shared-id-emb", "false",
@@ -590,6 +608,7 @@ def test_config_cli_v4_flags():
     assert m.survival_head is True and m.pub_val_stop_grad is False and cfg.survival_coef == 0.1 and cfg.pub_val_coef == 0.25
 
 
+@pytest.mark.integration
 def test_run10_v4a_config_draft():
     p = ROOT.parent / "experiments/fool114/config_run10_v4a.json"
     if not p.exists():
@@ -607,6 +626,7 @@ def test_run10_v4a_config_draft():
     net_of()
 
 
+@pytest.mark.e2e
 @pytest.mark.parametrize("device", ["cpu"])
 def test_rust_ddp_a1_teacher_survival(tmp_path, device):
     """학습기 통합(바이너리 있을 때): Rust 수집기 + CPU DDP 3랭크로 A1 학생을 스크래치 학습, run9 구조 교사 KL(all), 생존 손실, 공개 크리틱 종단 학습.
@@ -652,6 +672,7 @@ def test_rust_ddp_a1_teacher_survival(tmp_path, device):
     assert "id_emb.weight" not in blob["state"]
 
 
+@pytest.mark.e2e
 def test_engine_ddp_a1_teacher_survival_resume(tmp_path):
     """학습기 통합(C# 엔진): A1 학생 스크래치 + v4 이전 구조 교사 KL(combat_anchor_rows="all") + 생존 손실 + 공개 크리틱 종단 학습,
     CPU DDP 2랭크, Muon + 스케줄프리 Adam/Muon + EMA(실전 옵티마이저 구성). 2 버전 학습 후 재시작해 1 버전 더(옵티마이저 그룹 정렬·검사점 왕복)."""

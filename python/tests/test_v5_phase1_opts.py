@@ -14,6 +14,8 @@ from sts2rl.config import TrainConfig
 from sts2rl.curriculum import CombatCurriculum, CurriculumConfig
 from sts2rl import ddp
 
+pytestmark = pytest.mark.unit
+
 
 class _FakeCatalog:
     def card_pool(self, pool, rarities):

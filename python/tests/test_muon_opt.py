@@ -279,6 +279,7 @@ def run_sched(net, ref, net2, new, dev, sched=SCHED, seed=0, start=0):
         compare_muon(net, ref, net2, new, dev)
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("dev", DEVICES)
 @pytest.mark.parametrize("sf", [False, True])
 @pytest.mark.parametrize("nesterov", [True, False])
@@ -289,6 +290,7 @@ def test_muon_step_parity(dev, sf, nesterov):
         run_sched(net, ref, net2, new, dev)
 
 
+@pytest.mark.unit
 def test_muon_buf_views_share_group_storage():
     net, ref, net2, new = make_pair("cpu", True, True)
     for st in new._stk.values():
@@ -299,6 +301,7 @@ def test_muon_buf_views_share_group_storage():
     same(new.z["a.weight"], net2.a.weight.detach())      # z 从当前参数起
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("dev", DEVICES)
 @pytest.mark.parametrize("sf", [False, True])
 def test_muon_state_dict_roundtrip(dev, sf):
@@ -336,6 +339,7 @@ def test_muon_state_dict_roundtrip(dev, sf):
         run_sched(net_a, ref2, net_b, new2, dev, SCHED, start=100)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("sf", [False, True])
 def test_muon_init_from_adam_x_of_restart(sf):
     with one_thread():
@@ -361,6 +365,7 @@ def _real_net():
     return PolicyValueNet(ModelConfig(**{k: v for k, v in mc.items() if k in ModelConfig.__dataclass_fields__}))
 
 
+@pytest.mark.integration
 @pytest.mark.slow
 def test_muon_real_scale_parity():
     """FOOL 检查点（fool_ema_v24181）同配置的网络：44 个二维权重、9 个形状组，免调度 + Nesterov，两步（第二步跳过）逐位相同。"""
@@ -426,6 +431,7 @@ class _NoopOpt:
         self.n += 1
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("dev", DEVICES)
 @pytest.mark.parametrize("kind", KINDS)
 def test_clip_groups_bitwise(dev, kind):
@@ -449,6 +455,7 @@ def test_clip_groups_bitwise(dev, kind):
     assert torch.equal((1.0 - bad_b) * torch.isfinite(gn_b).float(), 1.0 - bad_b)
 
 
+@pytest.mark.unit
 def test_clip_groups_actually_clips_each_group():
     net, own = clip_case("finite", "cpu")
     before = {n: p.grad.clone() for n, p in net.named_parameters() if p.grad is not None}
@@ -464,6 +471,7 @@ def test_clip_groups_actually_clips_each_group():
     assert torch.equal(net.aux.weight.grad, before["aux.weight"])       # 范数小于 1 的组不缩放
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("bad_kind", ["finite", "inf_main"])
 def test_guarded_step_schedulefree_with_muon(bad_kind):
     """免调度 Adam + Muon + 读数头 Adam：与原实现逐位相同；跳过时 k / weight_sum / lr_max 不动；每小批只 .item() 一次。"""
@@ -524,6 +532,7 @@ def test_guarded_step_schedulefree_with_muon(bad_kind):
                 assert torch.equal(v, fh_b.state_dict()["state"][i][k])
 
 
+@pytest.mark.integration
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="需要显卡")
 def test_guarded_step_fused_no_sync():
     net, own = clip_case("finite", "cuda")
@@ -541,6 +550,7 @@ def _actor_batch():
     return net, batch_of(obs, modes)
 
 
+@pytest.mark.integration
 def test_actor_bf16_off_bitwise():
     net, b = _actor_batch()
     with torch.no_grad():
@@ -580,12 +590,14 @@ def _check_bf16(net, b, dev, monkeypatch):
         assert torch.allclose(torch.log_softmax(lb, -1).exp().sum(-1), torch.ones(lb.shape[0], device=dev), atol=1e-5)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("dev", DEVICES)
 def test_actor_bf16_on_close(dev, monkeypatch):
     net, b = _actor_batch()
     _check_bf16(net, b, dev, monkeypatch)
 
 
+@pytest.mark.integration
 def test_actor_bf16_cli_and_call_sites():
     assert TrainConfig.from_args([]).actor_bf16 is False
     assert TrainConfig.from_args(["--actor-bf16", "true"]).actor_bf16 is True

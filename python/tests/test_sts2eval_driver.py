@@ -178,6 +178,7 @@ def run_script(n_steps, end):
 
 # --------------------------------------------------------- FrameGuard ----
 
+@pytest.mark.unit
 def test_guard_accepts_valid_frames():
     g = FrameGuard(Contract())
     g.check(mk(D.MAP, 3, **MAP_OK), RUN)
@@ -185,24 +186,28 @@ def test_guard_accepts_valid_frames():
     g.check(mk(D.GAME_OVER, 0, done=True), RUN)
 
 
+@pytest.mark.unit
 def test_guard_map_without_route_summary_raises():
     with pytest.raises(FrameGuardError, match="경로 요약"):
         FrameGuard(Contract()).check(mk(D.MAP, 3), RUN)
     FrameGuard(Contract(route_summary=False)).check(mk(D.MAP, 3), RUN)     # 계약이 요구하지 않으면 통과
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("kind", [None, True, "run", 2, -1])
 def test_guard_modeless_frame_raises(kind):
     with pytest.raises(FrameGuardError, match="런 종류"):
         FrameGuard(Contract()).check(mk(D.COMBAT, 2), kind)
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("dk", [D.MAP, D.SHOP, D.REST_SITE, D.EVENT, D.TREASURE])
 def test_guard_run_frame_under_combat_kind_raises(dk):
     with pytest.raises(FrameGuardError, match="런 전용 결정"):
         FrameGuard(Contract()).check(mk(dk, 2, combat=False, **MAP_OK), COMBAT)
 
 
+@pytest.mark.unit
 def test_guard_format_and_corruption():
     with pytest.raises(FrameGuardError, match="관측 형식"):
         FrameGuard(Contract()).check(mk(fmt=29), RUN)
@@ -212,6 +217,7 @@ def test_guard_format_and_corruption():
         FrameGuard(Contract()).check(o, RUN)
 
 
+@pytest.mark.unit
 def test_guard_privileged_first_frames():
     with pytest.raises(FrameGuardError, match="특권"):
         FrameGuard(Contract()).check(mk(priv=True), RUN)
@@ -247,6 +253,7 @@ class FakeVec:
         pass
 
 
+@pytest.mark.integration
 def test_cs_pool_reset_only_through_contract():
     c = Contract()
     pool = CsEnvPool(2, c, vec=FakeVec(2))
@@ -264,6 +271,7 @@ def test_cs_pool_reset_only_through_contract():
         ResetSpec(None, "A")
 
 
+@pytest.mark.integration
 def test_cs_pool_rejects_contract_mode_mismatch():
     class Bad(Contract):
         def reset_request(self, spec, caps):
@@ -272,6 +280,7 @@ def test_cs_pool_rejects_contract_mode_mismatch():
         CsEnvPool(1, Bad(), vec=FakeVec(1)).reset(0, Spec(RUN, "A"))
 
 
+@pytest.mark.integration
 def test_cs_pool_poll_attaches_kind_faults_and_guards():
     pool = CsEnvPool(3, Contract(), vec=FakeVec(3))
     for s in range(3):
@@ -307,6 +316,7 @@ def _envd_body(rows, extras=(), errors=()):
     return b + struct.pack("<I", 0)
 
 
+@pytest.mark.unit
 def test_decode_envd_isolates_slot_errors():
     a, c = mk(D.COMBAT, 3), mk(D.MAP, 2, **MAP_OK)
     body = _envd_body([(0, a), (1, None), (2, c)], extras=[(2, '{"snapshot":"x"}')], errors=[(1, "panic")])
@@ -318,6 +328,7 @@ def test_decode_envd_isolates_slot_errors():
         _decode_envd(body, {0, 1})
 
 
+@pytest.mark.integration
 def test_rust_pool_rejects_other_formats():
     with pytest.raises(FrameGuardError, match="27"):
         RustEnvPool(1, Contract(obs_format=29), binary="/nonexistent")
@@ -325,6 +336,7 @@ def test_rust_pool_rejects_other_formats():
 
 # ------------------------------------------------------------- PyDriver ----
 
+@pytest.mark.integration
 def test_driver_terminal_semantics():
     scripts = {"WIN": run_script(3, mk(D.GAME_OVER, 0, done=True, victory=True, floor=49, act=2, hp=30)),
                "LOSS": run_script(2, mk(D.GAME_OVER, 0, done=True, floor=7, hp=0)),
@@ -343,6 +355,7 @@ def test_driver_terminal_semantics():
     assert len(recs) == 4 and d.skipped == 0
 
 
+@pytest.mark.integration
 def test_driver_passes_pool_kinds_to_runner():
     scripts = {"R": run_script(2, mk(D.GAME_OVER, 0, done=True)), "C": [mk(), mk(D.COMBAT, 0, done=True)]}
     c, clock = Contract(), Clock()
@@ -353,6 +366,7 @@ def test_driver_passes_pool_kinds_to_runner():
     assert kinds == [COMBAT, RUN]
 
 
+@pytest.mark.integration
 def test_driver_fault_ends_run_with_last_observation():
     scripts = {"F": [mk(D.EVENT, 2, combat=False, floor=3, hp=60), mk(D.COMBAT, 2, floor=5, hp=40), "fault"], "F0": ["fault"]}
     recs, _, _ = drive(scripts, [Spec(RUN, "F"), Spec(RUN, "F0")])
@@ -363,6 +377,7 @@ def test_driver_fault_ends_run_with_last_observation():
                                                "steps": 0, "secs": 0, "hp_delta": 0.0}
 
 
+@pytest.mark.integration
 def test_driver_step_caps_by_kind(tmp_path):
     long = run_script(10, mk(D.GAME_OVER, 0, done=True))
     recs, _, pool = drive({"L": long, "C": [mk()] * 10}, [Spec(RUN, "L"), Spec(COMBAT, None, tag="C")],
@@ -376,6 +391,7 @@ def test_driver_step_caps_by_kind(tmp_path):
     assert ln["req"]["op"] == "reset" and ln["req"]["seed"] == "L" and ln["actions"] == [0, 0, 0] and len(ln["recent"]) == 4
 
 
+@pytest.mark.integration
 def test_driver_fight_cap_only_counts_consecutive_combat():
     ev = mk(D.EVENT, 2, combat=False)
     s = [ev, mk(), mk(), ev, mk(), mk(), mk(), mk(D.GAME_OVER, 0, done=True)]
@@ -386,6 +402,7 @@ def test_driver_fight_cap_only_counts_consecutive_combat():
     assert not r["C"]["result"]["stuck"]          # 전투당 한도는 런 과제에만
 
 
+@pytest.mark.integration
 def test_driver_time_cap_and_kill_unresponsive_engine():
     lim = Limits(run_steps=None, combat_steps=None, fight_steps=None, time_s=100.0)
     slow = [mk(D.EVENT, 2, combat=False), ("slow", 150.0, mk()), mk(D.GAME_OVER, 0, done=True)]
@@ -419,6 +436,7 @@ class Probe:
         return {"steps": run.state[self.name]["steps"], "win": result["win"]}
 
 
+@pytest.mark.integration
 def test_driver_hooks_called_and_recorded():
     h = Probe()
     recs, d, pool = drive({"A": run_script(3, mk(D.GAME_OVER, 0, done=True, victory=True))}, [Spec(RUN, "A")], hooks=[h])
@@ -431,6 +449,7 @@ def test_driver_hooks_called_and_recorded():
     assert ident["hooks"] == {"probe": 3} and ident["contract"] == "c0ffee00c0ffee00" and ident["limits"]["time_s"] is None
 
 
+@pytest.mark.integration
 def test_driver_reuses_slots_spawns_children_and_rejects_bad_actions():
     class Spawner:
         name = "sp"
@@ -457,6 +476,7 @@ def test_driver_reuses_slots_spawns_children_and_rejects_bad_actions():
         PyDriver(None, None, {"run": 6000}, arm="x")
 
 
+@pytest.mark.integration
 def test_driver_route_less_map_frame_aborts_collection():
     s = [mk(D.EVENT, 2, combat=False), mk(D.MAP, 3, combat=False), mk(D.GAME_OVER, 0, done=True)]
     with pytest.raises(FrameGuardError, match="경로 요약"):
@@ -482,6 +502,7 @@ IDENT = {"policy": {"sha256": "ab"}, "contract": "c0ffee", "engine": {"backend":
          "limits": {"run_steps": None}, "hooks": {}}
 
 
+@pytest.mark.integration
 def test_sink_resume_after_stop_has_no_duplicates_and_matches_uninterrupted(tmp_path):
     scripts = _scripts()
     with ShardSink(tmp_path / "ref", IDENT) as s:
@@ -527,6 +548,7 @@ def _rec(seed, win=True):
             "death": None, "trace": {"hash": "00" * 8, "n": 1}, "prov": {}, "hooks": {}}
 
 
+@pytest.mark.integration
 def test_sink_repairs_truncated_or_invalid_tail(tmp_path):
     p = tmp_path / "a/runs/w000.jsonl"
     _write_lines(p, [_rec("A"), _rec("B")], tail=b'{"key": {"se')
@@ -542,6 +564,7 @@ def test_sink_repairs_truncated_or_invalid_tail(tmp_path):
     s.close()
 
 
+@pytest.mark.integration
 def test_sink_rejects_corruption_duplicates_and_mismatch(tmp_path):
     p = tmp_path / "c/runs/w000.jsonl"
     p.parent.mkdir(parents=True)
@@ -563,6 +586,7 @@ def test_sink_rejects_corruption_duplicates_and_mismatch(tmp_path):
 
 # -------------------------------------------------------------- stats ----
 
+@pytest.mark.unit
 def test_wilson_and_mcnemar_and_paired_z():
     lo, hi = wilson(50, 100)
     assert abs(lo - 0.40383) < 1e-4 and abs(hi - 0.59617) < 1e-4
@@ -573,6 +597,7 @@ def test_wilson_and_mcnemar_and_paired_z():
     assert abs(z["mean"] - 0.5) < 1e-12 and z["n"] == 4 and z["ci95"][0] < 0.5 < z["ci95"][1]
 
 
+@pytest.mark.unit
 def test_diff_pairs_by_seed_ignoring_arm():
     a = [dict(_rec(s, w), key=dict(_rec(s)["key"], arm="ad")) for s, w in [("A", 1), ("B", 1), ("C", 0), ("D", 1), ("X", 1)]]
     b = [dict(_rec(s, w), key=dict(_rec(s)["key"], arm="greedy")) for s, w in [("A", 1), ("B", 0), ("C", 0), ("D", 0), ("Y", 0)]]
@@ -586,6 +611,7 @@ def test_diff_pairs_by_seed_ignoring_arm():
     assert summarize(a)["n"] == 5
 
 
+@pytest.mark.unit
 def test_first_divergence_and_top2_gap():
     t = lambda h, acts=None: {"trace": {"hash": h, **({"actions": acts} if acts is not None else {})}}
     assert first_divergence(t("a"), t("a")) is None
@@ -637,6 +663,7 @@ def _real(pool, contract, seeds):
         pool.close()
 
 
+@pytest.mark.e2e
 @pytest.mark.skipif(_dotnet() is None or _dll() is None, reason="dotnet 또는 Sts2Headless.dll 없음")
 def test_real_csharp_pool_smoke_and_route_summary_negative():
     c = Contract()
@@ -650,6 +677,7 @@ def test_real_csharp_pool_smoke_and_route_summary_negative():
         _real(CsEnvPool(1, bad), bad, ["SMOKE0"])
 
 
+@pytest.mark.e2e
 @pytest.mark.skipif(_envd() is None, reason="fool-envd 없음")
 def test_real_rust_pool_smoke_and_route_summary_negative():
     c = Contract()
@@ -666,6 +694,7 @@ def test_real_rust_pool_smoke_and_route_summary_negative():
         _real(RustEnvPool(1, bad), bad, ["SMOKE0"])
 
 
+@pytest.mark.e2e
 @pytest.mark.skipif(_envd() is None, reason="fool-envd 없음")
 def test_real_rust_pool_kill_restarts_process_and_faults_every_lost_game():
     pool = RustEnvPool(3, Contract(), procs=1)

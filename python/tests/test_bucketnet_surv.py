@@ -30,11 +30,13 @@ def batch_of(reference, frames):
     return collate_ragged(Ragged.from_obs(frames, np.ones(len(frames), np.int64)), **reference.contract.collate_kwargs())
 
 
+@pytest.mark.unit
 def test_constants_match_model():
     from sts2rl import exit_teacher
     assert (exit_teacher.SURV_MILESTONES, exit_teacher.SURV_BINS) == (SURV_MILESTONES, SURV_BINS)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("overflow", [False, True], ids=["bucket", "eager_fallback"])
 def test_surv_parity_with_eager(tmp_path, overflow):
     """surv 6번째 출력은 PolicyRunner.forward(want=surv)와 1e-5 안에서 같고, 앞 5개는 surv=False와 바이트 동일."""
@@ -59,6 +61,7 @@ def test_surv_parity_with_eager(tmp_path, overflow):
     assert die.shape == (3, SURV_BINS) and np.allclose(die.sum(-1), 1.0, atol=1e-5)
 
 
+@pytest.mark.integration
 def test_surv_slice_compat(tmp_path):
     """[:2]·[:5]로 받는 기존 호출자(hard_case_scout, ADINFER1 서버)는 surv 유무와 무관하게 같은 값을 받는다."""
     ref = policy(tmp_path, ARCH["v4_surv"])
@@ -71,6 +74,7 @@ def test_surv_slice_compat(tmp_path):
     torch.testing.assert_close(value, value2, rtol=0, atol=0)
 
 
+@pytest.mark.integration
 def test_no_survival_head_unchanged(tmp_path):
     """survival_head=False면 기존 5-튜플 그대로이고 surv=True는 거부한다."""
     ref = policy(tmp_path, ARCH["v4_no_surv"])
@@ -83,6 +87,7 @@ def test_no_survival_head_unchanged(tmp_path):
         BucketNet(ref, surv=True)
 
 
+@pytest.mark.integration
 def test_batch_policy_server_keeps_five_outputs(tmp_path):
     """ADINFER1 서버(BatchPolicy)는 생존 헤드가 있어도 5개를 풀어 받는다."""
     ref = policy(tmp_path, ARCH["v4_surv"])
@@ -93,6 +98,7 @@ def test_batch_policy_server_keeps_five_outputs(tmp_path):
     assert len(server.collect(job)) == 2
 
 
+@pytest.mark.unit
 def test_surv_trim_pads_to_frames(tmp_path):
     """트림은 surv를 실제 프레임 수까지만 돌려준다(버킷 패딩 행 제외)."""
     ref = policy(tmp_path, ARCH["v4_surv"])

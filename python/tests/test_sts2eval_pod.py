@@ -31,6 +31,7 @@ def cgfs(tmp_path: Path, proc_cgroup: str = "0::/a/b\n", mem_total_gib: int = 51
 
 # ---- cgroup -----------------------------------------------------------------------------------------------------------
 
+@pytest.mark.integration
 def test_cores_v2_takes_minimum_up_to_root_and_floors(tmp_path):
     fs = cgfs(tmp_path)
     write(fs.root / "cpu.max", "10750000 100000\n")  # 107.5코어
@@ -42,6 +43,7 @@ def test_cores_v2_takes_minimum_up_to_root_and_floors(tmp_path):
     assert fs.cores(affinity=6) == 6
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("mount", ["cpu", "cpu,cpuacct"])
 def test_cores_v1_cfs_quota(tmp_path, mount):
     fs = cgfs(tmp_path, "4:cpu,cpuacct:/docker/x\n3:memory:/docker/x\n")
@@ -52,10 +54,12 @@ def test_cores_v1_cfs_quota(tmp_path, mount):
     assert fs.cores(affinity=128) == 128
 
 
+@pytest.mark.integration
 def test_cores_without_limit_is_affinity(tmp_path):
     assert cgfs(tmp_path).cores(affinity=12) == 12
 
 
+@pytest.mark.integration
 def test_used_cores_samples_cpu_stat(tmp_path):
     fs = cgfs(tmp_path)
     write(fs.root / "cpu.stat", "usage_usec 1000000\nuser_usec 1\n")
@@ -63,6 +67,7 @@ def test_used_cores_samples_cpu_stat(tmp_path):
     assert fs.used_cores(3.0, sleep=advance) == pytest.approx(20.0)
 
 
+@pytest.mark.integration
 def test_memory_limit_and_usage_do_not_double_count_shm(tmp_path, monkeypatch):
     fs = cgfs(tmp_path)
     write(fs.root / "memory.max", "max\n")
@@ -77,6 +82,7 @@ def test_memory_limit_and_usage_do_not_double_count_shm(tmp_path, monkeypatch):
     assert CgroupFS(fs.root, fs.proc_cgroup, fs.meminfo, shm).mem_used() == 95 * GiB  # df 25 GiB가 shmem보다 크다
 
 
+@pytest.mark.integration
 def test_memory_without_cgroup_accounting_uses_meminfo(tmp_path):
     fs = cgfs(tmp_path, mem_total_gib=32)
     assert (fs.mem_limit(), fs.mem_used()) == (32 * GiB, 10 * GiB)
@@ -84,11 +90,13 @@ def test_memory_without_cgroup_accounting_uses_meminfo(tmp_path):
 
 # ---- 자원 계획 ----------------------------------------------------------------------------------------------------------
 
+@pytest.mark.unit
 @pytest.mark.parametrize("cores,spare", [(8, 4), (40, 4), (41, 5), (64, 7), (107, 11)])
 def test_spare_cores(cores, spare):
     assert spare_cores(cores) == spare
 
 
+@pytest.mark.unit
 def test_plan_budget_and_rejection():
     plan = ResourcePlan(cores=107, other_cores=40, mem_limit=100 * GiB, mem_used=50 * GiB)
     assert plan.cpu_budget() == 56
@@ -105,6 +113,7 @@ def test_plan_budget_and_rejection():
         ResourcePlan(8, 4, GiB, 0).fit_workers("quiet-cpu")  # 8 − 4 − 4 = 0
 
 
+@pytest.mark.unit
 def test_probe_rounds_other_jobs_up_and_honors_override(tmp_path, monkeypatch):
     fs = cgfs(tmp_path)
     write(fs.root / "cpu.max", "800000 100000\n")
@@ -118,6 +127,7 @@ def test_probe_rounds_other_jobs_up_and_honors_override(tmp_path, monkeypatch):
     assert (plan.cores, plan.other_cores) == (8, 3)
 
 
+@pytest.mark.unit
 def test_pressure_reports_intrusion(tmp_path, monkeypatch):
     fs = cgfs(tmp_path, mem_total_gib=100)
     monkeypatch.setattr(pod.os, "sched_getaffinity", lambda _: range(16))
@@ -130,6 +140,7 @@ def test_pressure_reports_intrusion(tmp_path, monkeypatch):
 
 # ---- 실행 래퍼 ----------------------------------------------------------------------------------------------------------
 
+@pytest.mark.unit
 def test_thread_env_pins_threads_and_hides_gpus_by_default():
     env = thread_env("quiet-cpu", rayon_threads=3, base={"CUDA_VISIBLE_DEVICES": "0,1", "KEEP": "y"})
     assert all(env[v] == "1" for v in pod.THREAD_VARS)
@@ -141,6 +152,7 @@ def test_thread_env_pins_threads_and_hides_gpus_by_default():
         thread_env(rayon_threads=0)
 
 
+@pytest.mark.unit
 def test_wrap_cmd_adds_only_missing_niceness(monkeypatch):
     monkeypatch.setattr(pod.os, "nice", lambda inc: 10)
     monkeypatch.setattr(pod.shutil, "which", lambda name: "/usr/bin/" + name)
@@ -148,6 +160,7 @@ def test_wrap_cmd_adds_only_missing_niceness(monkeypatch):
     assert pod.wrap_cmd(["x"], 0, ("-c", "3"))[2] == "0"
 
 
+@pytest.mark.integration
 def test_mps_detection(tmp_path):
     assert not pod.mps_active({}, tmp_path)
     assert pod.mps_active({5: proc(5, comm="nvidia-cuda-mps")}, tmp_path)
@@ -170,6 +183,7 @@ SHELLS = (proc(10, comm="sshd", cmdline="sshd: root"), proc(20, ppid=10, comm="b
 JOB = (proc(500), proc(501, ppid=500, pgid=500))
 
 
+@pytest.mark.integration
 def test_read_procs_parses_comm_with_spaces_and_parens(tmp_path):
     rest = ["S", "7", "42", "42"] + ["0"] * 15 + ["9999"] + ["0"] * 5
     write(tmp_path / "42/stat", f"42 (tmux: server) x)) {' '.join(rest)}\n")
@@ -179,10 +193,12 @@ def test_read_procs_parses_comm_with_spaces_and_parens(tmp_path):
     assert (p.comm, p.ppid, p.pgid, p.sid, p.start, p.cmdline) == ("tmux: server) x)", 7, 42, 42, 9999, "tmux new")
 
 
+@pytest.mark.unit
 def test_verify_target_accepts_isolated_session_leader():
     assert verify_target(table(*SHELLS, *JOB), 500, "sts2eval", self_pid=30, start=100) == 500
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("pid", [30, 20, 10])  # 현재 셸, 부모, 조상(sshd)
 def test_verify_target_refuses_self_and_ancestors(pid):
     shells = [proc(p.pid, ppid=p.ppid, comm=p.comm, cmdline="x sts2eval") for p in SHELLS]
@@ -190,12 +206,14 @@ def test_verify_target_refuses_self_and_ancestors(pid):
         verify_target(table(*shells), pid, "sts2eval", self_pid=30)
 
 
+@pytest.mark.unit
 def test_verify_target_refuses_group_of_current_shell():
     procs = table(proc(500), proc(30, ppid=20, pgid=500, comm="bash"))
     with pytest.raises(UnsafeStop):
         verify_target(procs, 500, "sts2eval", self_pid=30)
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("comm", ["sshd", "sshd-session", "ssh", "tmux: server", "tmux: client"])
 def test_verify_target_refuses_group_with_ssh_or_tmux(comm):
     procs = table(*SHELLS, *JOB, proc(502, ppid=500, pgid=500, comm=comm))
@@ -203,6 +221,7 @@ def test_verify_target_refuses_group_with_ssh_or_tmux(comm):
         verify_target(procs, 500, "sts2eval", self_pid=30)
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("target,pattern,start", [
     (proc(500, pgid=499), "sts2eval", None),      # 그룹 리더 아님
     (proc(500, sid=20), "sts2eval", None),        # 세션 리더 아님
@@ -216,6 +235,7 @@ def test_verify_target_refusals(target, pattern, start):
         verify_target(table(*SHELLS, target), 500, pattern, self_pid=30, start=start)
 
 
+@pytest.mark.unit
 def test_verify_refuses_when_self_is_not_in_process_table():
     """다른 PID 네임스페이스의 /proc 등으로 자기·조상을 볼 수 없으면 아무것도 죽이지 않는다(fail-closed)."""
     with pytest.raises(UnsafeStop, match="자기 PID"):
@@ -224,6 +244,7 @@ def test_verify_refuses_when_self_is_not_in_process_table():
         verify_process(table(*JOB), 501, "sts2eval", self_pid=30)
 
 
+@pytest.mark.unit
 def test_verify_target_refuses_own_session_even_if_not_ancestor():
     """현재 셸의 세션 리더(재부모화된 로그인 셸 등, 조상 사슬 밖)의 그룹은 거부한다."""
     me = proc(30, ppid=1, pgid=30, sid=400, comm="python", cmdline="python x")
@@ -232,6 +253,7 @@ def test_verify_target_refuses_own_session_even_if_not_ancestor():
         verify_target(table(me, login), 400, "sts2eval", self_pid=30)
 
 
+@pytest.mark.unit
 def test_verify_process_single_worker():
     worker = proc(501, ppid=500, pgid=500, sid=500, comm="python3", cmdline="python -m sts2eval worker /o --shard w000")
     procs = table(*SHELLS, proc(500), worker)
@@ -279,6 +301,7 @@ def pid_file(tmp_path, text="500\n100\n"):
     return path
 
 
+@pytest.mark.unit
 def test_stop_terminates_only_the_group(tmp_path):
     world = FakeWorld(table(*SHELLS, *JOB), {signal.SIGTERM: [500, 501]})
     path = pid_file(tmp_path)
@@ -286,12 +309,14 @@ def test_stop_terminates_only_the_group(tmp_path):
     assert world.sent == [(500, signal.SIGTERM)] and not path.exists()
 
 
+@pytest.mark.unit
 def test_stop_escalates_when_workers_outlive_leader(tmp_path):
     world = FakeWorld(table(*JOB), {signal.SIGTERM: [500], signal.SIGKILL: [501]})
     assert world.guard().stop(pid_file(tmp_path), "sts2eval", term_wait_s=1) == "killed"
     assert world.sent == [(500, signal.SIGTERM), (500, signal.SIGKILL)]
 
 
+@pytest.mark.unit
 def test_stop_reverifies_before_kill(tmp_path):
     world = FakeWorld(table(*JOB), {})
     world.dies = {signal.SIGTERM: []}
@@ -308,6 +333,7 @@ def test_stop_reverifies_before_kill(tmp_path):
     assert world.sent == [(500, signal.SIGTERM)] and path.exists()
 
 
+@pytest.mark.unit
 def test_stop_process_terms_only_that_pid(tmp_path):
     worker = proc(501, ppid=500, pgid=500, sid=500)
     world = FakeWorld(table(proc(500), worker), {signal.SIGTERM: [501]})
@@ -316,6 +342,7 @@ def test_stop_process_terms_only_that_pid(tmp_path):
     assert world.sent == [("pid", 501, signal.SIGTERM)] and not path.exists() and 500 in world.procs
 
 
+@pytest.mark.unit
 def test_stop_process_escalates_and_reverifies(tmp_path):
     world = FakeWorld(table(proc(501, pgid=500, sid=500)), {signal.SIGKILL: [501]})
     assert world.guard().stop_process(pid_file(tmp_path, "501\n"), "sts2eval", term_wait_s=0) == "killed"
@@ -333,6 +360,7 @@ def test_stop_process_escalates_and_reverifies(tmp_path):
     assert world.sent == [("pid", 501, signal.SIGTERM)]
 
 
+@pytest.mark.unit
 def test_stop_process_refusals_send_nothing(tmp_path):
     for target, text in ((proc(501, pgid=500, sid=500, cmdline="train.py"), "501\n"),
                          (proc(20, ppid=10, comm="bash", cmdline="bash sts2eval"), "20\n")):
@@ -342,6 +370,7 @@ def test_stop_process_refusals_send_nothing(tmp_path):
         assert world.sent == [] and path.exists()
 
 
+@pytest.mark.integration
 def test_write_pid_file_records_start_time(tmp_path):
     path = tmp_path / "x.pid"
     pod.write_pid_file(path, os.getpid())
@@ -349,6 +378,7 @@ def test_write_pid_file_records_start_time(tmp_path):
     assert pid == os.getpid() and start == read_procs()[os.getpid()].start
 
 
+@pytest.mark.integration
 def test_stop_keeps_pid_file_when_group_survives_kill(tmp_path):
     path = pid_file(tmp_path)
     with pytest.raises(PodError):
@@ -356,6 +386,7 @@ def test_stop_keeps_pid_file_when_group_survives_kill(tmp_path):
     assert path.exists()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("procs", [{}, table(proc(500, start=555)), table(proc(500, state="Z"))])
 def test_stop_stale_pid_file_sends_nothing(tmp_path, procs):
     world, path = FakeWorld(procs, {}), pid_file(tmp_path)
@@ -363,6 +394,7 @@ def test_stop_stale_pid_file_sends_nothing(tmp_path, procs):
     assert world.sent == [] and not path.exists()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("text,procs", [
     ("500\n100\n", table(proc(501, pgid=500))),  # 리더 없이 남은 워커
     ("500\n100\n", table(proc(500, cmdline="train.py"))),
@@ -382,6 +414,7 @@ def wait_for(cond, timeout=10.0):
         time.sleep(0.05)
 
 
+@pytest.mark.integration
 def test_launch_and_stop_real_session(tmp_path):
     ready = tmp_path / "ready"
     worker = f"import signal,time,pathlib; signal.signal(signal.SIGTERM, signal.SIG_IGN); pathlib.Path({str(ready)!r}).touch(); time.sleep(60)"
@@ -410,6 +443,7 @@ def test_launch_and_stop_real_session(tmp_path):
             proc_.wait(timeout=10)
 
 
+@pytest.mark.integration
 def test_launch_failure_leaves_no_pid_file(tmp_path, monkeypatch):
     def boom(*a, **k):
         raise OSError("no exec")
@@ -420,6 +454,7 @@ def test_launch_failure_leaves_no_pid_file(tmp_path, monkeypatch):
     assert not (tmp_path / "j.pid").exists()
 
 
+@pytest.mark.integration
 def test_module_has_no_name_based_kill():
     source = Path(pod.__file__).read_text()
     assert not any(word in source for word in ("pkill", "killall", "os.kill(", "pgrep"))
@@ -442,6 +477,7 @@ def register(b, job="w1-1"):
                       pid_file="/o/run.pid", processes="PGID 41233", resources="CPU 64코어(nice 15)", output="/o")
 
 
+@pytest.mark.integration
 def test_job_board_lifecycle_touches_only_own_block(tmp_path):
     clock = ["12-07 05:32"]
     b = board(tmp_path, clock)
@@ -472,6 +508,7 @@ def test_job_board_lifecycle_touches_only_own_block(tmp_path):
     assert not list(tmp_path.glob(".*.tmp"))
 
 
+@pytest.mark.integration
 def test_job_board_rejects_bad_input_without_writing(tmp_path):
     b = board(tmp_path, ["t"])
     register(b)
@@ -487,6 +524,7 @@ def test_job_board_rejects_bad_input_without_writing(tmp_path):
     assert b.path.read_text().count("<!-- /job:w1-1 -->") == 1
 
 
+@pytest.mark.integration
 def test_job_board_refuses_broken_block(tmp_path):
     b = board(tmp_path, ["t"])
     broken = OTHER + "<!-- job:w1-1 -->\n- 상태: 진행 중\n<!-- job:x -->\n<!-- /job:x -->\n"
@@ -496,6 +534,7 @@ def test_job_board_refuses_broken_block(tmp_path):
     assert b.path.read_text() == broken
 
 
+@pytest.mark.integration
 def test_job_board_missing_file_is_reported(tmp_path, caplog):
     assert register(JobBoard(tmp_path / "none.md")) is False
     assert not (tmp_path / "none.md").exists() and "none.md" in caplog.text
@@ -503,6 +542,7 @@ def test_job_board_missing_file_is_reported(tmp_path, caplog):
 
 # ---- 백업 --------------------------------------------------------------------------------------------------------------
 
+@pytest.mark.unit
 def test_backup_uses_scoped_remote_only(tmp_path):
     calls = []
 
@@ -526,6 +566,7 @@ def test_backup_uses_scoped_remote_only(tmp_path):
     assert len(calls) == 2
 
 
+@pytest.mark.integration
 def test_apply_self_limits_in_child_process():
     code = ("import os; from sts2eval import pod; pod.apply_self_limits('quiet-cpu', rayon_threads=2); import torch; "
             "print(os.nice(0), os.environ['OMP_NUM_THREADS'], os.environ['RAYON_NUM_THREADS'], torch.get_num_threads(), "

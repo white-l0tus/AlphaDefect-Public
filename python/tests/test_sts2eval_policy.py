@@ -167,6 +167,7 @@ def assert_same_state(a: torch.nn.Module, b: torch.nn.Module):
 
 # ================================================================ G1-a 로더 동치
 
+@pytest.mark.integration
 @pytest.mark.parametrize("vocab_n", [VOCAB, VOCAB - 40])
 def test_g1a_infer_file_matches_ability_test(ckpt, vocab_n):
     p = ckpt(vocab_n=vocab_n)
@@ -178,6 +179,7 @@ def test_g1a_infer_file_matches_ability_test(ckpt, vocab_n):
     assert lp.net.action_dedup == lp.contract.dedup == "off" and not lp.net.training
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("w", ["ema", "sf_x", "state"])
 def test_g1a_full_checkpoint_variants_match_direct_selection(tmp_path, w):
     p = tmp_path / "latest.pt"
@@ -189,6 +191,7 @@ def test_g1a_full_checkpoint_variants_match_direct_selection(tmp_path, w):
     assert lp.provenance["weights"] == w and lp.provenance["file_kind"] == "full"
 
 
+@pytest.mark.integration
 def test_g1a_variants_are_distinct_and_digests_differ(tmp_path):
     p = tmp_path / "latest.pt"
     write_ckpt(p, small_net(), kind="full")
@@ -196,6 +199,7 @@ def test_g1a_variants_are_distinct_and_digests_differ(tmp_path):
     assert len(set(digs.values())) == 3
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("w", ["ema_state", "state"])
 def test_g1a_actor_file(tmp_path, w):
     p = tmp_path / "weights.pt"
@@ -212,12 +216,14 @@ REAL_INFER = _real("STS2_EVAL_REAL_INFER", str(Path.home() / "sts2/experiments/f
 REAL_FULL = _real("STS2_EVAL_REAL_FULL", str(Path.home() / "sts2/experiments/fool114/backup_run3/latest.pt"))
 
 
+@pytest.mark.e2e
 @pytest.mark.skipif(REAL_INFER is None, reason="실제 추론용 체크포인트 없음(STS2_EVAL_REAL_INFER)")
 def test_g1a_real_infer_file():
     ref, _ = _ability_test().load_net(str(REAL_INFER))
     assert_same_state(load_policy(REAL_INFER).net, ref)
 
 
+@pytest.mark.e2e
 @pytest.mark.skipif(REAL_FULL is None, reason="실제 전체 체크포인트 없음(STS2_EVAL_REAL_FULL)")
 def test_g1a_real_full_checkpoint_variants():
     blob = torch.load(REAL_FULL, map_location="cpu", weights_only=False)
@@ -237,6 +243,7 @@ NET_CASES = [
 ]
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("net_kw,cfg_kw", NET_CASES)
 def test_g1b_forward_bitwise_vs_reference(ckpt, net_kw, cfg_kw):
     runner = PolicyRunner.from_checkpoint(ckpt(net_kw=net_kw, **cfg_kw))
@@ -256,6 +263,7 @@ def test_g1b_forward_bitwise_vs_reference(ckpt, net_kw, cfg_kw):
             assert np.array_equal(out.extras[k], extra[k].float().numpy()), k
 
 
+@pytest.mark.integration
 def test_g1b_globals_do_not_matter(ckpt, monkeypatch):
     """조립 옵션은 항상 계약에서 온 명시 인자다(I-2): features 전역값을 틀리게 바꿔도 결과가 같다."""
     runner = PolicyRunner.from_checkpoint(ckpt(net_kw={"macro_attend": True}, action_dedup=True))
@@ -268,6 +276,7 @@ def test_g1b_globals_do_not_matter(ckpt, monkeypatch):
     assert np.array_equal(o1.logits, o2.logits) and np.array_equal(o1.value, o2.value)
 
 
+@pytest.mark.unit
 def test_act_select_modes(ckpt):
     runner = PolicyRunner.from_checkpoint(ckpt())
     frames, kinds = mixed()
@@ -282,6 +291,7 @@ def test_act_select_modes(ckpt):
     assert np.allclose(pp.extras["probs"].sum(-1), 1.0, atol=1e-5) and pp.extras["g"].shape[0] == len(frames)
 
 
+@pytest.mark.integration
 def test_bf16_trunk_scalar_heads_off_grid(ckpt):
     """bf16_trunk: 트렁크는 bf16, 스칼라 헤드는 fp32 재계산 → 격자 가드 통과, fp32_strict와 가깝다(CPU autocast)."""
     p = ckpt(net_kw={"public_value_head": True, "survival_head": True})
@@ -295,6 +305,7 @@ def test_bf16_trunk_scalar_heads_off_grid(ckpt):
     assert np.array_equal(o_b.value, o_b.extras["v_pub"])
 
 
+@pytest.mark.integration
 def test_bf16_trunk_rejected_for_private_value_head(ckpt):
     with pytest.raises(PrecisionError):
         PolicyRunner.from_checkpoint(ckpt(), precision=Precision.BF16_TRUNK)
@@ -305,6 +316,7 @@ def test_bf16_trunk_rejected_for_private_value_head(ckpt):
 
 # ================================================================ 계약
 
+@pytest.mark.unit
 def test_contract_derivation_and_reset_matches_evaluator(tmp_path):
     p = tmp_path / "c.pt"
     blob = write_ckpt(p, small_net(), version=1000, manual_gold_start=500, manual_gold_span=2000)
@@ -330,6 +342,7 @@ def test_contract_derivation_and_reset_matches_evaluator(tmp_path):
         c.reset_request(ResetSpec(KC, combat_spec=spec, branch=1), CAPS_RUST_ENVD)
 
 
+@pytest.mark.unit
 def test_contract_override_requires_reason_and_is_recorded(tmp_path):
     c = EvalContract.from_checkpoint(write_ckpt(tmp_path / "c.pt", small_net()))
     c2 = c.with_override(reason="부정 대조: 경로 요약 절제", route_summary=False)
@@ -343,6 +356,7 @@ def test_contract_override_requires_reason_and_is_recorded(tmp_path):
         c.with_override(reason="x", value_head="v_pub")         # 이 체크포인트에 없는 헤드
 
 
+@pytest.mark.unit
 def test_contract_missing_fields_raise():
     with pytest.raises(ContractError):
         EvalContract.from_checkpoint({"obs_format": 27, "state": {}})
@@ -351,6 +365,7 @@ def test_contract_missing_fields_raise():
         EvalContract.from_checkpoint(blob)
 
 
+@pytest.mark.unit
 def test_reset_spec_validation():
     with pytest.raises(TypeError):
         ResetSpec(1, seed="S")                                 # 정수 리터럴 금지
@@ -362,6 +377,7 @@ def test_reset_spec_validation():
 
 # ================================================================ G1-e 부정 대조
 
+@pytest.mark.unit
 def test_g1e_1_contract_change_without_reason(tmp_path):
     c = EvalContract.from_checkpoint(write_ckpt(tmp_path / "c.pt", small_net()))
     with pytest.raises(TypeError):
@@ -377,6 +393,7 @@ def test_g1e_1_contract_change_without_reason(tmp_path):
                                                    "auto_gold", "dedup", "attend", "xmem", "value_head", "heads", "vocab_n", "limits")})
 
 
+@pytest.mark.unit
 def test_g1e_2_map_frame_without_route_summary(ckpt):
     runner = PolicyRunner.from_checkpoint(ckpt())
     runner.forward([map_frame(True)], [KR])
@@ -386,6 +403,7 @@ def test_g1e_2_map_frame_without_route_summary(ckpt):
         runner.forward([combat_frame(fmt=27)], [KC])
 
 
+@pytest.mark.integration
 def test_g1e_3_dedup_mismatch(ckpt):
     for net_kw in ({}, {"public_value_head": True}):
         lp = load_policy(ckpt(f"d{len(net_kw)}.pt", net_kw=net_kw, action_dedup=True))
@@ -399,6 +417,7 @@ def test_g1e_3_dedup_mismatch(ckpt):
                 lp.net.forward_infer(collate_ragged(r, dedup="off").to("cpu"))
 
 
+@pytest.mark.unit
 def test_g1e_4_run_frame_without_mode(ckpt):
     with pytest.raises(ValueError, match="런 전용"):
         collate_ragged(Ragged.from_obs([combat_frame(), map_frame()]))      # 모드 생략 → 전부 0
@@ -411,6 +430,7 @@ def test_g1e_4_run_frame_without_mode(ckpt):
         runner.forward([map_frame()], [KC])                     # 과제 종류 혼동
 
 
+@pytest.mark.unit
 def test_g1e_5_bf16_grid_values(ckpt):
     x = torch.randn(256) * 0.3
     assert assert_not_bf16_grid(x, "fp32")
@@ -425,6 +445,7 @@ def test_g1e_5_bf16_grid_values(ckpt):
         runner.forward([combat_frame(1 + i % 4) for i in range(40)], [KC] * 40)
 
 
+@pytest.mark.integration
 def test_g1e_6_missing_weight_variant(tmp_path, ckpt):
     p = tmp_path / "latest.pt"
     blob = write_ckpt(p, small_net(), kind="full")
@@ -448,6 +469,7 @@ def test_g1e_6_missing_weight_variant(tmp_path, ckpt):
 
 # ================================================================ W1-7 레거시 가드
 
+@pytest.mark.unit
 @pytest.mark.parametrize("decision", [DecisionKind.SHOP, DecisionKind.REST_SITE, DecisionKind.TREASURE])
 def test_w17_collate_run_only_decisions(decision):
     o = room_frame(decision)
@@ -483,6 +505,7 @@ def _baseline_features():
     return m
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("attend,dedup,xmem", [(False, "off", False), (True, "off", False), (False, "all", True), (True, "ooc", False)])
 def test_w17_collate_bitwise_unchanged(attend, dedup, xmem):
     base = _baseline_features()
@@ -501,6 +524,7 @@ def test_w17_collate_bitwise_unchanged(attend, dedup, xmem):
             assert v == getattr(bn, k), k
 
 
+@pytest.mark.integration
 def test_w17_model_guard_scope():
     net = small_net()
     r = Ragged.from_obs([combat_frame()], np.array([0]))
@@ -513,6 +537,7 @@ def test_w17_model_guard_scope():
             net(collate_ragged(r, dedup="off").to("cpu"))
 
 
+@pytest.mark.integration
 def test_w17_infer_load_net_and_engine_override(ckpt):
     from sts2rl.infer import InferEngine, load_net
     net = load_net(str(ckpt(action_dedup=True, action_dedup_scope="ooc")))

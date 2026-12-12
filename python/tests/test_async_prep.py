@@ -232,6 +232,7 @@ def _select_reference(r: Ragged, idx: np.ndarray) -> Ragged:
     return Ragged(r.header[idx], ti, tf, tp, to, ci, cf, co, r.modes()[idx])
 
 
+@pytest.mark.unit
 def test_ragged_select_shared_rows_identical():
     """Ragged.select 的记录、候选行下标各算一次后与原来逐数组重算逐位相同（数值、dtype、形状），含乱序、重复、空选、零记录 / 零候选的步。"""
     rng = np.random.default_rng(5)
@@ -252,6 +253,7 @@ def test_ragged_select_shared_rows_identical():
             assert x.dtype == y.dtype and x.shape == y.shape and np.array_equal(x, y), f
 
 
+@pytest.mark.unit
 def test_config_default_off():
     assert TrainConfig().async_prep is False
     assert TrainConfig.from_args([]).async_prep is False
@@ -259,6 +261,7 @@ def test_config_default_off():
     assert TrainConfig.from_args(["--async-prep", "false"]).async_prep is False     # type=bool 会把 "false" 当成真
 
 
+@pytest.mark.integration
 def test_synthetic_batches_exercise_paths():
     """确认合成数据真的走到了跨段局外、成组放行、过旧丢弃、战斗收尾去均值、运气统计、各类标签。"""
     cfg = make_cfg()
@@ -276,6 +279,7 @@ def test_synthetic_batches_exercise_paths():
     assert any(b.macro_eff for b in bs) and all(np.isfinite(b.adv_n).all() for b in bs)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("kw", [{}, {"combat_value_frac": 1.0, "luck_cv_apply": True, "run_group": 1},
                                 {"macro_seg_adv": True}, {"combat_fight_center": False, "explore_offpolicy": False}])
 def test_sync_vs_async_identical(kw):
@@ -290,6 +294,7 @@ def test_sync_vs_async_identical(kw):
     assert [x.version_ref for x in b] == [10, 11, 12, 13]
 
 
+@pytest.mark.integration
 def test_version_ref_controls_freshness():
     """async_prep 时第 k+1 批按 version + 1 判过旧：同一批轨迹按大一版判，入训步不会更多、落后版本数整体 +1。"""
     cfg = make_cfg(macro_cross_segment=False, run_group=1, long_keep_steps=None)
@@ -301,6 +306,8 @@ def test_version_ref_controls_freshness():
     assert all(np.array_equal(x + 1, y) for x, y in zip(la[:k], lb[:k]))
 
 
+@pytest.mark.integration
+@pytest.mark.perf
 def test_overlap_timing():
     """组批 0.15 秒、PPO 0.2 秒：同步 3 批约 1.05 秒，1 深流水线约 0.75 秒（之后两批取结果几乎不等）。"""
     prep_s, ppo_s, n = 0.15, 0.2, 3
@@ -338,6 +345,8 @@ def test_overlap_timing():
     assert waits[0] >= prep_s - 0.01 and max(waits[1:]) < 0.03, waits
 
 
+@pytest.mark.integration
+@pytest.mark.perf
 def test_exception_propagates():
     calls = []
 
@@ -358,6 +367,7 @@ def test_exception_propagates():
         pipe.submit(2)
 
 
+@pytest.mark.integration
 def test_actor_error_item_propagates():
     """采集进程报错（kind == "error"）在组批线程里抛 RuntimeError，主线程照样拿到。"""
     cfg = make_cfg()
@@ -369,6 +379,8 @@ def test_actor_error_item_propagates():
     assert pipe.close(timeout=5)
 
 
+@pytest.mark.integration
+@pytest.mark.perf
 def test_shutdown_while_waiting_for_trajectories():
     """组批线程卡在等轨迹（队列空、600 秒超时）时 close() 也能在 1 秒内停下，不会让 latest.pt 存不下来。"""
     cfg = make_cfg()
@@ -382,6 +394,8 @@ def test_shutdown_while_waiting_for_trajectories():
     assert time.time() - t0 < 1.5
 
 
+@pytest.mark.integration
+@pytest.mark.perf
 def test_main_thread_interrupt_shutdown():
     """主线程在 PPO 中被打断（SIGTERM → SystemExit、KeyboardInterrupt）时组批线程正在等轨迹：finally 里 close() 不卡住。"""
     cfg = make_cfg()
@@ -398,6 +412,7 @@ def test_main_thread_interrupt_shutdown():
     assert time.time() - t0 < 2.0 and not pipe.thread.is_alive()
 
 
+@pytest.mark.integration
 def test_one_deep_guard():
     pipe = T.PrepPipeline(lambda v, stop: v)
     try:
@@ -427,6 +442,7 @@ def _baseline_block(src: str) -> str:
     return "\n".join(textwrap.dedent(src[i:j]) for i, j in ((a, b), (c, d), (e, f)))
 
 
+@pytest.mark.integration
 @pytest.mark.skipif(not (BASELINE and Path(BASELINE).exists()), reason="没给 STS2_BASELINE_TRAIN")
 def test_matches_baseline_inline_code():
     code = compile(_baseline_block(Path(BASELINE).read_text(encoding="utf-8")), "baseline_block", "exec")
@@ -515,6 +531,7 @@ def same_proc_batch(s: T.PreparedBatch, p: T.PreparedBatch) -> None:
     assert sum(1 for t in s.run_items if t.get("segment")) == sum(1 for t in p.run_items if t.get("segment"))
 
 
+@pytest.mark.unit
 def test_config_proc_flag():
     assert TrainConfig().async_prep_proc is False
     assert TrainConfig.from_args([]).async_prep_proc is False
@@ -524,6 +541,7 @@ def test_config_proc_flag():
     assert c.async_prep_proc is True and c.async_prep is False
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("kw", [{}, {"combat_value_frac": 1.0, "luck_cv_apply": True, "run_group": 1},
                                 {"macro_seg_adv": True}, {"combat_fight_center": False, "explore_offpolicy": False},
                                 {"macro_cross_segment": False, "run_group": 1, "long_keep_steps": None}])
@@ -546,6 +564,7 @@ def test_sync_vs_proc_identical(kw, prefetch):
     assert shm_blocks(tag) == []
 
 
+@pytest.mark.integration
 def test_proc_sync_baseline_main_buffers():
     """主线程追加共享缓冲（recent、phi_buf、wp_buf）的结果：组批进程的批与同步的批相同（ended 按瘦身摘要比）。"""
     cfg = make_cfg()
@@ -599,6 +618,8 @@ def _big_batch(total_steps: int, **kw) -> T.PreparedBatch:
     return T.collect_and_prep(st, src, 10, cfg, **PREP_KW)
 
 
+@pytest.mark.integration
+@pytest.mark.perf
 def test_ipc_payload_and_roundtrip_262k():
     """26 万步（Vast run7b 的批大小）：结果队列上的序列化字节数 < 500 KB（不是几百 MB），主进程按清单还原 < 50 毫秒，逐位相同。"""
     B = _big_batch(262_144)
@@ -627,6 +648,8 @@ def test_ipc_payload_and_roundtrip_262k():
     assert not (SHM_DIR / name).exists()
 
 
+@pytest.mark.integration
+@pytest.mark.perf
 def test_ipc_payload_combat_heavy():
     """最坏情况（全是 8–40 步的战斗练习，每局都进 ended）：结果队列仍只有几 MB 量级，远小于整批（只报告，宽松上限）。"""
     B = _big_batch(131_072, combat_share=1.0)
@@ -644,16 +667,20 @@ def test_ipc_payload_combat_heavy():
     assert not (SHM_DIR / name).exists()
 
 
+@pytest.mark.integration
+@pytest.mark.perf
 def test_pipeline_payload_small():
     """经组批进程走一趟：结果队列上实际传的字节数小，取批（批已组好时）几乎不等。"""
     cfg = make_cfg(batch_steps=20_000, macro_cross_segment=False, run_group=1, max_policy_lag=10, long_keep_steps=None)
     pipe = T.PrepProcessPipeline(ListSource(make_big_items(60_000, seed=5)), cfg, **PREP_KW)
     try:
         pipe.submit(10)
-        time.sleep(0.5)
-        while not shm_blocks(pipe.tag):
+        # 공유 메모리 생성 후에도 전송이 진행될 수 있다. 결과는 이 스레드만 꺼낸다.
+        deadline = time.monotonic() + 30
+        while pipe.inbox.empty():
+            if time.monotonic() >= deadline:
+                pytest.fail(f"준비 결과 대기 시간 초과 (exitcode={pipe.proc.exitcode})")
             time.sleep(0.05)
-        time.sleep(0.2)
         t0 = time.perf_counter(); B = pipe.result(); dt = time.perf_counter() - t0
         print(f"\n2 万步经组批进程：结果队列 {pipe.last_payload_bytes / 1024:.1f} KB，取批 {dt * 1000:.1f} ms")
         assert pipe.last_payload_bytes < 200 * 1024 and dt < 0.1
@@ -666,6 +693,7 @@ def test_pipeline_payload_small():
 
 # ---------------------------------------------------------------- 共享内存不泄漏、出错与停下
 
+@pytest.mark.integration
 def test_release_unlinks_and_views_stay_valid():
     """release() 之后 /dev/shm 里的块立即消失；主线程手里还拿着视图（局部变量）时照样能读（映射由视图持有，不会段错误）。"""
     cfg = make_cfg()
@@ -680,6 +708,7 @@ def test_release_unlinks_and_views_stay_valid():
     del data, adv, b, B
 
 
+@pytest.mark.integration
 def test_minibatch_threads_on_shm_views():
     """train.minibatches 的组批线程（collate_workers=2）直接读共享内存上的视图，结果与同步的批相同；用完再 release。"""
     import torch
@@ -702,6 +731,7 @@ def test_minibatch_threads_on_shm_views():
             assert np.array_equal(m0[k], m1[k], equal_nan=True), k
 
 
+@pytest.mark.integration
 def test_close_unlinks_unconsumed_batch():
     """组好、还没取走的批（主进程退出时）：close() 删掉它的共享内存块。"""
     cfg = make_cfg()
@@ -715,6 +745,7 @@ def test_close_unlinks_unconsumed_batch():
     assert shm_blocks(pipe.tag) == [] and not pipe.proc.is_alive()
 
 
+@pytest.mark.integration
 def test_close_after_worker_killed():
     """组批进程被强行结束（kill -9）之后：close() 照样删掉它建的块，result() 报“意外退出”而不是一直等。"""
     cfg = make_cfg()
@@ -751,6 +782,8 @@ def fn_sleep(st, src, v, cfg, stop=None, **kw):
     return v
 
 
+@pytest.mark.integration
+@pytest.mark.perf
 def test_proc_exception_propagates():
     pipe = T.PrepProcessPipeline(ListSource([]), make_cfg(), fn=fn_raise_at_1, **PREP_KW)
     pipe.submit(0); assert pipe.result() == 0
@@ -765,6 +798,7 @@ def test_proc_exception_propagates():
     assert shm_blocks(pipe.tag) == []
 
 
+@pytest.mark.integration
 def test_proc_unpicklable_exception():
     pipe = T.PrepProcessPipeline(ListSource([]), make_cfg(), fn=fn_unpicklable_error, **PREP_KW)
     pipe.submit(0)
@@ -773,6 +807,7 @@ def test_proc_unpicklable_exception():
     assert pipe.close(timeout=5)
 
 
+@pytest.mark.integration
 def test_proc_actor_error_item_propagates():
     """采集进程报错（kind == "error"）在组批进程里抛 RuntimeError，主线程照样拿到同类异常与原文。"""
     pipe = proc_pipe(make_cfg(), [("error", 3, "Traceback: engine died")])
@@ -783,6 +818,8 @@ def test_proc_actor_error_item_propagates():
     assert shm_blocks(pipe.tag) == []
 
 
+@pytest.mark.integration
+@pytest.mark.perf
 def test_proc_shutdown_while_waiting_for_trajectories():
     pipe = proc_pipe(make_cfg(), [])
     pipe.submit(0)
@@ -794,6 +831,7 @@ def test_proc_shutdown_while_waiting_for_trajectories():
     assert time.time() - t0 < 2.0 and pipe.proc.exitcode == 0
 
 
+@pytest.mark.integration
 def test_proc_sigterm_to_worker_exits_cleanly():
     """整个进程组收到 SIGTERM 时组批进程也会收到：它只置停止信号、自己退出（退出码 0），主进程的 result() 报意外退出。"""
     pipe = proc_pipe(make_cfg(), [])
@@ -808,6 +846,8 @@ def test_proc_sigterm_to_worker_exits_cleanly():
     pipe.close(timeout=5)
 
 
+@pytest.mark.integration
+@pytest.mark.perf
 def test_proc_overlap_timing():
     """组批 0.15 秒、PPO 0.2 秒：进程版 1 深流水线 3 批约 0.75 秒，之后两批取结果几乎不等。"""
     pipe = T.PrepProcessPipeline(ListSource([]), make_cfg(), fn=fn_sleep, **PREP_KW)
@@ -831,6 +871,7 @@ def test_proc_overlap_timing():
     assert waits[0] >= 0.14 and max(waits[1:]) < 0.05, waits
 
 
+@pytest.mark.integration
 def test_proc_one_deep_guard():
     pipe = T.PrepProcessPipeline(ListSource([]), make_cfg(), fn=fn_sleep, **PREP_KW)
     try:
@@ -844,6 +885,7 @@ def test_proc_one_deep_guard():
         assert pipe.close(timeout=5)
 
 
+@pytest.mark.unit
 def test_bridge_rejected():
     src = (ROOT / "python" / "sts2rl" / "train.py").read_text(encoding="utf-8")
     assert "async_prep_proc 不能与 bridge_port" in src
@@ -882,6 +924,7 @@ def _children(pid: int) -> list[int]:
     return [int(x) for x in out.split()]
 
 
+@pytest.mark.e2e
 @needs_engine
 def test_real_engine_smoke_proc(tmp_path):
     run_dir = tmp_path / "run"
@@ -905,6 +948,7 @@ def test_real_engine_smoke_proc(tmp_path):
     assert list(SHM_DIR.glob(f"{T.SHM_PREFIX}_{p.pid}_*")) == []
 
 
+@pytest.mark.e2e
 @needs_engine
 def test_real_engine_sigterm_proc(tmp_path):
     """训练中途收到一次 SIGTERM：走 finally（组批进程停下、共享内存块删掉、存 latest.pt），退出码 0，不留子进程。"""
@@ -959,6 +1003,7 @@ def _same_batch_but_tag(a: T.PreparedBatch, b: T.PreparedBatch) -> None:
         same(strip(getattr(a, k)), strip(getattr(b, k)), k)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("kw", [{}, {"macro_seg_adv": True}, {"macro_cross_segment": False, "run_group": 1, "long_keep_steps": None}])
 def test_trusted_dedup_skips_rep_actions_bitwise(kw, monkeypatch):
     """dd = "all"：全部轨迹标了 dedup_mode == "all"（含跨段拼出的延后局外轨迹、成组放行的轨迹）时不调 rep_actions，
@@ -977,6 +1022,7 @@ def test_trusted_dedup_skips_rep_actions_bitwise(kw, monkeypatch):
         assert any(t.get("deferred") for B in b for t in B.trajs)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("bad", ["missing", "mismatch", "one_segment"])
 def test_untrusted_dedup_falls_back(bad, monkeypatch):
     """有一部分轨迹没标（旧采集端）、模式不同，或整局里只有一段没标（延后局外轨迹因此记 None）：照旧调 rep_actions，结果逐位相同。"""
@@ -1000,6 +1046,7 @@ def test_untrusted_dedup_falls_back(bad, monkeypatch):
         assert any(t.get("deferred") and t["dedup_mode"] is None for B in b for t in B.trajs)
 
 
+@pytest.mark.integration
 def test_macro_defer_and_group_release_keep_dedup_mode():
     """macro_defer 拼出的延后局外轨迹：各段 dedup_mode 一致时沿用，不一致或有段没有时为 None；group_release 原样保留。"""
     cfg = make_cfg()
@@ -1022,6 +1069,7 @@ def test_macro_defer_and_group_release_keep_dedup_mode():
         assert rel == [out] and rel[0]["dedup_mode"] == out["dedup_mode"]
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("prefetch", [0, 64])
 def test_trusted_dedup_sync_vs_proc_identical(prefetch):
     """dd = "all" 且全部轨迹可信：组批进程送回的批与同步的批逐位相同。"""
@@ -1053,6 +1101,7 @@ def _refs(x, out: list) -> list:
     return out
 
 
+@pytest.mark.unit
 def test_shm_collect_dedups_same_object_only():
     """同一个 ndarray 对象出现在几处只拷一次；不同的对象哪怕是同一块内存的视图（a[:]、a.view()、reshape）也各拷各的。"""
     a = np.arange(4096, dtype=np.int64)
@@ -1071,6 +1120,7 @@ def test_shm_collect_dedups_same_object_only():
     assert len(arrs2) == 4
 
 
+@pytest.mark.integration
 def test_pack_dedups_shared_arrays_roundtrip():
     """pack_batch：actions 与 per_step["ppo_a"] 等同一对象只占一份共享内存，还原后逐位相同、仍是同一个视图对象；release 之后 /dev/shm 不留块。"""
     cfg = make_cfg()
@@ -1102,6 +1152,8 @@ def test_pack_dedups_shared_arrays_roundtrip():
     assert not (SHM_DIR / name).exists()
 
 
+@pytest.mark.integration
+@pytest.mark.perf
 def test_prep_time_trusted_vs_rep_actions_262k():
     """26 万步、dd = "all"：可信轨迹跳过 rep_actions 前后的 t_prep（各跑两次取最小），批逐位相同。只报告，断言跳过不更慢。"""
     def run(tagged: bool):

@@ -12,6 +12,8 @@ sys.path.insert(0, str(REPO / "python"))
 
 from sts2rl.stats_fuse import aux_hl_stats_step, core_stats_step, make_stats_fns, pub_stats_step  # noqa: E402
 
+pytestmark = pytest.mark.unit
+
 
 def _make_inputs(B: int, seed: int = 0, bad_val: float = 0.0):
     g = torch.Generator().manual_seed(seed)

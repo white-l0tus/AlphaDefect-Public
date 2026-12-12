@@ -41,6 +41,7 @@ def _fn(src: str, name: str, g: dict | None = None):
 
 # ---------------------------------------------------------------- digest
 
+@pytest.mark.unit
 def test_digest_canonical_and_sensitive():
     a = {"b": np.arange(3, dtype=np.int32), "a": [1.0, torch.tensor(2.5)], "s": frozenset({"x", "y", "z"})}
     b = {"s": frozenset({"z", "x", "y"}), "a": [1.0, torch.tensor(2.5)], "b": np.arange(3, dtype=np.int32)}
@@ -51,6 +52,7 @@ def test_digest_canonical_and_sensitive():
     assert digest((1, 2)) != digest([1, 2])
 
 
+@pytest.mark.integration
 def test_hash_seed_independent_digest():
     code = ("import sys; sys.path[:0]=[%r,%r]; from refactor_gate.common import digest; "
             "print(digest({'k': frozenset(['a','b','c','d']), 'n': {'x','y'}}))" % (str(ROOT / "tools"), str(ROOT / "python")))
@@ -61,6 +63,7 @@ def test_hash_seed_independent_digest():
 
 # ---------------------------------------------------------------- bytecode identity / closure (F0-a, F0-e)
 
+@pytest.mark.unit
 def test_code_fp_position_independent_and_sensitive():
     f1 = _fn("def f(x):\n    return helper(x) + 1\n", "f")
     f2 = _fn("\n\n\n# moved down\n\ndef f(x):\n    return helper(x) + 1\n", "f")
@@ -72,6 +75,7 @@ def test_code_fp_position_independent_and_sensitive():
     assert FP.global_names(f1.__code__) == ["helper"]
 
 
+@pytest.mark.unit
 def test_closure_detects_rebound_global():
     helper_src = "def helper(x):\n    return x * 2\n"
     body = "def f(x):\n    return helper(x) + K\n"
@@ -86,6 +90,7 @@ def test_closure_detects_rebound_global():
     assert FP.func_record(_fn(body, "f", {"K": 3}))["globals"]["helper"] == "MISSING"
 
 
+@pytest.mark.unit
 def test_check_moved_reports_identity_move_change_missing(monkeypatch):
     mod_old = types.ModuleType("sts2rl._gate_old"); mod_new = types.ModuleType("sts2rl._gate_new")
     exec(compile("def a(x):\n    return x + 1\n\ndef b(x):\n    return x - 1\n", "<old>", "exec"), mod_old.__dict__)
@@ -111,6 +116,7 @@ def test_check_moved_reports_identity_move_change_missing(monkeypatch):
 
 # ---------------------------------------------------------------- F0 against the committed baseline (cheap parts)
 
+@pytest.mark.integration
 @pytest.mark.skipif(not BASE_F0.exists(), reason="no baseline/f0.json")
 def test_f0a_frozen_zone_matches_baseline():
     import json
@@ -124,6 +130,7 @@ def test_f0a_frozen_zone_matches_baseline():
     assert set(cur["class_modules"].values()) == {"sts2rl.model"}
 
 
+@pytest.mark.integration
 def test_frozen_constants_are_exactly_what_frozen_code_reads():
     """§6.1: the 36 constants are the plain-value globals the 56 frozen functions read (N_POOLS, UNK_ID in; CA_BUCKETS* out)."""
     read = FP.read_constants(FP.frozen_funcs())
@@ -131,6 +138,7 @@ def test_frozen_constants_are_exactly_what_frozen_code_reads():
     assert {"N_POOLS", "UNK_ID"} <= set(read) and not {"CA_BUCKETS", "CA_BUCKETS_NOCROSS"} & set(read)
 
 
+@pytest.mark.integration
 def test_f0a_ignores_runtime_state_of_mutable_cells():
     """A warm process (CaTail already built → _CA_EAGER == [True]) must fingerprint like a fresh one."""
     import sts2rl.model as M
@@ -143,11 +151,13 @@ def test_f0a_ignores_runtime_state_of_mutable_cells():
         M._CA_EAGER[:] = old
 
 
+@pytest.mark.integration
 def test_prod_model_matches_design_b3_counts():
     rec = FP.net_record(dict(FP.model_grid())["prod"])
     assert (len(rec["params"]), len(rec["buffers"]), rec["n_state"]) == (296, 8, 297)
 
 
+@pytest.mark.integration
 @pytest.mark.skipif(not BASE_F0.exists(), reason="no baseline/f0.json")
 def test_f0c_configs_and_f0b_prod_init_match_baseline():
     import json
@@ -165,6 +175,7 @@ def test_f0c_configs_and_f0b_prod_init_match_baseline():
     assert "error" not in rec and rec["n_state"] > 0
 
 
+@pytest.mark.unit
 def test_f0b_grid_covers_every_bool_switch():
     from sts2rl.model import ModelConfig
     names = {n for n, _ in FP.model_grid()}
@@ -174,6 +185,7 @@ def test_f0b_grid_covers_every_bool_switch():
 
 # ---------------------------------------------------------------- F6 scripted env / fixture round trip
 
+@pytest.mark.integration
 def test_scripted_env_order_errors_and_deterministic_cut():
     from sts2env import EngineError
     stop = threading.Event()
@@ -187,6 +199,7 @@ def test_scripted_env_order_errors_and_deterministic_cut():
     assert env.sent[-2:] == [[0, {"op": "step", "action": 3}], [1, {"op": "step", "action": 4}]]
 
 
+@pytest.mark.integration
 def test_items_plain_round_trip():
     from sts2rl.features import Ragged
     r = Ragged(np.zeros((2, 24), np.int32), np.ones((3, 5), np.int32), np.ones((3, 16), np.float32), np.zeros((3, 2), np.float32),
@@ -199,11 +212,13 @@ def test_items_plain_round_trip():
     assert isinstance(back["ragged"], Ragged) and digest(back) == digest(item)
 
 
+@pytest.mark.unit
 def test_strip_excludes_only_volatile_keys():
     it = ("traj", 0, {"gid": "ab", "t_send": 1.0, "seconds": 2.0, "len": 3, "nested": {"gid": "x", "v": 1}})
     assert AR.strip(it) == ("traj", 0, {"len": 3, "nested": {"v": 1}})
 
 
+@pytest.mark.unit
 def test_freeze_normalize_is_deterministic():
     traj = [{"gid": "ff01", "t_send": 9.5, "len": 1}, {"gid": "aa02", "seconds": 3.0, "len": 2}, {"gid": "ff01", "t_send": 1.0, "len": 3},
             {"gid": None, "len": 4}]
@@ -212,6 +227,7 @@ def test_freeze_normalize_is_deterministic():
     assert out[0]["t_send"] == 0.0 and out[1]["seconds"] == 0.0 and traj[0]["gid"] == "ff01"    # input untouched
 
 
+@pytest.mark.e2e
 @pytest.mark.skipif(not (AR.stream_path().exists() and (BASELINE_DIR / "f6.json").exists()), reason="no cached actor stream fixture")
 def test_f6_replay_matches_baseline():
     base = read_json(BASELINE_DIR / "f6.json")
@@ -226,6 +242,7 @@ def test_f6_replay_matches_baseline():
 
 # ---------------------------------------------------------------- F1–F5 runner plumbing
 
+@pytest.mark.unit
 def test_variant_overrides_are_real_config_fields():
     from sts2rl.config import TrainConfig
     from sts2rl.model import ModelConfig
@@ -247,6 +264,7 @@ def test_variant_overrides_are_real_config_fields():
     assert f[0]["model"] == {"public_value_hl": False} and f[-1]["versions"] == RP.VERSIONS
 
 
+@pytest.mark.unit
 def test_variant_config_is_scaled_run10_v4a(tmp_path):
     from refactor_gate.common import run10_config
     live = run10_config()
@@ -260,6 +278,7 @@ def test_variant_config_is_scaled_run10_v4a(tmp_path):
     assert RP.normalize_config(dict(c["train"]))["combat_anchor_ckpt"] == "<run_dir>/teacher.pt"
 
 
+@pytest.mark.integration
 def test_child_argv_round_trips_through_from_args(tmp_path):
     from sts2rl.config import TrainConfig
     cfgd = RP.variant_config("V-E", "cpu,cpu", str(tmp_path / "run"))
@@ -281,6 +300,7 @@ def _ragged(n_steps, toks=(2, 3, 1), cands=(1, 2, 2)):
     return r
 
 
+@pytest.mark.unit
 def test_ragged_rows_matches_concat_of_single_rows():
     from sts2rl.features import Ragged
     r = _ragged(3)
@@ -290,6 +310,7 @@ def test_ragged_rows_matches_concat_of_single_rows():
     assert list(sub.tok_off) == [0, 2, 3] and list(sub.cand_off) == [0, 1, 3] and len(sub) == 2
 
 
+@pytest.mark.integration
 def test_v_e_augment_feeds_survival_label_and_phi():
     from sts2rl.train import survival_label
     run = {"ragged": _ragged(3), "len": 3, "mode": 1, "stuck": False, "win": False, "floor": 7, "final_act": 1, "act": 2, "bosses": []}
@@ -301,12 +322,14 @@ def test_v_e_augment_feeds_survival_label_and_phi():
     assert digest(RP.augment_surv_phi([run, combat])) == digest(out)          # no RNG
 
 
+@pytest.mark.unit
 def test_v_d_poison_puts_inf_in_a_copy():
     it = {"rewards": np.zeros(4, np.float32)}
     bad = RP.poisoned(it)
     assert np.isinf(bad["rewards"][0]) and it["rewards"][0] == 0
 
 
+@pytest.mark.integration
 def test_dry_resume_compare_blobs(tmp_path):
     t = torch.arange(4.0)
     orig = {"version": 5, "state": {"w": t}, "opt_sf": {"k": 1}, "muon": {"buf": {}}, "ema": {"w": t}, "sf_x": {"w": t}, "fh_sd": {},
@@ -320,12 +343,14 @@ def test_dry_resume_compare_blobs(tmp_path):
     assert not r["must_match_ok"] and r["must_match"]["ema"] is False
 
 
+@pytest.mark.unit
 def test_log_filter_drops_only_timing_fields():
     rec = {"time": 1.0, "sps": 9, "t_ppo": 0.1, "ppo_profile": {"fwd": 1}, "rank_lag": {"0": [1, 0, 0.3]},
            "prep_profile": {"pack": 0.1}, "ppg_seconds": 2.8, "loss_pi": 0.5, "version": 2, "health": {"grad_norm": 1.0}}
     assert RP._drop(rec) == {"loss_pi": 0.5, "version": 2, "health": {"grad_norm": 1.0}}
 
 
+@pytest.mark.integration
 def test_seed_hook_seeds_global_numpy_in_fresh_interpreters():
     env = {**os.environ, "PYTHONPATH": str(RP.SEED_HOOK), "REFACTOR_GATE_NP_SEED": "0"}
     code = "import numpy as np; print(np.random.random())"
@@ -334,6 +359,7 @@ def test_seed_hook_seeds_global_numpy_in_fresh_interpreters():
     assert outs == {f"{np.random.random()}\n"}
 
 
+@pytest.mark.integration
 def test_host_info_key_is_stable_and_f0b_host_mismatch_compares_structure_only():
     from refactor_gate.common import host_info
     h1, h2 = host_info(), host_info()

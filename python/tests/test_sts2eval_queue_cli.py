@@ -78,6 +78,7 @@ def baseline(tmp_path: Path, tasks: list[dict], chunk: int) -> dict[str, str]:
 
 # ---------------------------------------------------------------- 큐 기본
 
+@pytest.mark.integration
 def test_create_claim_done_and_resume_plan(tmp_path):
     tasks = tasks_of(10)
     q = WorkQueue.create(tmp_path, tasks, 3)
@@ -101,6 +102,7 @@ def test_create_claim_done_and_resume_plan(tmp_path):
         WorkQueue(tmp_path / "nowhere")
 
 
+@pytest.mark.integration
 def test_create_recovers_half_built_queue(tmp_path):
     tasks = tasks_of(9, arms=("greedy",))
     q = WorkQueue.create(tmp_path, tasks, 2)
@@ -117,6 +119,7 @@ def test_create_recovers_half_built_queue(tmp_path):
     assert got == tasks[2:]
 
 
+@pytest.mark.integration
 def test_reap_dead_owner_and_stale_lease(tmp_path):
     q = WorkQueue.create(tmp_path, tasks_of(4, arms=("greedy",)), 1)
     dead = subprocess.Popen([sys.executable, "-c", "pass"])
@@ -134,6 +137,7 @@ def test_reap_dead_owner_and_stale_lease(tmp_path):
     l_live.done()
 
 
+@pytest.mark.integration
 def test_heartbeat_renews_and_detects_loss(tmp_path):
     q = WorkQueue.create(tmp_path, tasks_of(2, arms=("greedy",)), 1)
     lease = q.claim(worker_token("w0"))
@@ -147,6 +151,7 @@ def test_heartbeat_renews_and_detects_loss(tmp_path):
     assert hb.lost.is_set()
 
 
+@pytest.mark.integration
 def test_add_child_chunk(tmp_path):
     q = WorkQueue.create(tmp_path, tasks_of(1, arms=("greedy",)), 1)
     name = q.add([{"arm": "greedy", "seed": "KID0", "asc": 10}])
@@ -154,6 +159,7 @@ def test_add_child_chunk(tmp_path):
     assert not list((q.dir / "pending").glob(".*"))                # 임시 파일이 남지 않는다
 
 
+@pytest.mark.integration
 def test_concurrent_claim_processes_never_share_a_chunk(tmp_path):
     n = 120
     WorkQueue.create(tmp_path, tasks_of(n, arms=("greedy",)), 1)
@@ -171,6 +177,7 @@ def test_concurrent_claim_processes_never_share_a_chunk(tmp_path):
 
 # ---------------------------------------------------------------- G2-c: 재개·탄력성
 
+@pytest.mark.integration
 def test_g2c_yield_then_resume_with_more_workers(tmp_path):
     tasks = tasks_of(40)
     base = baseline(tmp_path, tasks, 6)
@@ -196,6 +203,7 @@ def test_g2c_yield_then_resume_with_more_workers(tmp_path):
     assert {key_id(r["key"]): strip(r) for r in recs} == base       # 키 집합 동일, 결정적 기록 비트 동일
 
 
+@pytest.mark.integration
 def test_g2c_sigkill_torn_tail_reap_and_resume(tmp_path):
     tasks = tasks_of(30)
     base = baseline(tmp_path, tasks, 4)
@@ -239,6 +247,7 @@ def test_g2c_sigkill_torn_tail_reap_and_resume(tmp_path):
     assert {key_id(r["key"]): strip(r) for r in recs} == base
 
 
+@pytest.mark.integration
 def test_sync_done_prevents_duplicate_after_reclaim(tmp_path):
     tasks = tasks_of(4, arms=("greedy",))
     q = WorkQueue.create(tmp_path, tasks, 4)
@@ -256,6 +265,7 @@ def test_sync_done_prevents_duplicate_after_reclaim(tmp_path):
     assert dups == 0 and len(recs) == 4
 
 
+@pytest.mark.integration
 def test_work_loop_stops_claiming_on_stop_file(tmp_path):
     q = WorkQueue.create(tmp_path, tasks_of(4, arms=("greedy",)), 1)
     (tmp_path / "STOP").touch()
@@ -280,6 +290,7 @@ report    = ["card_stats_kor", "event_stats_kor"]
 """
 
 
+@pytest.mark.integration
 def test_spec_design_example_parses(tmp_path):
     p = tmp_path / "card_event_5k.toml"
     p.write_text(CARD_EVENT, encoding="utf-8")
@@ -293,6 +304,7 @@ def test_spec_design_example_parses(tmp_path):
     assert cli._spec_of(json.loads(json.dumps({"spec": s.as_dict()}))).fingerprint() == s.fingerprint()
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("raw, msg", [
     ({"name": "x", "backend": "csharp", "seeds": ["A"]}, "weights"),
     ({"name": "x", "backend": "csharp", "seeds": ["A"], "weights": "ema", "sedes": 1}, "모르는 명세 키"),
@@ -312,6 +324,7 @@ def test_spec_rejects(raw, msg):
         parse_spec(raw)
 
 
+@pytest.mark.integration
 def test_spec_bad_toml(tmp_path):
     p = tmp_path / "bad.toml"
     p.write_text("name = ", encoding="utf-8")
@@ -319,6 +332,7 @@ def test_spec_bad_toml(tmp_path):
         load_spec(p)
 
 
+@pytest.mark.unit
 def test_spec_tasks_seed_major_and_seed_formats():
     s = parse_spec({"name": "x", "backend": "csharp", "seeds": {"prefix": "W", "count": 3, "start": 9998}, "weights": "ema",
                     "arms": ["greedy", "merged"], "ascension": 10})
@@ -342,6 +356,7 @@ def _contract(tmp_path):
     return EvalContract.from_checkpoint(blob), blob, torch
 
 
+@pytest.mark.unit
 def test_spec_apply_limits_and_override_with_reason(tmp_path):
     from sts2eval.contract import Limits
     c0, _, _ = _contract(tmp_path)
@@ -376,6 +391,7 @@ def canary_set(arm="greedy", flip=(), floor_off=(), steps_off=()):
     return out
 
 
+@pytest.mark.unit
 def test_canary_strict_requires_all_24():
     ref = canary_set()
     assert cli.canary_verdict(canary_set(), ref, strict=True)["pass"]
@@ -386,6 +402,7 @@ def test_canary_strict_requires_all_24():
     assert cli.canary_verdict(canary_set(steps_off=(4,)), ref, strict=False)["match"] == 24
 
 
+@pytest.mark.unit
 def test_canary_loose_22_of_24_and_missing():
     ref = canary_set()
     assert cli.canary_verdict(canary_set(flip=(1,), floor_off=(5,)), ref, strict=False)["pass"]
@@ -395,12 +412,14 @@ def test_canary_loose_22_of_24_and_missing():
     assert not v["pass"] and v["mismatch"][-1]["diff"] == ["missing:cand"]
 
 
+@pytest.mark.unit
 def test_canary_flat_golden_ability_test_format():
     ref = [{"seed": s, "win": i % 3 == 0, "floor": 30 + i, "asc": 10} for i, s in enumerate(cli.CANARY_SEEDS)]
     assert cli.canary_verdict(canary_set(), ref, strict=True)["pass"]       # 기준에 스텝·궤적이 없으면 승패·층만
     assert not cli.canary_verdict(canary_set(flip=(0,)), ref, strict=True)["pass"]
 
 
+@pytest.mark.unit
 def test_search_arm_slack():
     assert cli.search_verdict(10, 6)["pass"] and not cli.search_verdict(10, 5)["pass"]
 
@@ -409,6 +428,7 @@ def recs_with(wins: int, n: int, arm="greedy") -> list[dict]:
     return [run_rec(f"T{i:04d}", i < wins, 10, arm=arm) for i in range(n)]
 
 
+@pytest.mark.unit
 def test_tripwire_1207_incident_trips_within_30_40_runs():
     # 12/07 사고: 기대 83%, 문턱 73%, 실제 43%
     assert not cli.tripwire(recs_with(12, 29), "greedy", 0.83)["tripped"]           # 30판 전에는 판정하지 않는다
@@ -421,6 +441,7 @@ def test_tripwire_1207_incident_trips_within_30_40_runs():
     assert cli.tripwire(recs_with(670, 1000), "greedy", 0.83)["tripped"]
 
 
+@pytest.mark.integration
 def test_resolve_expect_spec_then_sidecar(tmp_path):
     ck = tmp_path / "c.pt"
     s = parse_spec({"name": "x", "backend": "csharp", "seeds": ["A"], "weights": "ema"})
@@ -439,6 +460,7 @@ class _Contract:
         return {"attend": True, "dedup": "off", "xmem": False}
 
 
+@pytest.mark.integration
 def test_supervise_tripwire_aborts_with_exit_4(tmp_path):
     s = parse_spec({"name": "x", "backend": "csharp", "seeds": [f"T{i:04d}" for i in range(100)], "weights": "ema"})
     q = WorkQueue.create(tmp_path, s.tasks(), 8)
@@ -452,6 +474,7 @@ def test_supervise_tripwire_aborts_with_exit_4(tmp_path):
     assert (tmp_path / "STOP").exists()
 
 
+@pytest.mark.integration
 def test_supervise_finished_queue_writes_summary(tmp_path):
     s = parse_spec({"name": "x", "backend": "csharp", "seeds": ["T0000", "T0001"], "weights": "ema"})
     q = WorkQueue.create(tmp_path, s.tasks(), 8)
@@ -465,6 +488,7 @@ def test_supervise_finished_queue_writes_summary(tmp_path):
     assert sm["arms"]["greedy"]["n"] == 2 and sm["dups"] == 0
 
 
+@pytest.mark.integration
 def test_prepare_refuses_different_conditions(tmp_path):
     from sts2eval.sink import ResumeMismatch
     c0, _, _ = _contract(tmp_path)
@@ -486,10 +510,12 @@ class Probe:
     name = "probe"
 
 
+@pytest.mark.integration
 def test_resolve_hooks_module_class():
     assert isinstance(cli.resolve_hooks(["test_sts2eval_queue_cli:Probe"])[0], Probe)
 
 
+@pytest.mark.integration
 def test_resolve_builtin_hooks_from_2h_table():
     from sts2eval.hooks import HOOKS
     hooks = cli.resolve_hooks(["card_stats", "route"])
@@ -508,6 +534,7 @@ def write_run_dir(d: Path, arm: str, wins: list[bool], *, extra_arm: str | None 
                 sink.write(run_rec(f"P{i:04d}", not w, 20 + i, arm=extra_arm))
 
 
+@pytest.mark.integration
 def test_cli_status(tmp_path, capsys):
     tasks = tasks_of(6)
     baseline(tmp_path, tasks, 4)
@@ -522,6 +549,7 @@ def test_cli_status(tmp_path, capsys):
     assert json.loads(json.dumps(cli.status(tmp_path / "empty")))["queue"] is None
 
 
+@pytest.mark.integration
 def test_cli_diff(tmp_path, capsys):
     a, b = tmp_path / "a", tmp_path / "b"
     wa = [True] * 30 + [False] * 10
@@ -542,6 +570,7 @@ def test_cli_diff(tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["table"]["both"] == 0
 
 
+@pytest.mark.integration
 def test_cli_doctor(capsys):
     pytest.importorskip("torch")
     assert cli.main(["doctor"]) == 0
@@ -549,6 +578,7 @@ def test_cli_doctor(capsys):
     assert "sts2env doctor" in txt and "sts2eval.pod" in txt and "cgroup" in txt
 
 
+@pytest.mark.integration
 def test_cli_dry_run_with_synthetic_checkpoint(tmp_path, capsys):
     c0, blob, torch = _contract(tmp_path)
     from sts2rl.model import ModelConfig, PolicyValueNet
@@ -572,6 +602,7 @@ def _dummy(tmp_path: Path, tag: str, *, session: bool) -> subprocess.Popen:
     return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", tag], start_new_session=session)
 
 
+@pytest.mark.integration
 def test_cli_stop_terminates_verified_session_only(tmp_path, capsys):
     out = tmp_path / "o"
     (out / "workers").mkdir(parents=True)
@@ -600,6 +631,7 @@ def test_cli_stop_terminates_verified_session_only(tmp_path, capsys):
                 p.wait()
 
 
+@pytest.mark.integration
 def test_cli_stop_reads_pod_pid_files_and_refuses_reused_pid(tmp_path, capsys):
     """CLI가 쓰는 PID 파일은 pod 형식(PID + 시작 시각). 시작 시각이 다르면(PID 재사용) 신호를 보내지 않는다."""
     from sts2eval import pod
@@ -623,6 +655,7 @@ def test_cli_stop_reads_pod_pid_files_and_refuses_reused_pid(tmp_path, capsys):
             w.wait()
 
 
+@pytest.mark.integration
 def test_cli_yield_terms_k_workers(tmp_path, capsys):
     out = tmp_path / "o"
     (out / "workers").mkdir(parents=True)
@@ -643,6 +676,7 @@ def test_cli_yield_terms_k_workers(tmp_path, capsys):
 
 # ---------------------------------------------------------------- Wave 2 접합(통합 브랜치)
 
+@pytest.mark.integration
 def test_package_import_is_lazy_and_cli_pins_threads_before_numpy():
     """`import sts2eval`은 torch·numpy를 불러오지 않는다(2E 보고 이슈 #2). `python -m sts2eval`은 그 전에 스레드를 1로 고정한다."""
     env = {k: v for k, v in os.environ.items() if k not in cli.THREAD_ENV + ("RAYON_NUM_THREADS",)}
@@ -658,6 +692,7 @@ def test_package_import_is_lazy_and_cli_pins_threads_before_numpy():
     assert out.strip().splitlines()[-1] == "['1', '1', '1', '1']"
 
 
+@pytest.mark.integration
 def test_package_exports_wave2_symbols():
     import sts2eval
     for name in ("PodGuard", "ResourcePlan", "JobBoard", "WorkQueue", "ExperimentSpec", "RustEvalDriver", "HOOKS", "AGGREGATORS",
@@ -667,6 +702,7 @@ def test_package_exports_wave2_symbols():
         sts2eval.no_such_symbol
 
 
+@pytest.mark.unit
 def test_spec_rust_table():
     base = {"name": "x", "backend": "rust-eval", "seeds": ["A"], "weights": "ema", "arms": ["greedy", "ad"]}
     s = parse_spec({**base, "rust": {"arm_args": {"ad": ["--mode", "mcts", "--ad", "on"]}, "model": "m.onnx"}})
@@ -684,6 +720,7 @@ def test_spec_rust_table():
     assert "rust" not in cs.as_dict() and cli._spec_of({"spec": cs.as_dict()}) == cs
 
 
+@pytest.mark.integration
 def test_rust_eval_unit_runs_chunks_through_driver(tmp_path, monkeypatch):
     """backend = "rust-eval": 청크의 arm별 미기록 시드만 run_eval 한 번에 넘기고, 결과를 샤드에 중복 없이 쓴다."""
     from sts2eval import driver_rust
@@ -742,6 +779,7 @@ Path(a[a.index('--out') + 1]).write_text(''.join(json.dumps(dict(seed=s, win=int
     assert manifest["identity"]["engine"]["backend"] == "rust-eval" and manifest["identity"]["rust"]["arm_args"]["ad"] == ["--mode", "mcts"]
 
 
+@pytest.mark.integration
 def test_cli_lint_md(tmp_path, capsys):
     good, bad = tmp_path / "good.md", tmp_path / "bad.md"
     good.write_text("# 제목\n\n- **풀**의 승률 40.9%\n", encoding="utf-8")
@@ -752,6 +790,7 @@ def test_cli_lint_md(tmp_path, capsys):
     assert "bad.md:" in txt and "latex" in txt and "good.md:" not in txt
 
 
+@pytest.mark.integration
 def test_cli_report_from_run_dir(tmp_path, capsys):
     from sts2eval.report import KorNames
     try:
@@ -773,6 +812,7 @@ def test_cli_report_from_run_dir(tmp_path, capsys):
     assert cli.main(["report", str(d), "--agg", "nope"]) == cli.EXIT_USAGE
 
 
+@pytest.mark.integration
 def test_cli_serve_dispatches_after_pinning(monkeypatch):
     import sts2eval.policy_batch as pb
     seen = {}
@@ -782,6 +822,7 @@ def test_cli_serve_dispatches_after_pinning(monkeypatch):
     assert seen == {"argv": ["--ckpt", "x.pt", "--socket", "/tmp/s.sock"], "omp": "1", "nice": (10,)}
 
 
+@pytest.mark.unit
 def test_pressure_gate_blocks_claims_and_rate_limits():
     t = [0.0]
     calls = []
@@ -796,6 +837,7 @@ def test_pressure_gate_blocks_claims_and_rate_limits():
     assert gate() == [] and calls == [0.0, 31.0]
 
 
+@pytest.mark.integration
 def test_work_loop_does_not_claim_under_pressure(tmp_path):
     q = WorkQueue.create(tmp_path, tasks_of(2, arms=("greedy",)), 2)
     stop = threading.Event()

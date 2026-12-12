@@ -37,6 +37,7 @@ def bits(a: np.ndarray) -> bytes:
 EDGE = [0.0, -0.0, np.nan, -np.nan, np.inf, -np.inf, 1e-30, -1e-30, 1e-45, 1e4, 1e5, -1e5, 0.5, -0.5, 3, -3, 9999.5, 10000.5, 2.0 ** 31, -2.0 ** 40]
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("density", [0.0, 0.05, 0.13, 0.49, 0.6, 1.0])
 def test_squash_sparse_bit_exact(dtype, density):
@@ -51,6 +52,7 @@ def test_squash_sparse_bit_exact(dtype, density):
     assert got is not x and not np.shares_memory(got, x)
 
 
+@pytest.mark.unit
 def test_squash_small_noncontiguous_and_int_inputs_unchanged():
     rng = np.random.default_rng(0)
     for x in (rng.normal(size=(5, 4)).astype(np.float32),                        # 小数组
@@ -61,6 +63,7 @@ def test_squash_small_noncontiguous_and_int_inputs_unchanged():
         assert got.dtype == ref.dtype and bits(got) == bits(ref)
 
 
+@pytest.mark.unit
 def test_token_role_lut_matches_slow_path():
     k, z = np.meshgrid(np.arange(F._ROLE_KINDS), np.arange(F._ROLE_ZONES), indexing="ij")
     k, z = k.reshape(-1).astype(np.int32), z.reshape(-1).astype(np.int32)
@@ -86,6 +89,7 @@ def _same_partition(a: np.ndarray, b: np.ndarray) -> bool:
     return len(pa) == len(np.unique(a)) == len(np.unique(b))
 
 
+@pytest.mark.unit
 def test_row_ids_hash_path_same_partition_as_sorting(monkeypatch):
     rng = np.random.default_rng(1)
     n = 3000
@@ -122,6 +126,7 @@ def dup_frames(seed: int, n: int) -> Ragged:
     return Ragged.concat(parts)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("seed,n", [(0, 6), (1, 64), (2, 200), (3, 700)])
 def test_dedup_classes_and_collate_same_with_and_without_hashing(monkeypatch, seed, n):
     """动作去重的等价类、整批组出的每个数组：散列分组与按字节串排序逐位相同；等价类与逐帧的 equivalence_classes 相同。"""
@@ -150,6 +155,7 @@ def test_dedup_classes_and_collate_same_with_and_without_hashing(monkeypatch, se
             assert v == w, k
 
 
+@pytest.mark.unit
 def test_collate_squash_fields_match_reference_formula():
     """collate_ragged 里的记录特征、候选特征（去重后留下的行）就是原式 squash 的 float32 结果，且不与输入共用内存。"""
     r = frames(5, 300)
@@ -159,6 +165,7 @@ def test_collate_squash_fields_match_reference_formula():
     assert not np.shares_memory(bt.tok_feats, r.tok_feats) and not np.shares_memory(bt.cand_feats, r.cand_feats)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("n,xmem,dedup", [(5, True, "all"), (300, True, "all"), (300, False, "off")])
 def test_pack_host_unpack_matches_batch_to(n, xmem, dedup):
     r = frames(n, n)

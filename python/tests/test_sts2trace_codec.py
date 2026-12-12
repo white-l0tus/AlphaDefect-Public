@@ -44,6 +44,7 @@ def full_core() -> st.RunCore:
 
 # ------------------------------------------------------------------ 와이어·레코드 ----
 
+@pytest.mark.unit
 def test_varint_and_zigzag():
     for n in (0, 1, 127, 128, 300, 2**32 - 1, 2**64 - 1):
         assert wire.get_varint(wire.varint(n), 0) == (n, len(wire.varint(n)))
@@ -57,6 +58,7 @@ def test_varint_and_zigzag():
         wire.varint(-1)
 
 
+@pytest.mark.unit
 def test_runcore_roundtrip_every_field():
     s = Strings()
     core = full_core()
@@ -66,6 +68,7 @@ def test_runcore_roundtrip_every_field():
     assert schema.encode_core(back, s.intern) == buf
 
 
+@pytest.mark.unit
 def test_optional_zero_is_distinct_from_absent():
     s = Strings()
     zero = schema.decode_core(schema.encode_core(st.RunCore(hp_end=0, potions_end=0, tape_hash=0), s.intern), s)
@@ -74,6 +77,7 @@ def test_optional_zero_is_distinct_from_absent():
     assert (none.hp_end, none.potions_end, none.tape_hash) == (None, None, None)
 
 
+@pytest.mark.unit
 def test_absent_kind_is_combat():
     s = Strings()
     buf = schema.encode_core(st.RunCore(kind=st.Kind.COMBAT), s.intern)
@@ -81,6 +85,7 @@ def test_absent_kind_is_combat():
     assert schema.decode_core(b"", s).kind == st.Kind.COMBAT
 
 
+@pytest.mark.unit
 def test_unknown_fields_are_skipped_and_kept():
     s = Strings()
     extra = bytearray()
@@ -94,6 +99,7 @@ def test_unknown_fields_are_skipped_and_kept():
     assert schema.encode_core(core, s.intern) == buf
 
 
+@pytest.mark.unit
 def test_unpacked_repeated_is_accepted():
     out = bytearray()
     for v in (5, 3, 0):                     # map_step 델타를 unpacked로
@@ -101,6 +107,7 @@ def test_unpacked_repeated_is_accepted():
     assert schema.decode_core(bytes(out), {}).map_step == [5, 8, 8]
 
 
+@pytest.mark.unit
 def test_parallel_array_lengths_are_checked():
     s = Strings()
     for bad in (st.RunCore(enc_floor=[1, 2], enc_act=[0]), st.RunCore(map_step=[1, 2], map_hp=[1]),
@@ -109,6 +116,7 @@ def test_parallel_array_lengths_are_checked():
             schema.encode_core(bad, s.intern)
 
 
+@pytest.mark.unit
 def test_acts_and_ctl_roundtrip():
     s = Strings()
     actions = [0, 1, 127, 128, 300, 0]
@@ -124,6 +132,7 @@ def test_acts_and_ctl_roundtrip():
         schema.encode_acts([0, 0], (st.Ctl.branch(2, 1), st.Ctl.branch(1, 1)), s.intern)
 
 
+@pytest.mark.unit
 def test_tape_hash_matches_sink_and_ignores_dictionary():
     actions = [0, 3, 1, 200]
     assert schema.u64_hex(st.tape_hash(actions)) == sink.trace_hash(actions)
@@ -137,6 +146,7 @@ def test_tape_hash_matches_sink_and_ignores_dictionary():
         assert st.tape_hash(actions, back) == st.tape_hash(actions, ctl)
 
 
+@pytest.mark.unit
 def test_fingerprints_split_replay_and_observation():
     engine = {"engine_commit": "e", "adapter_source_sha256": "a"}
     iface = {"kind": "ad_host/2", "character": "FOOL", "ascension": 10, "loop_cut": True, "stall_turns": 20}
@@ -146,6 +156,7 @@ def test_fingerprints_split_replay_and_observation():
     assert st.compute_obs_fp({"obs_format": 27, "route_summary": True}) != st.compute_obs_fp({"obs_format": 27})
 
 
+@pytest.mark.unit
 def test_crc32c_known_values_and_vectorized_path():
     assert crc32c.crc32c(b"123456789") == 0xE3069283
     assert crc32c.crc32c(b"") == 0
@@ -182,6 +193,7 @@ def read_tapes(path) -> list[int]:
         return [schema.decode_core(core, r.strings).tape_hash for _, _, core, _, _ in r.records()]
 
 
+@pytest.mark.integration
 def test_segment_roundtrip_and_is_a_zstd_stream(tmp_path):
     p = tmp_path / "a.s2t"
     hashes = make_segment(p)
@@ -195,6 +207,7 @@ def test_segment_roundtrip_and_is_a_zstd_stream(tmp_path):
         subprocess.run(["zstd", "-tq", str(p)], check=True)
 
 
+@pytest.mark.integration
 def test_side_and_blob_blocks(tmp_path):
     p = tmp_path / "a.s2t"
     with codec.SegmentWriter(p, dataset_fp=1) as w:
@@ -207,6 +220,7 @@ def test_side_and_blob_blocks(tmp_path):
         assert [b.head.kind for b in r.blocks].count(codec.BLOB) == 1
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("seal", [True, False])
 def test_truncation_at_every_byte_keeps_complete_blocks(tmp_path, seal):
     p, cut = tmp_path / "a.s2t", tmp_path / "cut.s2t"
@@ -223,6 +237,7 @@ def test_truncation_at_every_byte_keeps_complete_blocks(tmp_path, seal):
         assert read_tapes(cut) == want, n
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("seal", [True, False])
 def test_every_single_byte_mutation_is_detected(tmp_path, seal):
     p, bad = tmp_path / "a.s2t", tmp_path / "bad.s2t"
@@ -244,6 +259,7 @@ def test_every_single_byte_mutation_is_detected(tmp_path, seal):
         assert got == everything[:len(got)], n              # 살린 것은 온전한 앞부분이다
 
 
+@pytest.mark.integration
 def test_random_multi_byte_damage_never_returns_wrong_records(tmp_path):
     p, bad = tmp_path / "a.s2t", tmp_path / "bad.s2t"
     hashes = make_segment(p)
@@ -264,6 +280,7 @@ def test_random_multi_byte_damage_never_returns_wrong_records(tmp_path):
         assert got == everything[:len(got)]
 
 
+@pytest.mark.integration
 def test_middle_block_damage_is_an_error_not_a_truncation(tmp_path):
     p = tmp_path / "a.s2t"
     make_segment(p, seal=False)
@@ -287,6 +304,7 @@ def add_run(w, i: int, **kw):
                  core=st.RunCore(result=st.Result.LOSS, floor=i), **kw)
 
 
+@pytest.mark.integration
 def test_writer_resume_reruns_only_the_lost_tail(tmp_path):
     w = st.Writer(tmp_path, purpose="eval", block_runs=4, flush_s=1e9)
     for i in range(10):
@@ -310,6 +328,7 @@ def test_writer_resume_reruns_only_the_lost_tail(tmp_path):
     assert report == {"segments": 2, "runs": 10, "truncated_tails": [], "unsealed": []}
 
 
+@pytest.mark.integration
 def test_writer_refuses_other_identity(tmp_path):
     with st.Writer(tmp_path, purpose="eval", producers=[{"arm": "g"}]) as w:
         add_run(w, 0)
@@ -317,6 +336,7 @@ def test_writer_refuses_other_identity(tmp_path):
         st.Writer(tmp_path, purpose="eval", producers=[{"arm": "other"}])
 
 
+@pytest.mark.integration
 def test_writer_rotates_segments_and_random_access(tmp_path):
     with st.Writer(tmp_path, purpose="eval", block_runs=2, seal_runs=4, flush_s=1e9) as w:
         for i in range(11):
@@ -333,6 +353,7 @@ def test_writer_rotates_segments_and_random_access(tmp_path):
     assert alone.fingerprint == ds.fingerprint and next(iter(alone)).arm == "g"
 
 
+@pytest.mark.integration
 def test_writer_time_flush_and_blob_origin(tmp_path):
     with st.Writer(tmp_path, purpose="eval", flush_s=0.0) as w:
         w.add(key={"arm": "g", "seed": "COMBAT", "asc": 10, "character": "FOOL", "kind": "combat"}, actions=[0],
@@ -344,6 +365,7 @@ def test_writer_time_flush_and_blob_origin(tmp_path):
     assert rec.core.kind == st.Kind.COMBAT
 
 
+@pytest.mark.integration
 def test_producer_registered_after_first_block_is_named(tmp_path):
     with st.Writer(tmp_path, purpose="eval", block_runs=1) as w:
         for arm in ("a", "b", "c"):
@@ -351,6 +373,7 @@ def test_producer_registered_after_first_block_is_named(tmp_path):
     assert [r.arm for r in st.open(tmp_path)] == ["a", "b", "c"]
 
 
+@pytest.mark.integration
 def test_block_without_acts_frame_is_accepted(tmp_path):
     p = tmp_path / "a.s2t"
     with codec.SegmentWriter(p, dataset_fp=1) as w:
@@ -364,6 +387,7 @@ def test_block_without_acts_frame_is_accepted(tmp_path):
     assert rec.actions is None and ds.at(rec.locator).actions is None
 
 
+@pytest.mark.integration
 def test_origin_set_on_core_is_kept(tmp_path):
     origin = st.Origin.prefix([1, 2])
     with st.Writer(tmp_path, purpose="eval") as w:
@@ -371,6 +395,7 @@ def test_origin_set_on_core_is_kept(tmp_path):
     assert next(iter(st.open(tmp_path))).core.origin == origin
 
 
+@pytest.mark.integration
 def test_writer_links_parent_key(tmp_path):
     key = {"arm": "g", "seed": "HC1", "asc": 10, "character": "FOOL", "parent": None, "tag": None, "kind": "run"}
     with st.Writer(tmp_path, purpose="eval") as w:

@@ -37,6 +37,7 @@ from test_cand_attn import varied_frame  # noqa: E402
 
 # ---------------------------------------------------------------- 설정 검증
 
+@pytest.mark.unit
 @pytest.mark.parametrize("keep", [0.5, 0.25, 1 / 3, 0.125, 1 / 7, 1 / 16])
 def test_validation_accepts_inverse_integers(keep):
     cfg = TrainConfig()
@@ -45,6 +46,7 @@ def test_validation_accepts_inverse_integers(keep):
     assert CK.keep_k(keep) == round(1 / keep) >= 2
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("keep", [0.3, 0.0, -0.5, 1.5, 0.75, 0.6, 2.0, 0.9999, 0.3333, float("nan"), float("inf")])
 def test_validation_rejects_non_inverse_integers(keep):
     cfg = TrainConfig()
@@ -53,6 +55,7 @@ def test_validation_rejects_non_inverse_integers(keep):
         cfg.check_confident()
 
 
+@pytest.mark.unit
 def test_validation_defaults_and_other_fields():
     cfg = TrainConfig()
     assert (cfg.confident_keep, cfg.confident_tau, cfg.confident_mode) == (1.0, 0.98, "ipw_all")
@@ -74,6 +77,7 @@ def test_validation_defaults_and_other_fields():
         off.check_confident()                   # 꺼져 있으면 기존 설정과의 조합에 영향 없음
 
 
+@pytest.mark.integration
 def test_from_args_and_check_entry_validate_at_startup(capsys):
     cfg = TrainConfig.from_args(["--confident-keep", "0.5", "--confident-tau", "0.98", "--confident-mode", "ipw_all"])
     assert (cfg.confident_keep, cfg.confident_tau, cfg.confident_mode) == (0.5, 0.98, "ipw_all") and "confident_keep" in cfg.to_dict()
@@ -88,6 +92,7 @@ def test_from_args_and_check_entry_validate_at_startup(capsys):
         T.check_entry(bad)                      # 코드에서 직접 만든 cfg도 train.main 시작 시 한 번 더 검증
 
 
+@pytest.mark.integration
 def test_actor_records_pmax_when_enabled():
     from sts2rl import actor as A
     assert CK.wants_pmax(TrainConfig()) is False
@@ -123,6 +128,7 @@ def _rng_sig():
     return s[1].copy(), s[2]
 
 
+@pytest.mark.integration
 def test_off_is_bit_identical_and_adds_nothing():
     np.random.seed(99)
     base = _prep(make_cfg(), n_batches=2)
@@ -139,6 +145,7 @@ def test_off_is_bit_identical_and_adds_nothing():
                 same(getattr(a, k), getattr(b, k), k)
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("sampling", ["bernoulli", "systematic"])
 def test_eligibility_never_drops_protected_rows(sampling):
     kw = dict(confident_keep=0.5, confident_tau=0.98, confident_sampling=sampling)
@@ -199,6 +206,7 @@ def test_eligibility_never_drops_protected_rows(sampling):
     assert not np.array_equal(other.use, ckb[0].use)
 
 
+@pytest.mark.unit
 def test_eligibility_helper_edge_cases():
     pmax = np.array([1.0, 0.98, 0.9799, np.nan, 1.0, 1.0, 1.0, 1.0, 0.0], np.float32)
     z = np.zeros(len(pmax), bool)
@@ -217,6 +225,7 @@ class _Offset:
     def integers(self, k): return self.o
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("k", [2, 3, 4])
 def test_systematic_each_row_included_exactly_once_over_offsets(k):
     rng = np.random.default_rng(0)
@@ -236,6 +245,7 @@ def test_systematic_each_row_included_exactly_once_over_offsets(k):
     assert set(sizes) <= {n_e // k, -(-n_e // k)} and sum(sizes) == n_e
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("sampling", ["bernoulli", "systematic"])
 def test_monte_carlo_unbiased_sums_and_self_normalized_means(sampling):
     """T5(식 수준): 고정 배치에서 드롭 난수 4,000회, Σipw·x 와 Σipw·x / Σipw 의 평균이 전체 합·평균과 1% 이내."""
@@ -263,6 +273,7 @@ def test_monte_carlo_unbiased_sums_and_self_normalized_means(sampling):
     assert abs(inc[elig].mean() / draws - keep) < 0.01 and np.abs(inc[elig] / draws - keep).max() < 0.06
 
 
+@pytest.mark.unit
 def test_scaled_minibatch_keeps_step_count_and_alignment():
     rng = np.random.default_rng(0)
     cases = [(4096, 524288, 400000, 4), (4096, 524288, 347000, 3), (6144, 524288, 262144, 4), (2048, 100000, 61234, 1), (4096, 524288, 524288, 4)]
@@ -373,6 +384,7 @@ _REAL_STEP = T.guarded_step
 SCALARS = ("loss_pi", "loss_v", "entropy", "approx_kl", "loss_hl", "loss_v_scalar", "aux_win_loss", "aux_hp_loss", "fh_loss", "co_hp_loss")
 
 
+@pytest.mark.integration
 def test_real_main_ck_with_no_eligible_rows_matches_control(tmp_path, monkeypatch):
     """confident_keep 켬이지만 적격 행이 하나도 없으면(ω = 1 전부) 가중 손실 경로가 대조군과 같은 손실·그래디언트·가중치를 낸다(비가중 식 ↔ 가중 식 동치)."""
     ctl_log, ctl_blob, ctl_g = _run_main(tmp_path, monkeypatch, _main_config(), pmax_mode="none_eligible", name="ctl")
@@ -393,6 +405,7 @@ def test_real_main_ck_with_no_eligible_rows_matches_control(tmp_path, monkeypatc
     assert set(ctl_blob) == set(on_blob)
 
 
+@pytest.mark.integration
 def test_real_main_off_is_bit_identical_to_explicit_defaults(tmp_path, monkeypatch):
     a_log, a_blob, a_g = _run_main(tmp_path, monkeypatch, _main_config(), name="a")
     b_log, b_blob, b_g = _run_main(tmp_path, monkeypatch, _main_config(confident_keep=1.0, confident_tau=0.5, confident_mode="ipw_all"), name="b")
@@ -405,6 +418,8 @@ def test_real_main_off_is_bit_identical_to_explicit_defaults(tmp_path, monkeypat
         assert a_log[k] == b_log[k], k
 
 
+@pytest.mark.integration
+@pytest.mark.experimental
 def test_real_main_unbiased_loss_and_gradient_monte_carlo(tmp_path, monkeypatch):
     """T5(실제 학습기): 같은 가중치·같은 배치에서 드롭 난수만 바꾼 K 암 학습기 출력의 평균이 대조군(confident_keep = 1.0)의 손실·그래디언트와 같다.
     ipw 를 빼먹거나 정규화가 틀리면 상태 간 비중이 바뀌어 크게 어긋나는 규모(아래 허용오차)다."""
@@ -438,6 +453,7 @@ def test_real_main_unbiased_loss_and_gradient_monte_carlo(tmp_path, monkeypatch)
     assert cos > 0.97
 
 
+@pytest.mark.integration
 def test_real_main_ck_step_count_minibatch_kl_and_stats(tmp_path, monkeypatch):
     """K 암: 에폭당 미니배치 수가 대조군과 같고(미니배치가 κ배로 줄어듦), KL 이 가중되어 약 전체 배치 KL 이며, 로그에 ck_* 가 찍힌다."""
     n = 192
@@ -457,6 +473,7 @@ def test_real_main_ck_step_count_minibatch_kl_and_stats(tmp_path, monkeypatch):
     assert math.isfinite(ck_log["loss_v_pub_ipw"]) and "kl_mb_max" in ck_log
 
 
+@pytest.mark.e2e
 def test_resume_control_checkpoint_with_ck_on_is_lossless(tmp_path, monkeypatch):
     """T10: 대조군이 저장한 체크포인트를 K 암 설정으로 그대로 재개한다: 누락·잉여 키 0(새 파라미터·옵티마이저 상태 없음), nan_skipped 0, 버전·total_steps 이어짐."""
     log1, blob1, _ = _run_main(tmp_path, monkeypatch, _main_config(), name="r")
@@ -472,6 +489,7 @@ def test_resume_control_checkpoint_with_ck_on_is_lossless(tmp_path, monkeypatch)
             assert type(blob1[k]) is type(blob2[k]), k
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("ws", [2, 3])
 def test_ddp_parity_with_ipw(tmp_path, monkeypatch, ws):
     """T7: K 암을 켠 DDP(2·3랭크)가 단일 프로세스와 같은 손실·로그·가중치를 낸다(Σipw 전역 집계 counts.vw, 가중 KL, 호스트 집계 열)."""
@@ -492,6 +510,7 @@ def test_ddp_parity_with_ipw(tmp_path, monkeypatch, ws):
         torch.testing.assert_close(blobs[0]["state"][key], blobs[1]["state"][key], rtol=0, atol=5e-5, msg=key)
 
 
+@pytest.mark.unit
 def test_host_count_columns_and_batch_counts_vw():
     """호스트 집계 열(ipw 정수값)이 None 이 아니고, vw 가 미니배치 전역 Σppo_vw 이며 ppo_vw 가 없으면 행 수와 같다."""
     items = _items(seed=4, n_groups=10, n_combat=20)
@@ -507,6 +526,7 @@ def test_host_count_columns_and_batch_counts_vw():
     assert ddp.host_batch_counts(cols0, ctl.use[:50])[6] == 50
 
 
+@pytest.mark.unit
 def test_stats_fuse_signature_stable_and_ipw_branch():
     """pub_stats_step: w=None 이면 기존과 같은 길이·값, w 가 있으면 끝에 (Σw·e², Σw) 두 칸(그래프 분기는 인자 유무로만 갈림)."""
     from sts2rl.stats_fuse import pub_stats_step
@@ -522,6 +542,7 @@ def test_stats_fuse_signature_stable_and_ipw_branch():
     assert torch.all(pub_stats_step(pub, R, v, torch.ones(()), None, None, w) == 0)
 
 
+@pytest.mark.integration
 def test_stats_fuse_compiled_no_recompile_storm_with_variable_minibatch_sizes():
     """T6(CPU 대용): dynamic=True 로 컴파일된 pub_stats_step 이 미니배치 크기가 달라져도(κ 로 줄인 크기·에폭 끝의 짧은 배치) 재컴파일하지 않는다.
     w 인자가 있는 호출은 첫 호출에서 그래프 하나가 더 생길 뿐(프로세스 시작 시 한 번, ppo_it 선례)이고 이후 크기가 바뀌어도 늘지 않는다."""
@@ -577,6 +598,7 @@ def _vw_worker(rank, path, ws):
         dist.destroy_process_group()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("ws", [2, 3])
 def test_batch_counts_vw_host_and_device_agree(tmp_path, ws):
     """T7/T8: ipw 가 있는 미니배치의 전역 Σppo_vw 를 호스트 집계 열과 all_reduce 가 같은 값(비트 동일)으로 낸다."""

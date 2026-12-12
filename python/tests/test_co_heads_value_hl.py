@@ -13,11 +13,14 @@ import json
 import signal
 
 import numpy as np
+import pytest
 from test_async_prep import ListSource, _common, _log_lines
 from test_cand_attn import varied_frame
 
 from sts2rl import train
 from sts2rl.features import Ragged
+
+pytestmark = pytest.mark.integration
 
 ROWS, MINIBATCH, EPOCHS = 32, 8, 2
 

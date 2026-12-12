@@ -197,6 +197,7 @@ def merge(request, monkeypatch):
     return request.param
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("name", list(CONFIGS))
 def test_parity_20_steps(name, device, merge):
@@ -214,6 +215,7 @@ def test_parity_20_steps(name, device, merge):
     assert max_diff(list(nb.ps), list(Net(device, 0).ps)) > 1e-4
 
 
+@pytest.mark.unit
 def test_mixed_bc2_scalarlist(merge):
     """同一桶里 bc2 有等于 1.0 的（接过来的）也有不等的（新建的）：走 _foreach_div 的标量表分支。"""
     cfg = dict(CONFIGS["warm_wd_r"])
@@ -224,6 +226,7 @@ def test_mixed_bc2_scalarlist(merge):
     run_pair(cfg, "cpu", steps=3, a=(na, oa), b=(nb, ob))
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("device", DEVICES)
 def test_state_dict_roundtrip_cross_load(device, merge):
     """前 10 步后存检查点（torch.save 往返），新旧两类互相载入接着走 10 步，与一直不断的旧实现对得上；格式逐项相同。"""
@@ -250,6 +253,7 @@ def test_state_dict_roundtrip_cross_load(device, merge):
     compare(na, oa, nd, od, exact=device == "cpu")
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("device", DEVICES)
 def test_eval_exports(device):
     """平均点导出 x_of / x_state、adam_state_dict 两边相同（含没有状态、没走过免调度步的参数照原值）。"""
@@ -268,6 +272,7 @@ def test_eval_exports(device):
             assert max_diff([aa["state"][i][k]], [ab["state"][i][k]]) <= (0.0 if device == "cpu" else TOL)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("device", DEVICES)
 def test_from_adam_and_resume(device, merge):
     """from_adam（exclude 掉一部分参数、二阶矩接 Adam 的）走 20 步；再用 sf_state 续接（train.py 的续训路径）接着走。"""
@@ -295,6 +300,7 @@ def test_from_adam_and_resume(device, merge):
     run_pair(cfg, device, steps=10, seed=3, a=(na, oa), b=res[2], start=20)       # 续接的与一直没断的也相同
 
 
+@pytest.mark.unit
 def test_skip_step_bad_keeps_everything():
     """train.skip_step 对免调度 Adam 仍是同步判断：bad=1 时参数、z、二阶矩、n、sf_steps、k、weight_sum、lr_max 都不动。"""
     cfg = CONFIGS["warm_wd_r"]
@@ -315,6 +321,7 @@ def test_skip_step_bad_keeps_everything():
     assert not all(torch.equal(a, b.detach()) for a, b in zip(before_p, nb.ps))
 
 
+@pytest.mark.unit
 def test_no_grad_step_only_advances_k():
     """一组里全没有梯度：不建状态、参数不动，只有 k 与平均权重前进（与原来相同）。"""
     cfg = CONFIGS["base"]
@@ -326,6 +333,7 @@ def test_no_grad_step_only_advances_k():
     assert not ob.state and [g["k"] for g in ob.param_groups] == [1, 1, 1]
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("device", DEVICES)
 def test_merge_groups_call_count(device, monkeypatch):
     """合并时只把这一步标量完全相同的组并进同一次调用：三组同 lr 同 k → 每种精度一次；某组 k 不同（预热中 lr 不同）→ 单独一次。"""

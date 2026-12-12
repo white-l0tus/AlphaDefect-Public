@@ -20,6 +20,7 @@ DK = DecisionKind
 
 # ================================================================ 1. 층위 판별
 
+@pytest.mark.unit
 @pytest.mark.parametrize("room,act,ordinal,want", [
     ("Elite", 0, 0, "A1E"), ("Elite", 1, 0, "A2E"), ("Elite", 2, 0, "A3E"),
     ("Boss", 0, 0, "A1B"), ("Boss", 1, 0, "A2B"),
@@ -32,6 +33,7 @@ def test_stratum_of(room, act, ordinal, want):
     assert et.stratum_of(room, act, ordinal) == want
 
 
+@pytest.mark.unit
 def test_strata_table_matches_design():
     assert et.STRATA == ("A1E", "A1B", "A2E", "A2B", "A3E", "A3B1", "A3B2")
     probs = {k: et.STRATUM_CFG[k].sample_prob for k in et.STRATA}
@@ -52,6 +54,7 @@ def test_strata_table_matches_design():
 
 # ================================================================ 2. 전투 필터·표집
 
+@pytest.mark.unit
 def test_fight_filter_boss_always():
     for s in ("A1B", "A2B", "A3B1", "A3B2"):
         assert et.should_trigger_fight(s, p_die_here=0.0, hp=80, max_hp=80, door_pcal=0.3)
@@ -59,6 +62,7 @@ def test_fight_filter_boss_always():
     assert et.should_trigger_fight("A3B2", p_die_here=0.5, hp=1, max_hp=80, door_pcal=0.9399)
 
 
+@pytest.mark.unit
 def test_fight_filter_elite_boundaries():
     kw = dict(hp=80, max_hp=80, door_pcal=0.3)
     assert et.should_trigger_fight("A1E", p_die_here=0.04, **kw)             # 경계 포함
@@ -73,6 +77,7 @@ def test_fight_filter_elite_boundaries():
     assert not et.should_trigger_fight("A2M", p_die_here=0.099, hp=10, max_hp=80, door_pcal=0.3)
 
 
+@pytest.mark.unit
 def test_combat_sampling_deterministic_and_calibrated():
     got = [et.combat_sampled("EXITG0V200000007", f, 0.5) for f in range(1, 400)]
     assert got == [et.combat_sampled("EXITG0V200000007", f, 0.5) for f in range(1, 400)]       # 같은 시드·층은 같은 결과
@@ -93,6 +98,7 @@ def trig(tr, decision, ks, a0, p):
     return tr.triggers(decision, ks, a0, p)
 
 
+@pytest.mark.unit
 def test_trigger_t2_card_select():
     tr = et.FightTracker("A1E")
     tr.new_turn = False
@@ -100,6 +106,7 @@ def test_trigger_t2_card_select():
     assert trig(tr, DK.COMBAT, kinds(AK.PLAY_CARD, AK.PLAY_CARD), 0, 0.99) == []
 
 
+@pytest.mark.unit
 def test_trigger_t5_end_turn_check():
     tr = et.FightTracker("A1E")
     tr.new_turn = False
@@ -110,6 +117,7 @@ def test_trigger_t5_end_turn_check():
     assert "T5" not in trig(tr, DK.COMBAT, kinds(AK.END_TURN, AK.DISCARD_POTION), 0, 0.99)       # 낼 수가 없음
 
 
+@pytest.mark.unit
 def test_trigger_t4_potion_once_per_turn():
     tr = et.FightTracker("A2B")
     tr.new_turn = False
@@ -122,6 +130,7 @@ def test_trigger_t4_potion_once_per_turn():
     assert trig(tr, DK.COMBAT, ks, 0, 0.99) == ["T4"]                                  # 새 턴에서 다시 1회
 
 
+@pytest.mark.unit
 def test_trigger_t3_uncertain_thresholds():
     ks = kinds(AK.PLAY_CARD, AK.PLAY_CARD)
     for stratum, th in (("A1E", 0.85), ("A3E", 0.85), ("A3B1", 0.90), ("A3B2", 0.90)):
@@ -131,6 +140,7 @@ def test_trigger_t3_uncertain_thresholds():
         assert trig(tr, DK.COMBAT, ks, 0, th) == [], stratum              # 경계는 포함하지 않음
 
 
+@pytest.mark.unit
 def test_trigger_t1_turn_start_and_turn_counting():
     tr = et.FightTracker("A1E")
     ks = kinds(AK.PLAY_CARD, AK.PLAY_CARD)
@@ -149,6 +159,7 @@ def test_trigger_t1_turn_start_and_turn_counting():
     assert tr.turn_idx == 3
 
 
+@pytest.mark.unit
 def test_trigger_priority_order_and_single_count():
     tr = et.FightTracker("A1E")
     ks = kinds(AK.END_TURN, AK.PLAY_CARD, AK.USE_POTION)
@@ -159,6 +170,7 @@ def test_trigger_priority_order_and_single_count():
     assert (tr.decs_turn, tr.decs_fight) == (1, 1)                                    # 여러 트리거가 걸려도 하나로 센다
 
 
+@pytest.mark.unit
 def test_trigger_caps_turn_and_fight():
     tr = et.FightTracker("A1E")
     for _ in range(3):
@@ -183,6 +195,7 @@ def logits_of(*vals):
     return np.log(np.asarray(vals, np.float64) / np.sum(vals))
 
 
+@pytest.mark.unit
 def test_reserve_role_order():
     ks = kinds(AK.PLAY_CARD, AK.PLAY_CARD, AK.END_TURN, AK.USE_POTION, AK.PLAY_CARD, AK.USE_POTION)
     cls = list(range(6))
@@ -191,6 +204,7 @@ def test_reserve_role_order():
     assert r["p_greedy"] == pytest.approx(.4) and r["n_classes"] == 6
 
 
+@pytest.mark.unit
 def test_reserve_class_dedup_and_discard_excluded():
     ks = kinds(AK.PLAY_CARD, AK.PLAY_CARD, AK.PLAY_CARD, AK.DISCARD_POTION, AK.END_TURN)
     cls = [0, 0, 2, 3, 4]                                  # 0·1은 같은 부류(스트라이크 두 장)
@@ -202,6 +216,7 @@ def test_reserve_class_dedup_and_discard_excluded():
     assert r["roles"] == ["greedy", "top2", "end_turn"]
 
 
+@pytest.mark.unit
 def test_reserve_end_turn_is_greedy():
     ks = kinds(AK.END_TURN, AK.PLAY_CARD, AK.PLAY_CARD, AK.USE_POTION)
     r = et.reserve_candidates(ks, logits_of(.6, .2, .1, .1), [0, 1, 2, 3], k=4)
@@ -209,12 +224,14 @@ def test_reserve_end_turn_is_greedy():
     assert r["roles"].count("end_turn") == 0 and r["roles"] == ["greedy", "top2", "potion", "fill"]
 
 
+@pytest.mark.unit
 def test_reserve_no_potion_and_fill_by_probability():
     ks = kinds(AK.PLAY_CARD, AK.PLAY_CARD, AK.PLAY_CARD, AK.PLAY_CARD, AK.PLAY_CARD, AK.END_TURN)
     r = et.reserve_candidates(ks, logits_of(.3, .2, .15, .12, .1, .13), list(range(6)), k=4)
     assert r["roles"] == ["greedy", "top2", "end_turn", "fill"] and r["cands"] == [0, 1, 5, 2]       # 남는 자리는 확률 순
 
 
+@pytest.mark.unit
 def test_reserve_card_select_has_no_end_turn_or_potion_roles():
     ks = kinds(AK.SELECT_CARD, AK.SELECT_CARD, AK.SELECT_CARD, AK.SELECT_CARD, AK.SELECT_CARD)
     r = et.reserve_candidates(ks, logits_of(.4, .3, .1, .1, .1), list(range(5)), k=4, decision=DK.CARD_SELECT)
@@ -224,6 +241,7 @@ def test_reserve_card_select_has_no_end_turn_or_potion_roles():
     assert "end_turn" not in r["roles"] and "potion" not in r["roles"]
 
 
+@pytest.mark.unit
 def test_reserve_single_class_gives_one_candidate():
     r = et.reserve_candidates(kinds(AK.PLAY_CARD, AK.PLAY_CARD), logits_of(.5, .5), [0, 0], k=4)
     assert r["cands"] == [0] and r["n_classes"] == 1 and r["p_greedy"] == pytest.approx(1.0)
@@ -237,6 +255,7 @@ def synth(rng, n, a, b, scale=2.0):
     return z, y
 
 
+@pytest.mark.unit
 def test_platt_recovers_parameters():
     rng = np.random.default_rng(0)
     z, y = synth(rng, 40000, 0.6, -1.1)
@@ -246,6 +265,7 @@ def test_platt_recovers_parameters():
     assert abs(a2 - 1.0) < 0.2 and abs(b2) < 0.5
 
 
+@pytest.mark.unit
 def test_calibrator_buckets_are_separate():
     rng = np.random.default_rng(1)
     truth = {"act1": (0.4, -1.5), "act2": (0.8, -0.5), "act3_pre": (1.0, 0.0), "act3_post_b1": (1.3, 0.4)}
@@ -261,6 +281,7 @@ def test_calibrator_buckets_are_separate():
     assert et.bucket_of(0, 0) == "act1" and et.bucket_of(1, 1) == "act2" and et.bucket_of(2, 0) == "act3_pre" and et.bucket_of(2, 1) == "act3_post_b1"
 
 
+@pytest.mark.integration
 def test_calibrator_serialization_roundtrip_and_hash_guard(tmp_path):
     rng = np.random.default_rng(2)
     cal = et.PwinCalibrator.fit({b: synth(rng, 500, 0.7, -0.3) for b in et.BUCKETS}, synth(rng, 500, 1.0, 0.0), "abc123")
@@ -279,6 +300,7 @@ def test_calibrator_serialization_roundtrip_and_hash_guard(tmp_path):
     assert ident.p_win("act2", 0.0) == pytest.approx(0.5) and ident.p_win("act2", 2.0) == pytest.approx(float(et.sigmoid(2.0)))
 
 
+@pytest.mark.unit
 def test_die_probability_reads_floor_bin():
     row = np.zeros(et.SURV_MILESTONES + et.SURV_BINS)
     row[et.SURV_DIE_FIRST + 17] = 10.0
@@ -298,6 +320,7 @@ def build_calib_data(rng, n_per=20000, bad=None):
     return win, {"run": [f"D{i}" for i in range(600)], "z": zd.tolist(), "y": yd.tolist()}
 
 
+@pytest.mark.unit
 def test_ece_gate_passes_and_fails():
     rng = np.random.default_rng(3)
     win, die = build_calib_data(rng)
@@ -315,6 +338,7 @@ def test_ece_gate_passes_and_fails():
     assert not rep2["gate"]["passed"] and rep2["gate"]["unfit"] == ["act3_post_b1"]
 
 
+@pytest.mark.unit
 def test_ece_and_brier_basics():
     p, y = np.array([0.1, 0.1, 0.9, 0.9]), np.array([0, 0, 1, 1])
     assert et.ece(p, y) == pytest.approx(0.1) and et.brier(p, y) == pytest.approx(0.01)
@@ -332,6 +356,7 @@ def paired(flips_s1, flips_s2, n1=6, n2=12):
     return st.paired_stats(b, a), st.paired_stats(b[n1:], a[n1:])
 
 
+@pytest.mark.unit
 def test_binary_boundary_three_flips_pass_two_fail():
     cfg = et.STRATUM_CFG["A3B2"]
     all3, s2_3 = paired(1, 2)
@@ -343,6 +368,7 @@ def test_binary_boundary_three_flips_pass_two_fail():
     assert et.needs_stage3(cfg, gain_all=all2["mean"], t_all=all2["t"])                                        # 경계 확장 통로
 
 
+@pytest.mark.unit
 def test_stage_pass_stratum_thresholds_and_dv():
     kw = dict(gain_all=0.032, gain_s2=0.017, t_all=1.9, dv_cal=0.001)
     assert et.stage_pass(et.STRATUM_CFG["A3B1"], **kw) and et.stage_pass(et.STRATUM_CFG["A3B2"], **kw)       # 3막은 0.030 / 0.015 / 1.8
@@ -354,6 +380,7 @@ def test_stage_pass_stratum_thresholds_and_dv():
     assert not et.stage_pass(et.STRATUM_CFG["A1E"], **{**ok, "t_all": 1.99}, dv_cal=0.1)
 
 
+@pytest.mark.unit
 def test_stage3_entry_condition_boundaries():
     cfg = et.STRATUM_CFG["A1E"]
     assert et.needs_stage3(cfg, gain_all=0.035, t_all=1.0) and et.needs_stage3(cfg, gain_all=0.05, t_all=1.999)
@@ -362,12 +389,14 @@ def test_stage3_entry_condition_boundaries():
     assert not et.needs_stage3(cfg, gain_all=0.0349, t_all=1.5)                  # gain_all 문턱 미달
 
 
+@pytest.mark.unit
 def test_prune_candidates():
     assert et.prune_candidates({1: -0.06, 2: -0.05, 3: 0.0, 4: 0.2}) == [2, 3, 4]       # −0.05는 남고 미만만 뺀다
     assert et.prune_candidates({1: -0.2, 2: -0.5}) == []                                  # 전부 소멸 → 국면 종료
     assert et.prune_candidates({}) == []
 
 
+@pytest.mark.unit
 def test_crn_seeds5_five_disjoint_segments_deterministic():
     for step in range(40):
         s = et.crn_seeds5("EXITG0V200000001", step, 4, 8, 12, 32, 32)
@@ -383,6 +412,7 @@ def test_crn_seeds5_five_disjoint_segments_deterministic():
 
 # ================================================================ 9. 통계
 
+@pytest.mark.unit
 def test_se_cl_hand_example():
     # x=[1,2,3,4], 군집 [a,a,b,b]: mean 2.5, S_a=−2, S_b=2, G=2 → se = sqrt(2/1 × 8) / 4 = 1.0
     cs = st.cluster_stats([1, 2, 3, 4], ["a", "a", "b", "b"])
@@ -392,6 +422,7 @@ def test_se_cl_hand_example():
     assert not cs["degenerate"]
 
 
+@pytest.mark.unit
 def test_se_cl_extremes():
     one = st.cluster_stats([0.1, 0.2, 0.3], ["r", "r", "r"])
     assert one["G"] == 1 and one["degenerate"] and one["z_cl"] == 0.0 and one["se_cl"] == 0.0           # 군집 1개: 판정 불가
@@ -408,6 +439,7 @@ def test_se_cl_extremes():
     json.dumps(big, allow_nan=False)
 
 
+@pytest.mark.unit
 def test_cluster_inflates_se_for_correlated_runs():
     rng = np.random.default_rng(0)
     run_eff = rng.normal(0.05, 0.1, 40)
@@ -418,6 +450,7 @@ def test_cluster_inflates_se_for_correlated_runs():
     assert cs["z_cl"] < naive / 2 and cs["deff"] > 4                                                      # 같은 런의 레코드는 독립이 아니다
 
 
+@pytest.mark.unit
 def test_clopper_pearson_upper():
     assert st.clopper_pearson_upper(0, 16) == pytest.approx(0.171, abs=0.001)                              # 설계 6.1: 0/16 → 17.1%
     assert st.clopper_pearson_upper(0, 29) <= 0.10 and st.clopper_pearson_upper(0, 28) > 0.10
@@ -426,6 +459,7 @@ def test_clopper_pearson_upper():
     assert st.clopper_pearson_upper(5, 5) == 1.0 and st.clopper_pearson_upper(0, 0) == 1.0
 
 
+@pytest.mark.unit
 def test_cluster_bootstrap_deterministic_and_covers():
     rng = np.random.default_rng(1)
     x = rng.normal(0.06, 0.05, 120)
@@ -446,6 +480,7 @@ def mk_records(n, runs, gain=0.06, sel=0.08, group_split=(0.4, 0.3, 0.3), neg=0,
     return recs
 
 
+@pytest.mark.unit
 def test_record_quality_all_pass_and_each_failure():
     q = st.record_quality(mk_records(300, 120), n_boot=2000)
     assert all(q["checks"].values()), q["checks"]
@@ -468,6 +503,7 @@ def test_record_quality_all_pass_and_each_failure():
     json.dumps(q, allow_nan=False)
 
 
+@pytest.mark.unit
 def test_truth_verdict():
     rng = np.random.default_rng(0)
     h = rng.uniform(0.03, 0.15, 60)
@@ -478,6 +514,7 @@ def test_truth_verdict():
     assert st.truth_verdict([], [], [])["pass"] is False
 
 
+@pytest.mark.unit
 def test_decision_tree_branches():
     q_ok = st.record_quality(mk_records(300, 120), n_boot=500)
     ok, bad = {"ok": True, "reasons": []}, {"ok": False, "reasons": ["truncated"]}
@@ -503,6 +540,7 @@ def test_decision_tree_branches():
     assert st.verdict(q_ok, ok, 900, truth)["active_groups"] == ["A1", "A2", "A3"]
 
 
+@pytest.mark.unit
 def test_yield_and_reuse():
     assert st.yield_per_gpu_hour(16, 1447.0) == pytest.approx(39.8, abs=0.1)                                # v1 실측 수율
     assert st.yield_per_gpu_hour(100, 3600.0, n_gpus=2, teacher_share=0.5) == pytest.approx(25.0)
@@ -513,6 +551,7 @@ def test_yield_and_reuse():
 
 # ================================================================ 10. 시드·평가 시드 거부
 
+@pytest.mark.unit
 def test_prefixes_not_eval_seeds():
     from sts2rl import hard_case
     for prefix in ("EXITG0V2", "EXITCAL"):

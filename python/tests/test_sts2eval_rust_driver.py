@@ -25,6 +25,7 @@ def wire(obs):
     return obs.header, obs.tok_ints, obs.tok_feats, obs.tok_priv, obs.cand_ints, obs.cand_feats
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("arch", [{}, A1], ids=["v3", "v4"])
 @pytest.mark.parametrize("overflow", [False, True])
 def test_policy_parity(tmp_path, arch, overflow):
@@ -50,6 +51,7 @@ def test_policy_parity(tmp_path, arch, overflow):
     assert server.runner.fallbacks == int(overflow)
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("broken", [False, True])
 def test_startup_guard(tmp_path, monkeypatch, broken):
     server = BatchPolicy(policy(tmp_path, A1, "bf16_trunk"), value_mode="v_pub_blend")
@@ -68,6 +70,7 @@ def test_startup_guard(tmp_path, monkeypatch, broken):
         assert server.next_check == 1000
 
 
+@pytest.mark.unit
 def test_adapters():
     fight = dict(floor=7, act=0, room="Monster", enc="A", hp0=20)
     raw = dict(seed="W1", win=0, act=0, floor=7, stuck=0, death=fight, fights=[fight], s=1.25,
@@ -90,6 +93,7 @@ def test_adapters():
     assert adapt_run_eval(dict(seed="W2", win=0, stuck=1, err="panic"), arm="a")["result"]["err"] == "panic"
 
 
+@pytest.mark.integration
 def test_shard_retry(tmp_path, monkeypatch):
     seeds = tmp_path / "seeds"
     seeds.write_text(json.dumps(["skip", "A", "B"]))
@@ -116,6 +120,7 @@ out.write_text(''.join(json.dumps(dict(seed=s, win=1, stuck=0)) + chr(10) for s 
     assert out.read_text() == "incomplete" and Path(str(out) + ".retry1").is_file()
 
 
+@pytest.mark.integration
 def test_socket_roundtrip(tmp_path):
     import socket
     import struct

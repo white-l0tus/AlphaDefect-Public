@@ -17,11 +17,13 @@ VOCAB = ROOT / "engine" / "catalog" / "vocab.txt"
 BASE = ["<pad>", "<unk>", "CARD.A", "CARD.B", "RELIC.C"]
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("version", sorted(FROZEN_VOCAB))
 def test_current_vocab_keeps_frozen_prefix(version):
     validate_frozen(read_vocab(VOCAB), version)
 
 
+@pytest.mark.integration
 def test_current_vocab_matches_catalog():
     tokens = read_vocab(VOCAB)
     assert vocab_defects(tokens) == []
@@ -29,6 +31,7 @@ def test_current_vocab_matches_catalog():
     assert len(tokens) == Catalog().vocab_size
 
 
+@pytest.mark.unit
 def test_frozen_guard_rejects_edits(monkeypatch):
     monkeypatch.setitem(FROZEN_VOCAB, "v-test", (len(BASE), vocab_digest(BASE)))
     assert validate_frozen(BASE + ["CARD.NEW"], "v-test") == ["CARD.NEW"]
@@ -37,11 +40,13 @@ def test_frozen_guard_rejects_edits(monkeypatch):
             validate_frozen(bad, "v-test")
 
 
+@pytest.mark.unit
 def test_append_only_accepts_unchanged_and_appends():
     assert validate_append_only(BASE, list(BASE)) == []
     assert validate_append_only(BASE, BASE + ["CARD.NEW", "RELIC.NEW"]) == ["CARD.NEW", "RELIC.NEW"]
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("new, where", [
     (BASE[:3] + ["CARD.NEW"] + BASE[3:], "3번"),                    # 중간 삽입
     (BASE[:3] + BASE[4:], "3번"),                                    # 중간 삭제
@@ -60,6 +65,7 @@ def test_append_only_rejects(new, where):
         validate_append_only(BASE, new)
 
 
+@pytest.mark.integration
 def test_read_vocab_keeps_blank_lines(tmp_path):
     p = tmp_path / "vocab.txt"
     p.write_bytes(b"<pad>\n<unk>\n\nCARD.A\n")

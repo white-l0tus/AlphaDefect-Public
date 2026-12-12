@@ -110,6 +110,7 @@ def assert_close(a, b, tol=1e-5):
 
 # ---------------------------------------------------------------- 编码、配置
 
+@pytest.mark.unit
 def test_wire_roundtrip_bit_exact_with_tac_blocks():
     obs, modes = mixed_obs()
     r = Ragged.from_obs(obs, modes)
@@ -131,6 +132,7 @@ def test_wire_roundtrip_bit_exact_with_tac_blocks():
             assert q.tac_glob is None and "tac_glob" not in q.__dict__
 
 
+@pytest.mark.unit
 def test_server_devices_and_config_flags():
     assert AIS.server_devices("cpu") == ["cpu"]
     assert AIS.server_devices("cuda") == ["cuda"]
@@ -160,6 +162,7 @@ def test_server_devices_and_config_flags():
 
 # ---------------------------------------------------------------- 数值、热换权重
 
+@pytest.mark.integration
 @torch.no_grad()
 def test_parity_with_local_infer_phi(tmp_path):
     cfg = make_cfg(tmp_path)
@@ -187,6 +190,7 @@ def test_parity_with_local_infer_phi(tmp_path):
     assert not sock.exists()
 
 
+@pytest.mark.integration
 @torch.no_grad()
 def test_hot_weight_reload_in_place(tmp_path):
     cfg = make_cfg(tmp_path)
@@ -221,6 +225,7 @@ def test_hot_weight_reload_in_place(tmp_path):
         srv.close()
 
 
+@pytest.mark.integration
 def test_max_rows_splits_batches(tmp_path):
     cfg = make_cfg(tmp_path)
     state = make_net(**NET_KW).state_dict()
@@ -245,6 +250,7 @@ def test_max_rows_splits_batches(tmp_path):
         srv.close()
 
 
+@pytest.mark.integration
 def test_infer_before_weights_waits(tmp_path):
     """权重文件还没有时：meta 回 −1，推理请求挂着，权重一到就回复。"""
     cfg = make_cfg(tmp_path)
@@ -284,6 +290,7 @@ def _client_proc(sock: str, k: int, rounds: int, q, go) -> None:
         q.put((k, repr(e), None))
 
 
+@pytest.mark.integration
 @torch.no_grad()
 def test_concurrent_clients_microbatch_and_teardown(tmp_path):
     cfg = make_cfg(tmp_path, actor_infer_wait_ms=500.0)
@@ -332,6 +339,7 @@ def reader_threads_alive() -> list[str]:
     return [t.name for t in threading.enumerate() if t.name.startswith("ais-")]
 
 
+@pytest.mark.integration
 def test_reader_threads_bit_exact_with_single_thread_path(tmp_path):
     """同一串请求，两种收包方式的回复逐位相同（对数几率、价值、牌组打分、版本），统计的批数、帧数也相同。"""
     cfg = make_cfg(tmp_path)
@@ -365,6 +373,7 @@ def test_reader_threads_bit_exact_with_single_thread_path(tmp_path):
     assert stats[4]["t_recv_thread"] > 0 and stats[4]["t_queue_wait"] > 0 and 0 < stats[4]["t_pack"] <= stats[4]["t_collate"]
 
 
+@pytest.mark.integration
 def test_reader_threads_client_disconnect_mid_message(tmp_path):
     """消息发到一半的客户端不挡别人（单线程收包会卡在它上面），断开后推理进程照常；发完就断开、内容坏了的请求同样不影响其余客户端。"""
     cfg = make_cfg(tmp_path)
@@ -421,6 +430,8 @@ def test_reader_threads_client_disconnect_mid_message(tmp_path):
     assert reader_threads_alive() == []
 
 
+@pytest.mark.integration
+@pytest.mark.perf
 def test_reader_threads_stop_exits_within_2s(tmp_path):
     """置 stop：空闲的、发到一半的、正在等回复的（还没有权重）连接都在，2 秒内主循环与全部收包线程退出，套接字文件删掉，客户端看到断开。"""
     cfg = make_cfg(tmp_path)
@@ -457,6 +468,8 @@ def test_reader_threads_stop_exits_within_2s(tmp_path):
     [c.close() for c in idle]; half.close()
 
 
+@pytest.mark.integration
+@pytest.mark.perf
 @torch.no_grad()
 def test_reader_threads_hot_reload_while_queued(tmp_path):
     """前向放慢让请求一直在排队，中途换两次权重：每批整批用一个版本，回复带的版本就是算它用的那份参数。"""
@@ -531,6 +544,7 @@ FINAL_KEYS = (SEGMENT_KEYS - {"segment"}) | set("""surv_ragged shaped phi_label 
 
 # ---------------------------------------------------------------- 组批与前向重叠（actor_infer_pipeline）
 
+@pytest.mark.integration
 @pytest.mark.parametrize("readers", [0, 4])
 def test_pipeline_bit_exact_with_serial_path(tmp_path, readers):
     """同一串请求，串行与重叠（主线程组批、前向线程前向）的回复逐位相同，统计的批数、帧数也相同；退出后前向线程不留。"""
@@ -565,6 +579,7 @@ def test_pipeline_bit_exact_with_serial_path(tmp_path, readers):
     assert all(0 < stats[k]["t_pack"] <= stats[k]["t_collate"] and stats[k]["t_h2d"] <= stats[k]["t_fwd"] for k in (0, 1))
 
 
+@pytest.mark.integration
 @torch.no_grad()
 @pytest.mark.parametrize("readers", [0, 4])
 def test_pipeline_overlaps_and_hot_reloads(tmp_path, readers):
@@ -638,6 +653,7 @@ def test_pipeline_overlaps_and_hot_reloads(tmp_path, readers):
         assert_close(lg, elg, 1e-4); assert_close(vl, evl, 1e-4); assert_close(z, ez, 1e-4)
 
 
+@pytest.mark.integration
 def test_pipeline_forward_error_and_disconnect_while_in_flight(tmp_path):
     """重叠时前向出错：这一批的客户端收到出错回复，推理进程照常服务；请求在途时断开的客户端由主线程关掉，不影响别人。"""
     cfg = make_cfg(tmp_path)
@@ -684,6 +700,7 @@ def test_pipeline_forward_error_and_disconnect_while_in_flight(tmp_path):
     assert not reader_threads_alive()
 
 
+@pytest.mark.unit
 @torch.no_grad()
 @pytest.mark.parametrize("n_roll,n_fut,n_orc", [(0, 0, 0), (1, 1, 1), (0, 1, 3), (1, 3, 1), (3, 3, 3)])
 def test_stable_sparse_sizes_keeps_outputs(n_roll, n_fut, n_orc):
@@ -719,6 +736,7 @@ def test_stable_sparse_sizes_keeps_outputs(n_roll, n_fut, n_orc):
         assert torch.equal(x, y)
 
 
+@pytest.mark.unit
 def test_tune_malloc_is_safe_to_call():
     assert AIS.tune_malloc() in (True, False)
     assert AIS.tune_malloc() in (True, False)       # 重复调用无害
@@ -766,6 +784,8 @@ def _run_actor_loop(tmp_path: Path, n_items: int, infer_sock: str | None = None,
     return [it[2] for it in q.items], time.perf_counter() - t0
 
 
+@pytest.mark.e2e
+@pytest.mark.perf
 @pytest.mark.skipif(not RUST_BIN.is_file(), reason="没有 fool-envd")
 @pytest.mark.parametrize("server", [False, True], ids=["local", "infer_server"])
 def test_actor_profile_keys_and_stage_coverage(tmp_path, server):
@@ -792,6 +812,7 @@ def test_actor_profile_keys_and_stage_coverage(tmp_path, server):
     assert tot["t_wall"] <= secs        # 送出后清零：相加不重复计
 
 
+@pytest.mark.integration
 def test_prep_aggregates_actor_prof():
     """collect_and_prep 取走 prof、按段合计进 profile["actor"]；没有 prof 时 profile 的键与原来相同，组出来的批逐位相同。"""
     from test_async_prep import ListSource, PREP_KW, make_cfg as prep_cfg, make_items, same_batch
@@ -812,6 +833,7 @@ def test_prep_aggregates_actor_prof():
     assert not any("prof" in it[2] for it in marked[:nb]) and not any("prof" in t for t in B.trajs)
 
 
+@pytest.mark.integration
 def test_server_process_reports_startup_error(tmp_path):
     """建网失败（模型配置坏）时 start_servers 报出推理进程的堆栈，不挂住。"""
     cfg = make_cfg(tmp_path, actor_device="cpu", actors=1)
@@ -828,6 +850,7 @@ DOTNET_HOME = Path(os.environ.get("STS2_DOTNET_HOME", Path.home() / ".dotnet9"))
 needs_engine = pytest.mark.skipif(not (ENGINE_DLL.exists() and (DOTNET_HOME / "dotnet").exists()), reason="没有引擎或 dotnet")
 
 
+@pytest.mark.e2e
 @needs_engine
 @pytest.mark.parametrize("extra", [[], ["--actor-infer-reader-threads", "4", "--actor-profile", "true"], ["--actor-infer-pipeline", "1"]],
                          ids=["default", "readers_prof", "pipeline"])

@@ -1,9 +1,12 @@
 """모든 테스트 공통 설정."""
 from __future__ import annotations
 
+import random
 import sys
 
+import numpy as np
 import pytest
+import torch
 
 # PolicyValueNet 생성, set_dedup, train.main 경로가 바꾸는 프로세스 전역. 한 테스트가 남기면 같은 xdist 작업 프로세스의
 # 다음 테스트가 다른 조립 방식으로 돈다(예: F6 재생이 남긴 DEDUP="all" 때문에 test_g1e_3_dedup_mismatch 가 순서에 따라 실패).
@@ -33,3 +36,18 @@ def _restore_feature_globals_per_module():
 @pytest.fixture(autouse=True)
 def _restore_feature_globals():
     yield from _restore_around()
+
+
+@pytest.fixture(autouse=True)
+def _restore_cpu_state():
+    """같은 워커의 다음 테스트에 스레드 설정과 전역 난수 상태를 넘기지 않는다."""
+    threads = torch.get_num_threads()
+    python_rng = random.getstate()
+    numpy_rng = np.random.get_state()
+    torch_rng = torch.get_rng_state()
+    yield
+    if torch.get_num_threads() != threads:
+        torch.set_num_threads(threads)
+    random.setstate(python_rng)
+    np.random.set_state(numpy_rng)
+    torch.set_rng_state(torch_rng)

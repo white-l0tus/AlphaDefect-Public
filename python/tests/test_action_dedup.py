@@ -151,6 +151,7 @@ def _modes_for(frames):
 
 # ================================================================ 1. 默认关：逐位相同
 
+@pytest.mark.integration
 def test_default_off_identical_to_explicit_off_and_no_dup_on():
     obs = [strikes_frame(), select_frame(), strikes_frame(1, 1)]
     r = Ragged.from_obs(obs, np.array([MODE_COMBAT, MODE_RUN, MODE_RUN]))
@@ -186,6 +187,7 @@ def _baseline_features():
     return _load_module("baseline_features", p)
 
 
+@pytest.mark.integration
 @pytest.mark.skipif(_baseline_features() is None, reason="没给 STS2_BASELINE_FEATURES")
 @pytest.mark.parametrize("attend", [False, True])
 def test_default_off_bitwise_vs_baseline(attend):
@@ -205,6 +207,7 @@ def test_default_off_bitwise_vs_baseline(attend):
     assert torch.equal(l0, l1) and torch.equal(v0, v1)
 
 
+@pytest.mark.e2e
 @needs_ckpt
 def test_default_off_bitwise_real_ckpt_forward():
     net = _ckpt_net()
@@ -224,6 +227,7 @@ def test_default_off_bitwise_real_ckpt_forward():
 
 # ================================================================ 2. 一个动作一个对数几率
 
+@pytest.mark.unit
 @pytest.mark.parametrize("net_kw", [{}, {"recycle": True, "obs_v29": True}, {"macro_attend": True}, {"future_head": True}])
 def test_single_logit_and_zero_prob(net_kw):
     net = small_net(**net_kw)
@@ -241,6 +245,7 @@ def test_single_logit_and_zero_prob(net_kw):
     assert float((l_off[0, :4] - l_off[0, 0]).abs().max()) < 1e-5
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("net_kw", [{}, {"recycle": True, "obs_v29": True}])
 def test_no_ln_k_bias(net_kw):
     """手牌记录固定（四张打击），只改引用打击的候选个数 k：去重时 打击 : 防御+ 的概率比与 k 无关；不去重时打击一类的合计概率按 k 倍涨。"""
@@ -259,6 +264,7 @@ def test_no_ln_k_bias(net_kw):
     assert ratio_off[4] / ratio_off[1] > 2.0
 
 
+@pytest.mark.unit
 def test_has_cand_and_width_mixed_batch():
     net = small_net()
     obs = [strikes_frame(), select_frame(), strikes_frame(1, 1)]
@@ -294,10 +300,12 @@ def _feat(col, v):
     return m
 
 
+@pytest.mark.unit
 def test_identical_cards_merge():
     assert _two_strikes_differ(lambda c, cands: (c, cands))
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("name,mod", [
     ("upgraded", _feat(3, 1.0)),
     ("cost", _feat(0, 0.0)),
@@ -322,16 +330,19 @@ def test_strict_non_merging(name, mod):
     assert not _two_strikes_differ(mod), name
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("col", range(TOK_FEATS))
 def test_every_token_feature_column_distinguishes(col):
     assert not _two_strikes_differ(_feat(col, 123.0))
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("col", range(CAND_FEATS))
 def test_every_cand_feature_column_distinguishes(col):
     assert not _two_strikes_differ(lambda c, cands: (c, [play(0), play(1, cf={col: 0.5}), END]))
 
 
+@pytest.mark.unit
 def test_same_target_merges_but_attached_order_irrelevant():
     # 同一个目标：并成一类；附加记录按内容比较、与先后无关
     assert _two_strikes_differ(lambda c, cands: (c, [play(0, b=("enemy", 0)), play(1, b=("enemy", 0)), END]))
@@ -342,12 +353,14 @@ def test_same_target_merges_but_attached_order_irrelevant():
     assert list(equivalence_classes_ragged(Ragged.from_obs([o], np.array([0])))) == equivalence_classes(o)
 
 
+@pytest.mark.unit
 def test_non_card_actions_not_merged():
     # 两个结束回合以外的非牌动作：键不同就不并；无对象的完全相同候选才并
     o = make_obs([card(STRIKE)], [(ActionKind.USE_POTION, None, ("enemy", 0), 11, None), (ActionKind.USE_POTION, None, ("enemy", 0), 12, None), END])
     assert equivalence_classes(o) == [0, 1, 2]
 
 
+@pytest.mark.unit
 def test_vectorized_matches_reference_random():
     """随机合成批：向量化的等价类与逐帧的定义逐个候选相同。"""
     rng = np.random.default_rng(7)
@@ -367,6 +380,7 @@ def test_vectorized_matches_reference_random():
     assert (vec != np.arange(len(vec))).sum() > 50      # 确实有不少重复
 
 
+@pytest.mark.integration
 @needs_real
 def test_vectorized_matches_reference_real_frames():
     r = Ragged.from_obs(REAL, _modes_for(REAL))
@@ -375,6 +389,7 @@ def test_vectorized_matches_reference_real_frames():
     assert np.array_equal(vec, ref)
 
 
+@pytest.mark.e2e
 @needs_ckpt
 def test_merged_pairs_score_identically_real_ckpt():
     """真实帧、真实网络（不去重）：被并成一类的候选打分相同（等价键没有漏掉网络看得见的东西）；去重后代表的对数几率不变或只因 softmax 归一变动。"""
@@ -394,6 +409,7 @@ def test_merged_pairs_score_identically_real_ckpt():
         assert abs(float(torch.softmax(lg_on[i], -1).sum()) - 1) < 1e-5
 
 
+@pytest.mark.integration
 @needs_real
 def test_new_key_matches_old_key_on_real_frames():
     """等价键多了候选保留列、对象 A 的所属记录两项（只会更严）：真实帧上与改动前的键给出相同的类（merged_argmax 行为不变）。"""
@@ -407,6 +423,7 @@ def test_new_key_matches_old_key_on_real_frames():
 
 # ================================================================ 4. 范围
 
+@pytest.mark.unit
 def test_scope_filtering():
     combat = strikes_frame()            # 战斗中
     sel = select_frame()                # 战斗外选牌（局外）
@@ -460,6 +477,7 @@ def _actor_step(net, obs, modes, dd, rng, explore=None, temper=None):
     return acts, logp, logp_mu, forced, logits
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("explore,temper", [(None, None), ({"card_select": 1.0}, None), ({"card_select": 0.7}, {"card_select": [2.0, 0.1]})])
 @pytest.mark.parametrize("net_kw", [{}, {"recycle": True, "obs_v29": True, "future_head": True}])
 def test_actor_learner_logprob_consistency(explore, temper, net_kw):
@@ -503,6 +521,7 @@ def test_actor_learner_logprob_consistency(explore, temper, net_kw):
     assert worst < 1e-5, worst
 
 
+@pytest.mark.integration
 def test_actor_learner_logprob_same_batch_exact():
     """同一批、同一顺序：采集端记的对数概率与学习端重算的逐位相同（max_abs_diff < 1e-6，没有 −inf / NaN）。"""
     net = small_net(recycle=True, obs_v29=True)
@@ -516,6 +535,7 @@ def test_actor_learner_logprob_same_batch_exact():
     assert np.isfinite(new).all() and float(np.abs(new - lp).max()) < 1e-6
 
 
+@pytest.mark.unit
 def test_explore_mu_is_distribution_over_reps():
     """行为分布 μ：去重时只在代表候选上有质量、总和为 1；重复候选的 μ 为 0（对数取 1e-12 的下限）。古神式 rel 与 valid 同时给也成立。"""
     o = select_frame()
@@ -542,6 +562,7 @@ def test_explore_mu_is_distribution_over_reps():
     assert np.allclose([np.exp(explore_logmu(pi_all, b, spec)) for b in range(6)], old, rtol=0, atol=1e-15)
 
 
+@pytest.mark.unit
 def test_rep_actions_and_chosen_rows():
     obs = [strikes_frame(4), select_frame()]
     r = Ragged.from_obs(obs, np.array([MODE_RUN, MODE_RUN]))
@@ -555,6 +576,7 @@ def test_rep_actions_and_chosen_rows():
     assert torch.equal(chosen_cand_rows(b["cand_step"], at, 2), chosen_cand_rows(b["cand_step"], at, 2, b["cand_slot"], b["width"]))
 
 
+@pytest.mark.integration
 def test_ppo_ratio_finite_after_dedup_with_stale_actions():
     """学习端打开去重、动作却是重复候选（采集端设置不一致）：rep_actions 换成代表后 log_prob 有限。"""
     net = small_net()
@@ -572,6 +594,7 @@ def test_ppo_ratio_finite_after_dedup_with_stale_actions():
     assert torch.isfinite(lp).all()
 
 
+@pytest.mark.integration
 def test_learner_minibatches_use_process_default():
     """train.minibatches 走本进程的默认模式（set_dedup），批次带 dedup 字段。"""
     from sts2rl.train import minibatches
@@ -589,6 +612,7 @@ def test_learner_minibatches_use_process_default():
     assert n_off == sum(o.num_actions for o in obs) and n_on == 8 * (3 + 3)
 
 
+@pytest.mark.unit
 def test_search_kl_targets_folded():
     from sts2rl.search_kl import fold_targets, kl_loss
     obs = [strikes_frame(4), select_frame()]
@@ -604,6 +628,7 @@ def test_search_kl_targets_folded():
     assert not torch.isfinite(l_bad) and torch.isfinite(l_ok)
 
 
+@pytest.mark.unit
 def test_merged_argmax_noop_when_dedup_on():
     net = small_net()
     for o in (strikes_frame(4), select_frame()):
@@ -612,6 +637,7 @@ def test_merged_argmax_noop_when_dedup_on():
         assert merged_argmax(o, p) == int(np.argmax(p[:o.num_actions]))
 
 
+@pytest.mark.integration
 def test_infer_engine_reads_net_dedup():
     from sts2rl.infer import InferEngine
     net = small_net()
@@ -623,6 +649,7 @@ def test_infer_engine_reads_net_dedup():
     assert np.isfinite(lg2[0, :6]).all()
 
 
+@pytest.mark.integration
 def test_sim_pimc_evaluator_dedup():
     import sim_pimc as X
     net = small_net()
@@ -636,6 +663,7 @@ def test_sim_pimc_evaluator_dedup():
     assert abs(p[0] / p[4] - p0[0] / p0[4]) < 1e-5 and abs(p0[:4].sum() / p0[4] - 4 * p[0] / p[4]) < 1e-4
 
 
+@pytest.mark.integration
 def test_config_flags_and_checkpoint_metadata():
     from sts2rl.config import TrainConfig
     from sts2rl.features import dedup_from_config, resolve_dedup
@@ -660,6 +688,7 @@ def test_config_flags_and_checkpoint_metadata():
     assert resolve_dedup(A(), {}) == "ooc"
 
 
+@pytest.mark.integration
 def test_evaluator_worker_policy():
     from sts2rl import evaluator
     evaluator._W.clear()
@@ -673,6 +702,7 @@ def test_evaluator_worker_policy():
 
 # ================================================================ 6. 命令行
 
+@pytest.mark.integration
 def test_run_search_help_shows_flags():
     out = subprocess.run([sys.executable, "-I", str(ROOT / "tools/future/run_search.py"), "--help"], capture_output=True, text=True, timeout=300,
                          cwd=str(ROOT))
@@ -687,6 +717,7 @@ def test_run_search_help_shows_flags():
     assert a.stdout.split()[-3:] == ["None", "None", "True"]
 
 
+@pytest.mark.integration
 def test_ability_test_and_evaluate_help():
     out = subprocess.run([sys.executable, "-c", f"import sys; sys.path.insert(0, {str(ROOT / 'python')!r}); sys.argv=['x','--help'];"
                           "from sts2rl.evaluate import main; main()"], capture_output=True, text=True, timeout=300)
@@ -708,6 +739,7 @@ def _dedup_trajs(specs):
     return trajs, Ragged.concat([t["ragged"] for t in trajs]), np.concatenate([t["actions"] for t in trajs])
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("dd", ["all", "ooc", "combat"])
 def test_dedup_fix_trusted_skips_rep_actions_bitwise(dd, monkeypatch):
     """全部轨迹标了 dedup_mode == dd 且动作都是代表（采集端同一设置的保证）：不调 rep_actions，结果与调 rep_actions 逐位相同。"""
@@ -729,6 +761,7 @@ def test_dedup_fix_trusted_skips_rep_actions_bitwise(dd, monkeypatch):
     assert got.dtype == ref.dtype == np.int64 and np.array_equal(got, ref)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("bad", ["MISSING", None, "off", "ooc"])
 def test_dedup_fix_untrusted_still_fixes(bad, monkeypatch):
     """没有标注（旧采集端）、标了 None（跨段不一致）或模式不同的轨迹：照旧跑 rep_actions，把重复候选换成代表。"""
@@ -740,6 +773,7 @@ def test_dedup_fix_untrusted_still_fixes(bad, monkeypatch):
     assert calls == [1] and n == 2 and got.tolist() == [0, 4]
 
 
+@pytest.mark.integration
 def test_dedup_fix_mixed_only_untrusted_rows():
     """可信与不可信的轨迹混在一批：只在不可信轨迹的步上算，与整批 rep_actions 逐位相同（等价类逐步独立）；
     可信轨迹的步不检查（采集端违反约定时不改，n_fix 只数不可信的步）。"""
@@ -755,6 +789,7 @@ def test_dedup_fix_mixed_only_untrusted_rows():
     assert got.tolist() == [3, 0] and n == 1
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("dd", ["off", "all", "combat"])
 def test_actor_steps_tag_dedup_mode(dd, monkeypatch):
     """采集端送出的每条轨迹（中途分段 send_segment、最后一段 _finish 都经 actor._steps）带 dedup_mode = 本进程的 dd；

@@ -67,6 +67,7 @@ def _same_muon(net_a, mu_a, net_b, mu_b):
     assert all(sa["buf"][k].shape == p.shape for k, p in ((n, p) for n, p, _ in mu_a.items))
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("real", [False, pytest.param(True, marks=pytest.mark.slow)])     # real=True: 실물 크기(약 19초)
 @pytest.mark.parametrize("sf", [False, True])
 @pytest.mark.parametrize("nesterov", [True, False])
@@ -83,6 +84,7 @@ def test_muon_merge_bitwise(real, sf, nesterov):
     _same_muon(net_a, mu_a, net_b, mu_b)
 
 
+@pytest.mark.integration
 def test_muon_merge_forced_close():
     """强行合并（不自检）的接线正确：切开、转置回去、写回各参数。CPU 的 bf16 矩阵乘按存放不同累加（与数据有关，第一步可能还相同），
     只能比到 bf16 的噪声：这就是 CPU 上不合并的原因。"""
@@ -94,6 +96,7 @@ def test_muon_merge_forced_close():
         torch.testing.assert_close(p1.detach(), p2.detach(), rtol=0, atol=2e-3, msg=n1)
 
 
+@pytest.mark.integration
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="需要显卡：L3-a 合并在显卡上逐位相同（报告 4.3 节的 4090 实测）")
 def test_muon_merge_bitwise_cuda():
     """在要上线的显卡上（Vast 4090）强行合并与逐组逐位相同：运行时的自检会让它真正合并（否则只是退回逐组，速度不变）。"""

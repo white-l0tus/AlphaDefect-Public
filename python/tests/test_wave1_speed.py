@@ -45,6 +45,7 @@ def bits(a, b):
 
 # ---------------------------------------------------------------- L1-a
 
+@pytest.mark.unit
 def test_hl_target_host_consts_bitwise():
     torch.manual_seed(0)
     for lo, hi, n in ((-1.0, 1.0, 51), (-0.3, 1.7, 101), (0.0, 1.0, 64)):
@@ -58,6 +59,7 @@ def test_hl_target_host_consts_bitwise():
 
 # ---------------------------------------------------------------- L1-c
 
+@pytest.mark.unit
 def test_neutralize_bitwise_and_nan_safe():
     params = [nn.Parameter(torch.zeros(s)) for s in ((7, 3), (11,), (2, 2, 5))]
     for dtype in (torch.float32, torch.bfloat16):      # flat 同精度借 flat，不同精度另建缓冲
@@ -81,6 +83,7 @@ def _sf_pair(seed=0):
     return net, AdamScheduleFree(net.parameters(), lr=0.01)
 
 
+@pytest.mark.integration
 def test_guarded_step_distributed_schedulefree_no_item(monkeypatch, tmp_path):
     """分布式 + 免调度 Adam + sync：不调 bad.item()；正常步与原来逐位相同，非有限步走“梯度为 0 的一步”。用单进程 gloo 组。"""
     dist.init_process_group("gloo", rank=0, world_size=1, init_method=(tmp_path / "init").as_uri())
@@ -121,6 +124,7 @@ def test_guarded_step_distributed_schedulefree_no_item(monkeypatch, tmp_path):
 
 # ---------------------------------------------------------------- 附录 D.1
 
+@pytest.mark.integration
 def test_no_step_params_hold_schedulefree():
     torch.manual_seed(3)
     net = nn.ModuleDict({"body": nn.Linear(5, 5), "surv_head": nn.Linear(5, 4)})
@@ -173,6 +177,7 @@ def _data(n_frames=40, seed=0):
     return r
 
 
+@pytest.mark.integration
 def test_gain_any_matches_collate():
     r = _data()
     ga = ddp.gain_any_steps(r)
@@ -197,12 +202,14 @@ def _per_step(r, seed=0, frac=False):
             "ppo_a": np.zeros(n, np.int64)}
 
 
+@pytest.mark.unit
 def test_host_count_columns_rejects_fractional():
     r = _data()
     assert ddp.host_count_columns(r, _per_step(r)) is not None
     assert ddp.host_count_columns(r, _per_step(r, frac=True)) is None
 
 
+@pytest.mark.integration
 def test_minibatches_skip_host_only_keys():
     r = _data()
     ps = _per_step(r)
@@ -241,6 +248,7 @@ def _host_side_worker(rank, path, ws):
         dist.destroy_process_group()
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("ws", [2, 3])
 def test_host_counts_and_gain_mask(tmp_path, ws):
     mp.spawn(_host_side_worker, args=((tmp_path / "init").as_uri(), ws), nprocs=ws)
@@ -270,6 +278,7 @@ def _sync_worker(rank, path, ws):
         dist.destroy_process_group()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("ws", [2, 3])
 def test_sync_host_counts_bitwise(tmp_path, ws):
     mp.spawn(_sync_worker, args=((tmp_path / "init").as_uri(), ws), nprocs=ws)
@@ -315,11 +324,13 @@ def _parity_worker(rank, path, ws):
         dist.destroy_process_group()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("ws", [2, 3])
 def test_wave1_ddp_normal_step_parity(tmp_path, ws):
     mp.spawn(_parity_worker, args=((tmp_path / "init").as_uri(), ws), nprocs=ws)
 
 
+@pytest.mark.integration
 def test_wave1_single_normal_step_parity():
     """单进程：Muon 合并 + 附录 D.1 之外的单卡路径与原来逐位相同（单卡仍走 bad.item()）。"""
     torch.set_num_threads(1)
@@ -338,6 +349,7 @@ def test_wave1_single_normal_step_parity():
 
 # ---------------------------------------------------------------- L2-b
 
+@pytest.mark.integration
 def test_releaser_frees_in_background():
     class Big:
         pass

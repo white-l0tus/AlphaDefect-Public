@@ -120,6 +120,7 @@ def resume_kwargs(net):
 
 # ================================================================ 1. 끈 설정은 변하지 않는다 / 조립
 
+@pytest.mark.integration
 def test_off_is_bit_identical_and_ignores_blocks():
     obs, modes = _obs()
     blocks = attach_tc(obs)
@@ -146,6 +147,7 @@ def test_off_is_bit_identical_and_ignores_blocks():
     make_net(tc=0); assert FEAT.TACTICAL_CALC is False
 
 
+@pytest.mark.integration
 def test_assembly_rows_dedup_and_missing_block():
     obs, modes = _obs()
     obs = attach_tc(obs, seed=3)
@@ -175,6 +177,7 @@ def test_assembly_rows_dedup_and_missing_block():
         Ragged.from_obs([bad], modes[:1])
 
 
+@pytest.mark.unit
 def test_off_instances_have_unchanged_dict():
     """꺼진 설정: Obs·Ragged 인스턴스의 __dict__ 에 tac 키가 없다(리팩터 게이트가 vars() 로 해시하는 값이 예전과 같다). 켜면 키가 생긴다."""
     obs, modes = _obs()
@@ -185,6 +188,7 @@ def test_off_instances_have_unchanged_dict():
     assert dataclasses.replace(on[0], tac_glob=None, tac_cand=None).tac_glob is None
 
 
+@pytest.mark.unit
 def test_ragged_ops_carry_blocks():
     obs, modes = _obs()
     obs = attach_tc(obs, seed=5)
@@ -208,6 +212,7 @@ def test_ragged_ops_carry_blocks():
     Ragged.from_obs([obs[0], v], np.array([1, 1]))
 
 
+@pytest.mark.unit
 def test_dedup_violations_checker():
     from test_action_dedup import strikes_frame
     f = attach_tc([strikes_frame(4, 4)], seed=1)[0]
@@ -221,6 +226,7 @@ def test_dedup_violations_checker():
     assert TC.dedup_violations(Ragged.from_obs([dataclasses.replace(f, tac_cand=c)], np.ones(1))) == 1
 
 
+@pytest.mark.unit
 def test_block_masking_and_drop():
     g = np.arange(2 * TAC_GLOB, dtype=np.float32).reshape(2, TAC_GLOB) + 1
     c = np.arange(3 * TAC_CAND, dtype=np.float32).reshape(3, TAC_CAND) + 1
@@ -256,6 +262,7 @@ def test_block_masking_and_drop():
 
 # ================================================================ 2. 모델: 크기·0 초기화·0단계 항등·기울기
 
+@pytest.mark.integration
 def test_param_count_zero_init_and_rng_preserved():
     m = TC.TacticalCalcProj(256)
     assert sum(p.numel() for p in m.parameters()) == 13_312 == 52 * 256
@@ -274,6 +281,7 @@ def test_param_count_zero_init_and_rng_preserved():
         PolicyValueNet(mcfg(tc=2))
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("dc", [False, True])
 @pytest.mark.parametrize("arch", ["run9", "a1", "plain"])
 def test_step0_exact_identity(arch, dc):
@@ -298,6 +306,7 @@ def test_step0_exact_identity(arch, dc):
         on.forward_all(b_off)
 
 
+@pytest.mark.integration
 def test_nonzero_gradient_flow():
     net = make_net(0, dc=True, tc=1).train()
     with torch.no_grad():
@@ -314,6 +323,7 @@ def test_nonzero_gradient_flow():
     assert float(net.tc.dom.weight.grad[0].abs().sum()) == 0         # 권능 없음(0) 행은 padding_idx 라 기울기가 없다
 
 
+@pytest.mark.unit
 def test_dominion_index_clamps_and_padding_contributes_zero():
     m = TC.TacticalCalcProj(8)
     with torch.no_grad():
@@ -325,6 +335,7 @@ def test_dominion_index_clamps_and_padding_contributes_zero():
     assert not out[0].any() and torch.equal(out[1], m.dom.weight[3]) and torch.equal(out[2], m.dom.weight[12]) and torch.equal(out[3], m.dom.weight[12])
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("v4", [False, True])
 @torch.no_grad()
 def test_cuda_graph_runner_cpu_parity_nonzero_tc(v4):
@@ -354,6 +365,7 @@ def test_cuda_graph_runner_cpu_parity_nonzero_tc(v4):
     assert not stage.inputs["cand_tc"][n_cand:].any()
 
 
+@pytest.mark.integration
 def test_packed_attention_path_parity():
     from test_cand_attn import packed_cpu
     net = make_net(1, dc=True, tc=1, unified_cand=False, cand_attn=False, cand_edge_bias=False, cand_zero_sum=False)
@@ -369,6 +381,7 @@ def test_packed_attention_path_parity():
         torch.testing.assert_close(x, y, atol=2e-5, rtol=0)
 
 
+@pytest.mark.integration
 @pytest.mark.slow
 def test_compiled_forward_backward_cpu():
     net = make_net(2, dc=True, tc=1).train()
@@ -389,6 +402,7 @@ def test_compiled_forward_backward_cpu():
 
 # ================================================================ 3. 옵티마이저·재개 5곳
 
+@pytest.mark.unit
 def test_five_hooks_unit():
     base = {"public_value_head": True, "value_hl": True, "public_value_hl": True, "domain_calc": True}
     assert O.switch_groups_of(base)[-1] == "dc"
@@ -446,6 +460,7 @@ def _optimizers(net, cfg, schedule_free, blob=None):
     return adam, muon
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("schedule_free", [False, True])
 def test_lossless_resume_dc_checkpoint_into_tc(tmp_path, schedule_free):
     """dc 꼬리 그룹이 이미 있는 검사점(v8000_dc 형)에서 tc 를 켜고 재개: 기존 그룹(dc 포함)·상태 비트 보존, tc 는 맨 끝 새 그룹."""
@@ -530,6 +545,7 @@ def real_resume(tmp_path_factory):
     return ckpt, blob, res
 
 
+@pytest.mark.e2e
 def test_real_checkpoint_resume_bit_identical(real_resume):
     ckpt, blob, res = real_resume
     print(f"\n실물 재개 검사점: {ckpt}")
@@ -568,6 +584,7 @@ def test_real_checkpoint_resume_bit_identical(real_resume):
     assert_identical(a["opt"].state_dict()["state"], {k: v for k, v in b["opt"].state_dict()["state"].items() if k in a["opt"].state_dict()["state"]})
 
 
+@pytest.mark.e2e
 def test_real_checkpoint_step0_outputs_bit_identical(real_resume):
     ckpt, blob, res = real_resume
     n0, n1 = res[False]["net"], res[True]["net"]
@@ -588,6 +605,7 @@ def test_real_checkpoint_step0_outputs_bit_identical(real_resume):
         same(outs(a, b0), outs(b, b1), bytewise=True)
 
 
+@pytest.mark.e2e
 def test_real_checkpoint_one_step_gradients(real_resume):
     ckpt, blob, res = real_resume
     n0, n1 = res[False]["net"].train(), res[True]["net"].train()
@@ -613,6 +631,7 @@ def test_real_checkpoint_one_step_gradients(real_resume):
     n0.eval(); n1.eval()
 
 
+@pytest.mark.e2e
 def test_real_checkpoint_ema_path(real_resume):
     """EMA 소비 경로(설계서 7절 3번): train.build_side_models 의 ema 가 tc.* 에서 현재 파라미터(0)로 시작하고 기존 키는 검사점 ema 그대로다."""
     ckpt, blob, res = real_resume
@@ -633,6 +652,7 @@ def test_real_checkpoint_ema_path(real_resume):
     assert all(float(outs_[True][k].abs().sum()) == 0 for k in ("tc.glob.weight", "tc.cand.weight", "tc.dom.weight"))
 
 
+@pytest.mark.e2e
 def test_real_checkpoint_contract_fingerprint_unchanged():
     ck = V8000
     if not ck.exists():
@@ -654,6 +674,7 @@ def _blob(dc=False, tc=0, character=None):
     return {"config": cfg, "obs_format": 27, "version": 1}
 
 
+@pytest.mark.unit
 def test_contract_fingerprint_invariant_when_off():
     """tactical_calc=0 이면 기존 지문이 기준 커밋 f342b24 에서 계산한 값과 비트 단위로 같다(골든)."""
     for dc in (False, True):
@@ -669,6 +690,7 @@ def test_contract_fingerprint_invariant_when_off():
     assert EvalContract.from_checkpoint(blob).fingerprint() == GOLDEN_FP["dc1"]
 
 
+@pytest.mark.integration
 def test_contract_tactical_on_and_ablation_override():
     c0 = EvalContract.from_checkpoint(_blob(True, 0, "FOOL"))
     c1 = EvalContract.from_checkpoint(_blob(True, 1, "FOOL"))
@@ -704,6 +726,7 @@ def _runner(tc, seed=0, d=32, tmp=None):
     return PolicyRunner(net, contract, device="cpu"), net
 
 
+@pytest.mark.integration
 def test_policy_runner_blocks_contract_and_ablation():
     from sts2eval.policy import FrameError
     runner, net = _runner(1)
@@ -732,6 +755,7 @@ def test_policy_runner_blocks_contract_and_ablation():
     off_runner.forward(frames, kinds)                                      # 블록이 실려 있어도 무시한다
 
 
+@pytest.mark.integration
 def test_adinfer_hello_bytes_and_batchpolicy_frames(tmp_path):
     from sts2eval.policy_batch import BatchPolicy
     h1 = b"ADINFER1" + struct.pack("<III", 34, 22, 14)
@@ -803,6 +827,7 @@ def _frames27(k=3):
     return frames
 
 
+@pytest.mark.unit
 def test_wire_decode_batch_off_and_on():
     from sts2env.rust_collector import decode_batch
     frames = attach_tc(_frames27(), seed=9)
@@ -845,6 +870,7 @@ def test_wire_decode_batch_off_and_on():
         decode_batch(make_body(frames, ids, section=(bad, c)), set(ids), tactical_calc=True)
 
 
+@pytest.mark.integration
 def test_wire_envpool_decoder_matches():
     from sts2eval.envpool import _decode_envd
     frames = attach_tc(_frames27(2), seed=4)
@@ -861,6 +887,7 @@ def test_wire_envpool_decoder_matches():
         _decode_envd(make_body(frames, ids, section=(g, c)), set(ids), False)
 
 
+@pytest.mark.unit
 def test_single_frame_extra_tac_parse():
     g = np.arange(TAC_GLOB, dtype=np.float32)
     c = np.ones((2, TAC_CAND), np.float32)
@@ -872,6 +899,7 @@ def test_single_frame_extra_tac_parse():
             P.parse_tac(bad, 2)
 
 
+@pytest.mark.unit
 def test_frame_guard_checks_blocks():
     from sts2eval.envpool import FrameGuard, FrameGuardError
     from sts2eval.contract import EpisodeKind
@@ -917,6 +945,7 @@ def subprocess_devnull():
     return subprocess.DEVNULL
 
 
+@pytest.mark.integration
 def test_collector_configure_and_reset_requests(monkeypatch, tmp_path):
     cfgs = {}
     for tc in (0, 1):
@@ -934,6 +963,7 @@ def test_collector_configure_and_reset_requests(monkeypatch, tmp_path):
     assert {k: v for k, v in on_pending.items() if k != "tactical_calc"} == off_pending
 
 
+@pytest.mark.integration
 def test_collector_recv_ready_decodes_and_drops_blocks(monkeypatch, tmp_path):
     frames = attach_tc(_frames27(2), seed=6)
     ids = [0, 1]
@@ -957,6 +987,7 @@ def test_collector_recv_ready_decodes_and_drops_blocks(monkeypatch, tmp_path):
 
 # ================================================================ 7. 설정·교사·기타 배선
 
+@pytest.mark.unit
 def test_train_config_flags_and_teacher():
     base = ["--env-backend", "rust", "--eval-runs", "0"]
     cfg = TrainConfig.from_args(base + ["--model-tactical-calc", "1", "--tac-drop-p", "0.05"])
@@ -978,6 +1009,7 @@ def test_train_config_flags_and_teacher():
         build_teacher({"config": {"model": {**dataclasses.asdict(net.cfg), "tactical_calc": 1}}, "state": {}}, net.cfg, "cpu")
 
 
+@pytest.mark.integration
 def test_infer_socket_refuses_blocks():
     from sts2rl.infer import encode_ragged
     obs, modes = _obs()
@@ -986,6 +1018,7 @@ def test_infer_socket_refuses_blocks():
         encode_ragged(Ragged.from_obs(attach_tc(obs), modes))
 
 
+@pytest.mark.integration
 def test_shm_and_bridge_roundtrip_carry_blocks():
     from sts2rl import bridge
     from sts2rl.shm_batch import _shm_collect, _shm_restore
@@ -1032,6 +1065,7 @@ def _run(win=False, died=True, turns=(), last=0, **kw):
     return {"win": win, "stuck": False, "floor": 10, "act": 1, "died_in_combat": died, "last_combat": last, "turns": list(turns), "by_dom": {}, "frames": 3, **kw}
 
 
+@pytest.mark.unit
 def test_census_classify_runs():
     T = _census()
     # 놓친 생존 계획(카드 계획이 있었는데 사망): eot_lethal=0, 한 스텝 생존 없음 → 다중 카드
@@ -1061,6 +1095,7 @@ def test_census_classify_runs():
     assert not any(T.classify_run(_run(win=True, died=False, turns=[_turn(0, 0, g8=0.0)])).values())
 
 
+@pytest.mark.unit
 def test_census_verdict_no_go_and_go():
     T = _census()
     rng = np.random.default_rng(0)
@@ -1083,6 +1118,7 @@ def test_census_verdict_no_go_and_go():
     assert "NO-GO" not in T.render(s2) and "NO-GO" in T.render(s)
 
 
+@pytest.mark.unit
 def test_census_info_gain_detects_explained_residual():
     T = _census()
     rng = np.random.default_rng(1)
@@ -1098,6 +1134,7 @@ def test_census_info_gain_detects_explained_residual():
     assert T.info_gain(runs[:10])["delta_r2"] is None                   # 표본이 작으면 건너뛴다
 
 
+@pytest.mark.integration
 def test_census_hook_turns_corrections_and_cli(tmp_path):
     T = _census()
     hook = T.make_hook()
@@ -1180,6 +1217,7 @@ class _FakePool:
         pass
 
 
+@pytest.mark.integration
 def test_census_run_end_to_end_with_fake_pool(tmp_path, monkeypatch):
     """`tactical_census run`: 풀 계약만 tactical_calc=1(Rust 가 블록을 낸다), 정책 계약·행동은 체크포인트 그대로(블록을 읽지 않는다)."""
     import sts2eval.envpool as EP
@@ -1224,6 +1262,7 @@ def test_census_run_end_to_end_with_fake_pool(tmp_path, monkeypatch):
         T.main(["run", "--ckpt", str(ck1), "--out", str(tmp_path / "x"), "--runs", "1"])
 
 
+@pytest.mark.unit
 def test_census_seeds_deterministic_and_outside_pools():
     T = _census()
     a, b = T.census_seeds(50), T.census_seeds(50)

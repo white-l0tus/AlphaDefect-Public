@@ -31,6 +31,8 @@ from sts2rl.optim_step import guarded_step  # noqa: E402
 from refactor_gate import replay as RP  # noqa: E402
 from refactor_gate.common import SCALE_MODEL, run10_config  # noqa: E402
 
+pytestmark = pytest.mark.integration
+
 CPU = torch.device("cpu")
 
 

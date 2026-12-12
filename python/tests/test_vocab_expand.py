@@ -28,6 +28,8 @@ from refactor_gate.common import SCALE_MODEL, run10_config  # noqa: E402
 from test_cand_attn import randomize_zero  # noqa: E402
 from test_v4_a1_arch import batch, v4_obs  # noqa: E402
 
+pytestmark = pytest.mark.integration
+
 CPU = torch.device("cpu")
 OLD, NEW = 4096, 4096 + 16
 # 어휘 표를 전부 만드는 설정(fut_emb 는 future_content, orc_emb 는 oracle)

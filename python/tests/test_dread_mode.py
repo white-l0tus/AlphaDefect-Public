@@ -47,6 +47,7 @@ PREP = _tool()
 
 # ---------------------------------------------------------------- 설정
 
+@pytest.mark.unit
 def test_config_game_mode_default_and_dread(tmp_path):
     d = TrainConfig.from_args([])
     assert d.game_mode == "standard" and d.mode_flags() == {}
@@ -57,6 +58,7 @@ def test_config_game_mode_default_and_dread(tmp_path):
     assert TrainConfig.from_args(["--config", str(p)]).game_mode == "dread"
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("argv", [["--game-mode", "Dread"], ["--game-mode", "hard"]])
 def test_config_game_mode_rejected(argv):
     with pytest.raises(SystemExit):
@@ -69,6 +71,7 @@ def _banes(spec: dict) -> int:
     return sum(d["id"] == "ASCENDERS_BANE" for d in spec["deck"])
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("mode", ["standard", "dread"])
 def test_curriculum_ascenders_bane_count(mode):
     cur = CombatCurriculum(Catalog(), CurriculumConfig.for_character("FOOL", game_mode=mode), seed=5)
@@ -80,6 +83,7 @@ def test_curriculum_ascenders_bane_count(mode):
     assert all(acts == {0, 1, 2} for acts in seen.values())
 
 
+@pytest.mark.unit
 def test_curriculum_below_asc5_has_no_bane():
     cur = CombatCurriculum(Catalog(), CurriculumConfig.for_character("FOOL", ascension=0), seed=5)
     assert all(_banes(cur.sample(1.0)) == 0 for _ in range(20))
@@ -115,6 +119,7 @@ def _actor_requests(tmp_path, monkeypatch, mode: str, chain: bool) -> list[dict]
     return env.sent
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("chain", [False, True])
 def test_actor_reset_requests_carry_game_mode(tmp_path, monkeypatch, chain):
     dread = _actor_requests(tmp_path, monkeypatch, "dread", chain)
@@ -141,6 +146,7 @@ def _eval_requests(tmp_path, monkeypatch, mode: str) -> list[tuple]:
     return put
 
 
+@pytest.mark.integration
 def test_evaluator_reset_requests_carry_game_mode(tmp_path, monkeypatch):
     dread = _eval_requests(tmp_path, monkeypatch, "dread")
     assert [t[2] for t in dread] == ["run", "run", "combat", "combat", "exam"]
@@ -155,6 +161,7 @@ def test_evaluator_reset_requests_carry_game_mode(tmp_path, monkeypatch):
 RAW = {"name": "x", "backend": "csharp", "seeds": ["A"], "weights": "state"}
 
 
+@pytest.mark.unit
 def test_spec_game_mode():
     std = parse_spec(RAW)
     assert std.game_mode == "standard" and "game_mode" not in std.as_dict()
@@ -164,12 +171,14 @@ def test_spec_game_mode():
     assert parse_spec({k: v for k, v in dread.as_dict().items() if v is not None}).fingerprint() == dread.fingerprint()
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("extra", [{"game_mode": "hard"}, {"game_mode": "dread", "ascension": 9}])
 def test_spec_game_mode_rejected(extra):
     with pytest.raises(SpecError):
         parse_spec({**RAW, **extra})
 
 
+@pytest.mark.integration
 def test_val1000_dread_spec_matches_standard_conditions():
     std, dread = load_spec(SPECS / "val1000_csharp.toml"), load_spec(SPECS / "val1000_dread_csharp.toml")
     assert std.game_mode == "standard" and dread.game_mode == "dread"
@@ -179,6 +188,7 @@ def test_val1000_dread_spec_matches_standard_conditions():
     assert drop(std.limits) == drop(dread.limits) and drop(std.override) == drop(dread.override)
 
 
+@pytest.mark.unit
 def test_reset_request_game_mode():
     c = EvalContract.from_checkpoint({"config": {"model": {}, "character": "FOOL"}, "obs_format": 27})
     std = c.reset_request(ResetSpec(EpisodeKind.RUN, "S"), CAPS_CSHARP)
@@ -195,6 +205,7 @@ def test_reset_request_game_mode():
         ResetSpec(EpisodeKind.RUN, "S", ascension=0, game_mode="dread")
 
 
+@pytest.mark.integration
 def test_unit_passes_game_mode_to_driver():
     got = []
     u = object.__new__(Unit)
@@ -204,6 +215,7 @@ def test_unit_passes_game_mode_to_driver():
     assert [(t.seed, t.game_mode) for t in got] == [("A", "dread")]
 
 
+@pytest.mark.integration
 def test_tripwire_ignores_standard_sidecar_for_dread(tmp_path):
     ckpt = tmp_path / "c.pt"
     Path(str(ckpt) + ".val1000.json").write_text(json.dumps({"win_rate": 0.8}))
@@ -241,12 +253,14 @@ def _blob(kw: dict, tmp_path: Path, keys=("sf_x", "ema")) -> tuple[Path, dict]:
     return p, blob
 
 
+@pytest.mark.integration
 def test_vocab_ids_are_line_numbers():
     ids = _ids()
     vocab = Catalog().vocab
     assert len(ids) == 8 and all(vocab[i] == k for k, i in ids.items())
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("kw,tables", [(SHARED, ("sid_emb.weight", "fut_emb.weight")),
                                        ({}, ("id_emb.weight", "aux_emb.weight", "cand_id_emb.weight"))])
 def test_prep_zeroes_rows_and_drops_optimizer_state(tmp_path, kw, tables):
@@ -274,6 +288,7 @@ def test_prep_zeroes_rows_and_drops_optimizer_state(tmp_path, kw, tables):
     assert src.read_bytes() == before
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("keys,used", [(("ema",), "ema"), ((), "state")])
 def test_prep_weight_fallback(tmp_path, keys, used):
     _, blob = _blob(SHARED, tmp_path, keys)
@@ -283,6 +298,7 @@ def test_prep_weight_fallback(tmp_path, keys, used):
     assert torch.equal(new["state"][k], blob[used][k])
 
 
+@pytest.mark.integration
 def test_prep_refuses_dread_checkpoint(tmp_path):
     _, blob = _blob(SHARED, tmp_path)
     blob["config"]["game_mode"] = "dread"
@@ -297,6 +313,7 @@ def _outputs(state: dict, obs, modes):
         return [t.clone() for t in net.forward_phi(batch(obs, modes))]
 
 
+@pytest.mark.integration
 def test_prep_keeps_standard_outputs_and_changes_dread_inputs(tmp_path):
     _, blob = _blob(SHARED, tmp_path)
     new, _ = PREP.prepare(blob, list(_ids().values()))
@@ -312,6 +329,7 @@ def test_prep_keeps_standard_outputs_and_changes_dread_inputs(tmp_path):
     assert not torch.equal(a[0], b[0])
 
 
+@pytest.mark.integration
 def test_prepared_checkpoint_resumes_with_optimizer_warmup(tmp_path):
     src, blob = _blob(SHARED, tmp_path)
     out = tmp_path / "latest.pt"
@@ -325,6 +343,7 @@ def test_prepared_checkpoint_resumes_with_optimizer_warmup(tmp_path):
     assert not rs.ema_loaded["sid_emb.weight"][list(_ids().values())].any()
 
 
+@pytest.mark.unit
 def test_dread_rust_backend_accepted():
     cfg = TrainConfig.from_args(["--game-mode", "dread", "--env-backend", "rust"])
     assert cfg.game_mode == "dread" and cfg.env_backend == "rust"

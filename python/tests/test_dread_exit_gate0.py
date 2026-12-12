@@ -25,6 +25,7 @@ DREAD_CKPT = os.environ.get("STS2_DREAD_CKPT") or "/home/bluearan/v5000_export/c
 
 # ---------------------------------------------------------------- 통계·판정·시드
 
+@pytest.mark.unit
 def test_paired_stats():
     s = g0.paired_stats([1.0, 0.5, 0.0, 1.0], [0.0, 0.5, 0.0, 0.0])
     d = np.array([1.0, 0.0, 0.0, 1.0])
@@ -37,6 +38,7 @@ def test_paired_stats():
         g0.paired_stats([], [])
 
 
+@pytest.mark.unit
 def test_gate0_verdict():
     good = [0.05, 0.07] * 25
     v = g0.gate0_verdict(good)
@@ -52,6 +54,7 @@ def test_gate0_verdict():
     json.dumps(empty, allow_nan=False)
 
 
+@pytest.mark.unit
 def test_crn_seeds_disjoint_and_deterministic():
     for step in range(50):
         s1, s2, hold = g0.crn_seeds("EXITG00000001", step, 6, 10, 32)
@@ -62,6 +65,7 @@ def test_crn_seeds_disjoint_and_deterministic():
     assert g0.crn_seeds("EXITG00000001", 0, 6, 10, 32) != g0.crn_seeds("EXITG00000002", 0, 6, 10, 32)
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("prefix", ["W1", "RV1", "val", "CANARY", "EVAL"])
 def test_eval_seeds_rejected(prefix, tmp_path):
     with pytest.raises(hard_case.HardCaseError):
@@ -71,6 +75,7 @@ def test_eval_seeds_rejected(prefix, tmp_path):
     assert not (tmp_path / "o").exists()
 
 
+@pytest.mark.unit
 def test_eval_pool_seed_rejected(monkeypatch):
     monkeypatch.setattr(hard_case, "eval_pool_seeds", lambda: frozenset({"POOL0000005"}))
     assert g0.run_seed("POOL", 4) == "POOL0000004"
@@ -80,6 +85,7 @@ def test_eval_pool_seed_rejected(monkeypatch):
         g0.run_seed("W", 1000000)      # 이어 붙여 생기는 W1 접두사
 
 
+@pytest.mark.unit
 def test_target_rooms():
     rooms = frozenset({"Boss", "Elite"})
     assert g0.is_target_room("Elite", 0, rooms) and not g0.is_target_room("Elite", 1, rooms)
@@ -96,6 +102,7 @@ def _frame(**kw):
 DEATHS = (_frame(done=True), _frame(stuck=True), _frame(num_actions=0), _frame(done=True, victory=True, stuck=True))
 
 
+@pytest.mark.unit
 def test_resolve_score_head():
     assert g0.resolve_score_head("auto", True, True) == "surv_win"
     assert g0.resolve_score_head("auto", False, True) == "v_pub"
@@ -106,6 +113,7 @@ def test_resolve_score_head():
     assert g0.parse_args(["--ckpt", "c", "--out", "o"]).score_head == "auto"
 
 
+@pytest.mark.unit
 def test_surv_win_scale():
     terminal = g0.terminal_scores("surv_win", {"victory_reward": 2.0, "act3_boss2_reward": 2.0})
     assert terminal == (0.0, 1.0)
@@ -120,6 +128,7 @@ def test_surv_win_scale():
     assert p[1:4] == pytest.approx(1 / (1 + np.exp([2.0, 0.0, -3.0])))
 
 
+@pytest.mark.unit
 def test_v_pub_scale():
     terminal = g0.terminal_scores("v_pub", {"victory_reward": 2.0, "act3_boss2_reward": 2.0})
     assert terminal == (-1.0, 4.0) and g0.terminal_scores("v_pub", {}) == (-1.0, 1.0)
@@ -129,6 +138,7 @@ def test_v_pub_scale():
     assert g0.terminal_score(_frame(done=True), "v_pub", terminal) < -0.5        # 음수 V_pub 생존이 죽음보다 위
 
 
+@pytest.mark.integration
 def test_rollout_step_cap_scores_as_death():
     o = _frame(in_combat=True, combats_won=0, decision=DecisionKind.COMBAT)
     for head in ("surv_win", "v_pub"):
@@ -140,6 +150,7 @@ def test_rollout_step_cap_scores_as_death():
         assert stop.value.value[0] == cfg["terminal"][0]
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("cuda_graph", [False, True])
 def test_surv_win_policy_reads_final_clear_logit(monkeypatch, cuda_graph):
     """surv_win 정책은 --cuda-graph여도 BucketNet 없이 일반 전방의 surv[:, 3]을 값으로 낸다."""
@@ -180,6 +191,7 @@ def _run_audit(monkeypatch, table, *, score_head="surv_win", thresholds=(0.04, 0
     return (*stop.value.value, calls, seeds)
 
 
+@pytest.mark.integration
 def test_audit_root_emits_and_shares_crn_seeds(monkeypatch):
     value = {5: 0.2, 1: 0.5, 2: 0.9}
     res, ok, calls, (s1, s2, hold) = _run_audit(monkeypatch, lambda a, s: (value[a] + (s % 7) * 1e-3, value[a]))
@@ -191,6 +203,7 @@ def test_audit_root_emits_and_shares_crn_seeds(monkeypatch):
     assert res["rollouts"] == len(calls) == 3 * 6 + 2 * 10 + 2 * 32
 
 
+@pytest.mark.integration
 def test_audit_root_filters(monkeypatch):
     res, ok, calls, _ = _run_audit(monkeypatch, lambda a, s: (0.5 if a == 5 else 0.52, 0.5))
     assert not ok and not res["stage2"] and len(calls) == 18           # 1단계 이득 < 0.03
@@ -205,6 +218,8 @@ def test_audit_root_filters(monkeypatch):
 
 # ---------------------------------------------------------------- 실엔진
 
+@pytest.mark.e2e
+@pytest.mark.experimental
 def test_fool_envd_snapshot_probe():
     """현재 fool-envd에는 snapshot/restore가 없다. 생기면 사유가 None이 되고 --engine auto가 그것을 쓴다."""
     if not os.access(ENVD, os.X_OK):
@@ -255,6 +270,8 @@ def _play(engine, game_of, tmp_path):
     return events
 
 
+@pytest.mark.e2e
+@pytest.mark.experimental
 def test_engine_dread_crn_rollout_end_to_end(tmp_path):
     """공포 모드 첫 전투: 같은 reseed는 같은 롤아웃, 다른 reseed는 다른 뽑기, 감사 뒤의 본 런은 감사 없는 런과 같다."""
     engine = _engine()
@@ -310,6 +327,8 @@ def test_engine_dread_crn_rollout_end_to_end(tmp_path):
     assert not any(k == "engine_error" for k, _ in audited + plain)
 
 
+@pytest.mark.e2e
+@pytest.mark.experimental
 def test_cli_with_dread_checkpoint(tmp_path):
     """실제 공포 체크포인트로 CLI 전체(spawn 워커, 기록, 요약). 문턱을 낮춰 1단계를 넘은 국면은 모두 방출한다."""
     if not os.path.isfile(DREAD_CKPT):
@@ -397,6 +416,7 @@ def _sig(x):
 
 # ---- 7. joint 롤아웃
 
+@pytest.mark.integration
 def test_joint_rollout_runs_through_second_boss():
     nets: list = []
     root = _fo(combats_won=0)
@@ -409,6 +429,7 @@ def test_joint_rollout_runs_through_second_boss():
     assert all(r.get("rewards") is True for k, r in log if k == "env" and r["op"] == "restore")
 
 
+@pytest.mark.integration
 def test_joint_rollout_death_and_stuck_score_zero():
     for end in (_fo(done=True, victory=False, num_actions=0), _fo(stuck=True), _fo(num_actions=0)):
         script = [*JOINT_SCRIPT[:4], end]
@@ -416,6 +437,7 @@ def test_joint_rollout_death_and_stuck_score_zero():
         assert roll.score == 0.0 and roll.b1 == pytest.approx(_sig(2.0))                        # 1보스는 넘겼어도 2보스에서 죽으면 0
 
 
+@pytest.mark.integration
 def test_joint_rollout_step_cap_counts_as_stuck():
     forever = (_fo(num_actions=2) for _ in range(500))
     roll, _ = _pump(g0.rollout2(_fo(), 0, 5, _cfg2(max_combat_steps=3), "joint"), forever, [])
@@ -426,6 +448,7 @@ def test_joint_rollout_step_cap_counts_as_stuck():
     assert roll.capped and roll.steps == 17
 
 
+@pytest.mark.integration
 def test_combat_mode_stops_at_first_boss_and_scores_by_pcal():
     nets: list = []
     roll, _ = _pump(g0.rollout2(_fo(), 1, 7, _cfg2(), "combat"), list(JOINT_SCRIPT), nets)
@@ -435,6 +458,7 @@ def test_combat_mode_stops_at_first_boss_and_scores_by_pcal():
     assert g0.score_scale("A3B1", "joint") == "terminal" and g0.score_scale("A3B2", "combat") == "terminal" and g0.score_scale("A1E", "combat") == "p_cal"
 
 
+@pytest.mark.integration
 def test_rollout_first_move_ends_combat_gives_after_equal_score():
     roll, _ = _pump(g0.rollout2(_fo(), 0, 1, _cfg2(), "combat"), [_fo(in_combat=False, combats_won=1, num_actions=2, z=-1.0)], [])
     assert roll.score == roll.after == pytest.approx(_sig(-1.0)) and roll.steps == 1
@@ -442,6 +466,7 @@ def test_rollout_first_move_ends_combat_gives_after_equal_score():
     assert roll.score == roll.after == 0.0
 
 
+@pytest.mark.unit
 def test_scorer_uses_act_bucket_and_bosses_beaten():
     cal = et.PwinCalibrator({"act1": (1.0, -1.0, 9), "act2": (1.0, -2.0, 9), "act3_pre": (1.0, -3.0, 9), "act3_post_b1": (1.0, -4.0, 9)},
                             (1.0, 0.0, 0))
@@ -473,6 +498,7 @@ def _audit(monkeypatch, table, stratum="A1E", *, scope="stage2_loose", mode="com
     return (*stop.value.value, calls, seeds, scfg)
 
 
+@pytest.mark.integration
 def test_audit_all_candidates_pruned_ends_root(monkeypatch):
     res, ok, calls, seeds, scfg = _audit(monkeypatch, lambda a, s: (0.9, 0.9) if a == 5 else (0.5, 0.5))    # 비탐욕 전부 −0.4
     assert not ok and res["a_best"] is None and not res["stage2"] and res["pruned"] == [1, 2, 3]
@@ -480,6 +506,7 @@ def test_audit_all_candidates_pruned_ends_root(monkeypatch):
     assert [s for a, s in calls if a == 5] == seeds["m1"][:scfg.m1a]
 
 
+@pytest.mark.integration
 def test_audit_pruned_candidates_skip_m1b(monkeypatch):
     val = {5: 0.5, 1: 0.2, 2: 0.6, 3: 0.52}       # 1번은 −0.3로 m1a 뒤 가지치기
     res, ok, calls, seeds, scfg = _audit(monkeypatch, lambda a, s: (val[a], val[a]))
@@ -490,6 +517,7 @@ def test_audit_pruned_candidates_skip_m1b(monkeypatch):
     assert res["a_best"] == 2 and res["gain_s1"] == pytest.approx(0.1)
 
 
+@pytest.mark.integration
 def test_audit_emits_with_stratum_thresholds_and_loose_holdout(monkeypatch):
     val = {5: 0.4, 1: 0.45, 2: 0.6, 3: 0.4}
     res, ok, calls, seeds, scfg = _audit(monkeypatch, lambda a, s: (val[a] + (s % 5) * 1e-4, val[a]))
@@ -509,6 +537,7 @@ def test_audit_emits_with_stratum_thresholds_and_loose_holdout(monkeypatch):
     assert not ok and not res["stage2"] and res["gain_s1"] < 0.02                                    # gain_s1 문턱 미달: 2단계 없음
 
 
+@pytest.mark.unit
 def test_audit_dv_cal_must_be_positive(monkeypatch):
     val = {5: 0.4, 1: 0.5, 2: 0.6, 3: 0.4}
     res, ok, _, _, _ = _audit(monkeypatch, lambda a, s: (val[a], 0.5 if a != 2 else 0.45))        # 첫 수 직후 p_cal이 내려간다
@@ -528,6 +557,7 @@ def _stage3_table(seeds, g_s1, g_s2, g_s3):
     return table
 
 
+@pytest.mark.integration
 def test_stage3_runs_once_on_border_and_judges_on_all_seeds(monkeypatch):
     """gain_all은 문턱을 넘고 1.0 ≤ t_all < 2.0이면 m3 세계를 더해 전체로 다시 판정한다(1회 한정)."""
     scfg = et.STRATUM_CFG["A1E"]
@@ -551,6 +581,7 @@ def test_stage3_runs_once_on_border_and_judges_on_all_seeds(monkeypatch):
     assert ok and not res["stage3"] and "scores_stage3" not in res
 
 
+@pytest.mark.integration
 def test_binary_scale_joint_audit_uses_stratum_thresholds(monkeypatch):
     """A3B2(이진 점수, 18세계 = m1 6 + m2 12): 순 뒤집힘 3개 통과, 2개는 3단계(m3)로 넘어간다."""
     def table(flips):
@@ -615,6 +646,7 @@ def _drive_fake(ctl, n_envs=4, roots_per_run=2, group_of=None):
     return log
 
 
+@pytest.mark.unit
 def test_stop_rule_max_runs_and_completion():
     s = _shared()
     ctl = g0.RunControl(s, min_runs=3, max_runs=11, quotas={"A1": 1, "A2": 1, "A3": 1}, abort_roots=10 ** 9)
@@ -623,6 +655,7 @@ def test_stop_rule_max_runs_and_completion():
     assert not s["truncated"].value
 
 
+@pytest.mark.unit
 def test_stop_rule_quota_met_stops_new_runs_after_min_runs():
     s = _shared()
     ctl = g0.RunControl(s, min_runs=8, max_runs=100, quotas={"A1": 1, "A2": 1, "A3": 1}, abort_roots=10 ** 9)
@@ -632,6 +665,7 @@ def test_stop_rule_quota_met_stops_new_runs_after_min_runs():
     assert min(s["rec_A1"].value, s["rec_A2"].value, s["rec_A3"].value) >= 1
 
 
+@pytest.mark.unit
 def test_stop_rule_min_runs_not_reached_keeps_starting_even_if_quota_met():
     s = _shared()
     s["rec_A1"].value = s["rec_A2"].value = s["rec_A3"].value = 99
@@ -645,6 +679,7 @@ def test_stop_rule_min_runs_not_reached_keeps_starting_even_if_quota_met():
     assert s2["started"].value == s2["completed"].value == 9
 
 
+@pytest.mark.integration
 def test_abort_roots_truncates_but_completes_runs_and_marks_invalid():
     s = _shared()
     ctl = g0.RunControl(s, min_runs=1, max_runs=5, quotas={"A1": 99, "A2": 99, "A3": 99}, abort_roots=7)
@@ -659,6 +694,7 @@ def test_abort_roots_truncates_but_completes_runs_and_marks_invalid():
     assert not v["ok"] and "truncated" in v["reasons"][0]
 
 
+@pytest.mark.unit
 def test_validity_rules():
     c = g0.new_counts()
     c.update(roots=1000, rollouts=100000)
@@ -675,6 +711,7 @@ def test_validity_rules():
     assert g0.validity({**c, "truncated_runs": 1}, **ok)["ok"] is False
 
 
+@pytest.mark.unit
 def test_tally_counts_triggers_and_strata():
     c = g0.new_counts()
     g0.tally(c, "fight", {"stratum": "A1E", "filter_pass": True, "sampled": True, "audited": True})
@@ -687,6 +724,7 @@ def test_tally_counts_triggers_and_strata():
     json.dumps(c, allow_nan=False)
 
 
+@pytest.mark.unit
 def test_summarize_end_to_end_with_synthetic_records():
     rng = np.random.default_rng(0)
     recs = []
@@ -712,6 +750,7 @@ def test_summarize_end_to_end_with_synthetic_records():
 
 # ---- 10. 시드
 
+@pytest.mark.unit
 def test_crn_seeds5_exposed_and_v1_unchanged():
     s = g0.crn_seeds("EXITG00000001", 5, 6, 10, 32)
     assert len(s) == 3                                                                      # v1 3구간은 그대로
@@ -719,6 +758,7 @@ def test_crn_seeds5_exposed_and_v1_unchanged():
     assert set(five) == {"m1", "m2", "m3", "holdout", "truth"} and len({x for v in five.values() for x in v}) == 88
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("prefix", ["W1", "RV1", "val", "CANARY", "EVAL"])
 def test_eval_seeds_rejected_protocol2(prefix, tmp_path):
     with pytest.raises(SystemExit):
@@ -730,6 +770,7 @@ def test_eval_seeds_rejected_protocol2(prefix, tmp_path):
     g0.check_prefix(g0.CAL_PREFIX, 0)
 
 
+@pytest.mark.unit
 def test_parse_args_protocol_split():
     a = g0.parse_args(["--ckpt", "c", "--out", "o"])
     assert (a.protocol, a.seed_prefix, a.min_runs, a.max_runs, a.joint_double_boss, a.holdout_scope) == (2, "EXITG0V2", 400, 1200, "on", "stage2_loose")
@@ -746,6 +787,7 @@ def test_parse_args_protocol_split():
         g0.parse_args(["--ckpt", "c", "--out", "o", "--gpu-share", "0"])
 
 
+@pytest.mark.unit
 def test_truth_tasks_pick_a1_a2_only():
     recs = [{"run_id": f"r{i}", "step": i, "group": ("A1", "A2", "A3")[i % 3], "stratum": ("A1E", "A2B", "A3B2")[i % 3], "reset": {"op": "reset"},
              "actions": [0, 1], "obs": {"header": [1, 2]}, "a0": 0, "a_best": 1, "combat_id": f"r{i}:3", "holdout": {"mean": 0.05}} for i in range(90)]
@@ -759,6 +801,7 @@ def test_truth_tasks_pick_a1_a2_only():
 
 # ---- 정책(surv)
 
+@pytest.mark.integration
 @pytest.mark.parametrize("cuda_graph", [False, True])
 def test_make_policy2_returns_surv_rows(monkeypatch, cuda_graph):
     """CPU에서는 --cuda-graph여도 eager 전방의 surv를 낸다(CUDA에서만 BucketNet)."""
@@ -829,6 +872,8 @@ def _play2(engine, game_of, tmp_path, log_reqs=None):
     return events
 
 
+@pytest.mark.e2e
+@pytest.mark.experimental
 @pytest.mark.parametrize("kind", ["csharp", "rust"])
 def test_engine_v2_rollouts_use_rewards_true_and_audit_matches_plain_run(tmp_path, kind):
     """v2 롤아웃은 restore에 rewards: true, keep_top: true를 보내고, 같은 reseed는 같은 롤아웃이며, 감사 뒤의 본 런은 감사 없는 런과 같다."""
@@ -875,6 +920,8 @@ def test_engine_v2_rollouts_use_rewards_true_and_audit_matches_plain_run(tmp_pat
     assert not any(p["audited"] for k, p in plain if k == "fight")                                      # 감사 창구가 닫힌 런은 감사하지 않는다
 
 
+@pytest.mark.e2e
+@pytest.mark.experimental
 @pytest.mark.parametrize("kind", ["csharp", "rust"])
 def test_engine_v2_probe_and_calib_game(tmp_path, kind):
     engine = _adapter_cmd(kind)
@@ -889,6 +936,7 @@ def test_engine_v2_probe_and_calib_game(tmp_path, kind):
         assert y in (0, 1) and math.isfinite(z)
 
 
+@pytest.mark.unit
 def test_find_rust_single_cmd():
     assert runtime.rust_single_cmd("/x/fool-alphadefect-adapter") == ["/x/fool-alphadefect-adapter", "frames"]
 
@@ -905,6 +953,8 @@ def _write_calibration(out, ckpt):
     return out / "calibrator.json"
 
 
+@pytest.mark.e2e
+@pytest.mark.experimental
 def test_cli_v2_calibration_gate_blocks_audit(tmp_path):
     """보정 사전 패스를 아주 작게 돌리면 표본이 모자라 게이트가 막고, 감사는 시작하지 않는다(INVALID)."""
     if not os.path.isfile(DREAD_CKPT):
@@ -921,6 +971,8 @@ def test_cli_v2_calibration_gate_blocks_audit(tmp_path):
     assert cal.ckpt_sha256 and cal.sha() == s["calibration"]["calibrator_sha"]
 
 
+@pytest.mark.e2e
+@pytest.mark.experimental
 def test_cli_v2_wrong_checkpoint_calibrator_rejected(tmp_path):
     if not os.path.isfile(DREAD_CKPT):
         pytest.skip("공포 체크포인트 없음(STS2_DREAD_CKPT)")
@@ -931,6 +983,8 @@ def test_cli_v2_wrong_checkpoint_calibrator_rejected(tmp_path):
         g0.main(["--ckpt", DREAD_CKPT, "--out", str(tmp_path / "o"), "--engine", "csharp", "--calibrator", str(tmp_path / "calibrator.json")])
 
 
+@pytest.mark.e2e
+@pytest.mark.experimental
 def test_cli_v2_audit_smoke_with_abort(tmp_path):
     """항등 보정기로 감사까지: 안전 차단기(--abort-roots 2)가 작동하면 truncated, 판정 INVALID이고 시작한 런은 모두 완주한다."""
     if not os.path.isfile(DREAD_CKPT):
@@ -950,6 +1004,7 @@ def test_cli_v2_audit_smoke_with_abort(tmp_path):
     json.dumps(s, allow_nan=False)
 
 
+@pytest.mark.integration
 def test_report_tool_recomputes_verdict(tmp_path):
     import exit_gate0_report as rep
     rng = np.random.default_rng(0)

@@ -64,6 +64,7 @@ def spawned(monkeypatch):
     return calls
 
 
+@pytest.mark.integration
 def test_dotnet_search_order(box, monkeypatch):
     stages = [("STS2_DOTNET", fake_dotnet(box / "direct")), ("env.DOTNET", fake_dotnet(box / "assigned")),
               ("DOTNET_ROOT", fake_dotnet(box / "root")), ("STS2_DOTNET_HOME", fake_dotnet(box / "sts2home")),
@@ -85,6 +86,7 @@ def test_dotnet_search_order(box, monkeypatch):
         env.dotnet_path()
 
 
+@pytest.mark.integration
 def test_missing_dotnet(box, monkeypatch):
     monkeypatch.setenv("DOTNET_ROOT", str(box / "nowhere"))
     with pytest.raises(FileNotFoundError) as e:                # RuntimeNotFound는 기존 OSError 처리에 걸린다
@@ -97,6 +99,7 @@ def test_missing_dotnet(box, monkeypatch):
         env.DOTNET
 
 
+@pytest.mark.integration
 def test_wrong_runtime_skipped(box):
     fake_dotnet(box / "home/.dotnet", "8.0.1")
     with pytest.raises(runtime.RuntimeNotFound, match="런타임 없음"):
@@ -105,6 +108,7 @@ def test_wrong_runtime_skipped(box):
     assert runtime.find_dotnet() == good
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("how", ["STS2_DOTNET", "assigned"])
 def test_bad_explicit_no_fallback(box, monkeypatch, how):
     fake_dotnet(box / "home/.dotnet")
@@ -116,6 +120,7 @@ def test_bad_explicit_no_fallback(box, monkeypatch, how):
         env.dotnet_path()
 
 
+@pytest.mark.integration
 def test_unreadable_candidate(box, monkeypatch):
     """일반 사용자에게 /root는 stat 단계에서 PermissionError다. 탐색은 계속돼야 한다."""
     good = fake_dotnet(box / "path")
@@ -130,6 +135,7 @@ def test_unreadable_candidate(box, monkeypatch):
     assert runtime.find_dotnet() == good
 
 
+@pytest.mark.integration
 def test_path_symlink_resolved(box):
     real = fake_dotnet(box / "install")
     (box / "path/dotnet").symlink_to(real)
@@ -137,6 +143,7 @@ def test_path_symlink_resolved(box):
     assert runtime.dotnet_env(box / "path/dotnet")["DOTNET_ROOT"] == str(box / "install")
 
 
+@pytest.mark.integration
 def test_env_dotnet_compat(box, spawned):
     home = fake_dotnet(box / "home/.dotnet")
     assert env.DOTNET == home and "DOTNET" not in env.__dict__      # 읽기만으로는 고정되지 않는다
@@ -155,6 +162,7 @@ def test_env_dotnet_compat(box, spawned):
     assert process_env["DOTNET_ROOT"] == str(box / "assigned")
 
 
+@pytest.mark.integration
 def test_headless_dll(box, monkeypatch, spawned):
     dotnet = fake_dotnet(box / "home/.dotnet")
     with pytest.raises(runtime.RuntimeNotFound, match="Sts2Headless"):
@@ -173,6 +181,7 @@ def test_headless_dll(box, monkeypatch, spawned):
     assert spawned.pop()[0] == [str(dotnet), str(override), "serve"]
 
 
+@pytest.mark.integration
 def test_rust_search_order(box, monkeypatch):
     monkeypatch.setenv("STS2_BIN_DIR", str(box / "bindir"))
     monkeypatch.setenv("CARGO_TARGET_DIR", str(box / "cargo"))
@@ -188,6 +197,7 @@ def test_rust_search_order(box, monkeypatch):
     assert all(str(p) in str(e.value) for p in places)
 
 
+@pytest.mark.integration
 def test_rust_overrides(box, monkeypatch):
     musl = script(box / "custom/envd-musl")
     adapter = script(box / "rootbin/fool-alphadefect-adapter")
@@ -204,6 +214,7 @@ def test_rust_overrides(box, monkeypatch):
             runtime.find_rust_envd(bad)
 
 
+@pytest.mark.integration
 def test_rust_collector_lookup(box, spawned):
     cfg = SimpleNamespace(rust_bin="", envs_per_actor=1)
     with pytest.raises(runtime.RuntimeNotFound, match="fool-envd"):
@@ -217,6 +228,7 @@ def test_rust_collector_lookup(box, spawned):
         assert spawned.pop()[0] == [expected, "multi"]
 
 
+@pytest.mark.integration
 def test_doctor_all_missing(box):
     report = runtime.doctor()
     for name in ("dotnet", "Sts2Headless.dll", "fool-envd", "fool-alphadefect-adapter", "run_eval", "value_audit"):
@@ -225,6 +237,7 @@ def test_doctor_all_missing(box):
     assert "cgroup CPU 코어:" in report and "cgroup 메모리:" in report and "GPU: 없음" in report
 
 
+@pytest.mark.integration
 def test_doctor_found(box):
     dotnet = fake_dotnet(box / "home/.dotnet")
     dll = runtime.HEADLESS_DLL
@@ -246,6 +259,7 @@ def test_doctor_found(box):
     assert "[정상] run_eval:" in report and "[없음] value_audit" in report
 
 
+@pytest.mark.integration
 def test_doctor_command(box):
     """``python -m``은 모듈이 두 번 적재된다. dotnet이 없어도 보고서가 끝까지 나와야 한다."""
     r = subprocess.run([sys.executable, "-m", "sts2env.runtime"], capture_output=True, text=True, timeout=120,

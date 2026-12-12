@@ -165,6 +165,7 @@ def worker(rank, path, ws):
         dist.destroy_process_group()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("ws", [2, 3, 4])
 def test_training_parity(tmp_path, ws):
     mp.spawn(worker, args=((tmp_path / "init").as_uri(), ws), nprocs=ws)
@@ -212,6 +213,7 @@ def checkpoint_rank(rank, directory, expected, ws):
         dist.destroy_process_group()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("ws", [2, 3, 4])
 def test_checkpoint_roundtrip(tmp_path, ws):
     learner = Learner()
@@ -225,6 +227,7 @@ def test_checkpoint_roundtrip(tmp_path, ws):
     assert digest(blobs[0]) == digest(blobs[1])
 
 
+@pytest.mark.integration
 def test_shm_read_only_and_cleanup():
     import numpy as np
 
@@ -241,6 +244,7 @@ def test_shm_read_only_and_cleanup():
     assert not (Path("/dev/shm") / meta["shm"]).exists()
 
 
+@pytest.mark.e2e
 @needs_engine
 def test_train_main_early_stop_and_resume(tmp_path):
     import json
@@ -306,6 +310,7 @@ def test_train_main_early_stop_and_resume(tmp_path):
     assert len(logs) == 4
 
 
+@pytest.mark.e2e
 @needs_engine
 def test_sigterm_releases_shared_batch(tmp_path):
     import signal
@@ -357,6 +362,7 @@ def test_sigterm_releases_shared_batch(tmp_path):
     assert not (shm / f"sts2rl_{proc.pid}.pt").exists()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(("ws", "tail"), [(w, t) for w in (2, 3, 4) for t in range(1, w)])
 def test_fixed_ppo_batch_with_singleton_tail(tmp_path, monkeypatch, ws, tail):
     """Replay the actual learner with unequal shard sizes, masks and a one-row tail."""
@@ -506,6 +512,7 @@ def sync_cases(rank, path, ws, pipes):
         dist.destroy_process_group()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("ws", [2, 3, 4])
 def test_grad_storage_and_label_stats(tmp_path, ws):
     pipes = [mp.get_context("spawn").Pipe() for _ in range(ws - 1)]
@@ -517,6 +524,7 @@ def test_grad_storage_and_label_stats(tmp_path, ws):
             child.close()
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("ws", [2, 3, 4])
 def test_device_config(ws):
     cpus = ",".join(["cpu"] * ws)
@@ -529,6 +537,7 @@ def test_device_config(ws):
         ddp.learner_devices(cpus + ",0")
 
 
+@pytest.mark.unit
 def test_env_backend_alias(tmp_path):
     import json
 
@@ -582,6 +591,7 @@ def check_collectives(rank, ws, pipe):
         ddp.check_layout(learner.net, [learner.fh] if rank == ws - 1 else [])
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("failure", ["peer", "prep"])
 def test_launch_failure_preserves_checkpoint(tmp_path, monkeypatch, failure):
     import multiprocessing

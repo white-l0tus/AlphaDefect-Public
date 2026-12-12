@@ -27,6 +27,7 @@ from test_sts2eval_policy import combat_frame, small_net, write_ckpt  # noqa: E4
 # ---------------------------------------------------------------- val1000 명세
 
 
+@pytest.mark.integration
 def test_val1000_spec_parses():
     s = load_spec(D.VAL1000_SPEC)
     pool = json.loads((ROOT / "seeds" / "RV1.json").read_text(encoding="utf-8"))["seeds"]
@@ -38,6 +39,7 @@ def test_val1000_spec_parses():
     assert again.seeds == s.seeds and again.fingerprint() == s.fingerprint()
 
 
+@pytest.mark.integration
 def test_val1000_contract_matches_ability_test_reset(tmp_path):
     """계약이 만드는 reset 요청이 ability_test의 next_task와 같아야 한다(체크포인트 config가 절단을 켜 놓아도)."""
     p = tmp_path / "c.pt"
@@ -51,6 +53,7 @@ def test_val1000_contract_matches_ability_test_reset(tmp_path):
     assert {k for k, _, _ in c.overrides} == {"route_summary", "loop_cut", "stall_turns", "auto_gold", "limits"}
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("seeds", [{"file": "pool.json", "count": 4}, {"file": "pool.json", "count": 2, "start": 2},
                                    {"file": "none.json", "count": 1}, {"file": "pool.json", "count": 0},
                                    {"file": "pool.json"}, {"file": "pool.json", "count": 1, "prefix": "X"}])
@@ -61,6 +64,7 @@ def test_seed_file_rejects(tmp_path, seeds):
         parse_spec(raw, source=str(tmp_path / "s.toml"))
 
 
+@pytest.mark.unit
 def test_seed_file_relative_needs_source(tmp_path):
     (tmp_path / "pool.json").write_text(json.dumps(["A", "B", "C"]))
     raw = {"name": "x", "backend": "csharp", "weights": "state", "seeds": {"file": "pool.json", "count": 2, "start": 1}}
@@ -91,6 +95,7 @@ def _ref(rows):
     return [adapt_ability_test(r, arm="greedy") for r in rows]
 
 
+@pytest.mark.unit
 def test_dual_eval_match():
     new = [_new_rec(s) for s in reversed(SEEDS)] + [_new_rec("S0", arm="merged", win=False)]
     r = D.compare(_ref([_ability_row(s) for s in SEEDS]), new, seeds=SEEDS)
@@ -98,6 +103,7 @@ def test_dual_eval_match():
     assert r["first_divergence"] is None and r["hook_diff_seeds"] == {"card_stats": 0, "ancient_stats": 0, "route": 0}
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("field,value", [("win", False), ("floor", 33), ("act", 1), ("stuck", True)])
 def test_dual_eval_mismatch_reports_first_seed_in_spec_order(field, value):
     ref = _ref([_ability_row(s) for s in reversed(SEEDS)])
@@ -108,16 +114,19 @@ def test_dual_eval_mismatch_reports_first_seed_in_spec_order(field, value):
     assert "첫 분기 시드: S1" in D.render(r)
 
 
+@pytest.mark.unit
 def test_dual_eval_hook_difference_is_informational():
     r = D.compare(_ref([_ability_row(s) for s in SEEDS]), [_new_rec("S0", route=[1]), _new_rec("S1"), _new_rec("S2")], seeds=SEEDS)
     assert r["pass"] and r["hook_diff_seeds"]["route"] == 1
 
 
+@pytest.mark.unit
 def test_dual_eval_incomplete_is_rejected():
     r = D.compare(_ref([_ability_row(s) for s in SEEDS[:2]]), [_new_rec(s) for s in SEEDS[1:]], seeds=SEEDS)
     assert not r["pass"] and r["missing_ref"] == ["S2"] and r["missing_new"] == ["S0"] and r["n_paired"] == 1
 
 
+@pytest.mark.unit
 def test_dual_eval_refuses_uncomparable():
     with pytest.raises(D.DualEvalError):        # 같은 시드의 서로 다른 기록
         D.compare(_ref([_ability_row("S0"), _ability_row("S0", floor=3)]), [_new_rec("S0")], seeds=("S0",))
@@ -138,6 +147,7 @@ def _write_dirs(tmp_path, new_version=3400, new_kw=None):
     return [str(old), str(new), "--spec", str(spec)]
 
 
+@pytest.mark.integration
 def test_dual_eval_cli_exit_codes(tmp_path, capsys):
     out = tmp_path / "r.json"
     (tmp_path / "ok").mkdir()
@@ -184,6 +194,7 @@ def _same_state(net, expect):
         assert torch.equal(got[k], expect[k].to(got[k].dtype)), k
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("kind,ema,key", [("infer", False, "state"), ("full", False, "state"),
                                           ("actor", False, "state"), ("actor", True, "ema_state")])
 def test_runner_loads_requested_weights(tmp_path, runner, kind, ema, key):
@@ -197,6 +208,7 @@ def test_runner_loads_requested_weights(tmp_path, runner, kind, ema, key):
     r.close()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("kind", ["infer", "full"])
 def test_runner_ema_has_no_silent_fallback(tmp_path, runner, kind):
     p = tmp_path / "c.pt"
@@ -205,6 +217,7 @@ def test_runner_ema_has_no_silent_fallback(tmp_path, runner, kind):
         runner(p, ema=True)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("extra,dedup", [((), "all"), (("--no-action-dedup",), "off")])
 def test_runner_dedup_override_still_forwards(tmp_path, runner, extra, dedup):
     p = tmp_path / "c.pt"
@@ -216,6 +229,7 @@ def test_runner_dedup_override_still_forwards(tmp_path, runner, extra, dedup):
     r.close()
 
 
+@pytest.mark.integration
 def test_runner_zeroes_new_vocab_and_prints(tmp_path, runner, monkeypatch):
     from sts2rl.catalog import Catalog
     n = Catalog().vocab_size

@@ -85,6 +85,7 @@ def eval_dir(tmp_path, records, name="src"):
     return src
 
 
+@pytest.mark.unit
 def test_diff_apply_is_exact_and_type_strict():
     base = {"a": 1, "b": [1, 2, {"c": None}], "d": 1.0, "e": True, "gone": 3}
     for target in (base, {"a": 1.0, "b": [1, 2, {"c": 0}], "d": 1, "e": 1, "new": {"x": []}}, {"b": []}, [1], None, 7):
@@ -93,6 +94,7 @@ def test_diff_apply_is_exact_and_type_strict():
         assert exporter.same(exporter.apply(base, json.loads(json.dumps(patch))), target)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("records", [py_records(), rust_rows()], ids=["py_driver", "adapters"])
 def test_eval_import_export_is_identical(tmp_path, records):
     src = eval_dir(tmp_path, records)
@@ -108,6 +110,7 @@ def test_eval_import_export_is_identical(tmp_path, records):
         importer.import_eval(src, tmp_path / "ds")                                   # 이미 있는 데이터셋
 
 
+@pytest.mark.integration
 def test_eval_import_fills_core_summary(tmp_path):
     importer.import_eval(eval_dir(tmp_path, rust_rows()), tmp_path / "ds")
     ds = st.open(tmp_path / "ds")
@@ -132,6 +135,7 @@ def test_eval_import_fills_core_summary(tmp_path):
     assert all(r.core.seed_class == st.SeedClass.EVAL for r in ds)
 
 
+@pytest.mark.integration
 def test_eval_tape_is_stored_and_checked(tmp_path):
     records = py_records()
     importer.import_eval(eval_dir(tmp_path, records), tmp_path / "ds")
@@ -144,6 +148,7 @@ def test_eval_tape_is_stored_and_checked(tmp_path):
     assert not (tmp_path / "ds2").exists() and not list(tmp_path.glob(".ds2*"))
 
 
+@pytest.mark.integration
 def test_eval_capacity_with_tape(tmp_path):
     """행동 700개짜리 런의 CORE + ACTS는 G1-5의 상한(0.8 KB)을 넉넉히 밑돈다."""
     rng = random.Random(1)
@@ -156,6 +161,7 @@ def test_eval_capacity_with_tape(tmp_path):
     assert size / len(records) < 800
 
 
+@pytest.mark.integration
 def test_native_dataset_exports_as_eval_records(tmp_path):
     with st.Writer(tmp_path / "ds", purpose="eval") as w:
         w.add(key={"arm": "g", "seed": "S1", "asc": 10, "character": "FOOL"}, actions=[0, 1],
@@ -166,6 +172,7 @@ def test_native_dataset_exports_as_eval_records(tmp_path):
     assert rec["trace"] == {"hash": sink.trace_hash([0, 1]), "n": 2, "actions": [0, 1]}
 
 
+@pytest.mark.integration
 def test_dread_eval_keeps_game_mode(tmp_path):
     src = eval_dir(tmp_path, py_records()[:1])
     manifest = json.loads((src / "manifest.json").read_text())
@@ -203,11 +210,13 @@ def check_bank_roundtrip(tmp_path, src: Path):
     assert ds.manifest["ifaces"][0]["stall_turns"] == header["cut_flags"]["stall_turns"]
 
 
+@pytest.mark.integration
 @pytest.mark.skipif(not REAL_BANK.is_file(), reason="실제 은행 파일이 없다")
 def test_real_bank_sample_is_byte_identical(tmp_path):
     check_bank_roundtrip(tmp_path, sample_bank(tmp_path / "src.jsonl"))
 
 
+@pytest.mark.integration
 def test_synthetic_bank_odd_order_and_formatting(tmp_path):
     header = ('{"type": "header", "version": 1, "engine_commit": "e", "adapter_source_sha256": "a", "game_mode": "dread", '
               '"ascension": 10, "character": "FOOL", "route_summary": true, "cut_flags": {"loop_cut": true, "stall_turns": 8}}')
@@ -229,6 +238,7 @@ def test_synthetic_bank_odd_order_and_formatting(tmp_path):
     assert {r.core.game_mode for r in ds} == {1}
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("text", [
     "", "{}\n", '{"type": "header", "version": 1}\n{"seed": "A", "actions": [-1], "floor": 1, "act": 0, "death_floor": 2}\n',
     '{"type": "header", "version": 1}\n\n'])
@@ -255,6 +265,7 @@ CARD = {"model_id": "fool-v4800-ad32", "display_name": "풀 v4800 + AD 32", "pro
         "source_url": "https://example.invalid/model"}
 
 
+@pytest.mark.integration
 def test_ooc_deck_and_model_card_roundtrip(tmp_path):
     policy = {"pools": ["W1"], "seed_set_id": "W1-10k", "seed_list_sha256": "f" * 64}
     with st.Writer(tmp_path / "ds", purpose="eval", producers=[{"arm": "ad32", "model_card": CARD}], seed_policy=policy) as w:
@@ -275,6 +286,7 @@ def test_ooc_deck_and_model_card_roundtrip(tmp_path):
               seed_policy=policy).close()
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("ns, value", [
     (ext.OOC_CHOICES, {"card_offers": [{"offered": ["ANGUISH"], "picked": None}]}),     # 접두 없는 ID
     (ext.OOC_CHOICES, {"events": [{"event": "탱크스"}]}),
@@ -288,6 +300,7 @@ def test_standard_extensions_require_canonical_ids(tmp_path, ns, value):
             w.add(key={"arm": "a", "seed": "S", "asc": 10, "character": "FOOL"}, actions=[0], ext={ns: value})
 
 
+@pytest.mark.unit
 @pytest.mark.parametrize("tables", [
     {"ifaces": [{"kind": "ad_host/2"}]},                                    # engine 없음
     {"ifaces": [{"engine": 0}]},
@@ -300,6 +313,7 @@ def test_tables_the_rust_reader_would_reject_are_refused(tmp_path, tables):
         st.Writer(tmp_path, purpose="eval", **tables)
 
 
+@pytest.mark.unit
 def test_model_card_keys_are_checked(tmp_path):
     with pytest.raises(ValueError):
         st.Writer(tmp_path, purpose="eval", producers=[{"arm": "a", "model_card": {"modelid": "typo"}}])
@@ -307,6 +321,7 @@ def test_model_card_keys_are_checked(tmp_path):
 
 # ------------------------------------------------------------------ 명령줄 ----
 
+@pytest.mark.integration
 def test_cli(tmp_path, capsys):
     src = eval_dir(tmp_path, rust_rows())
     ds = str(tmp_path / "ds")
