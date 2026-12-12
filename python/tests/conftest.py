@@ -3,10 +3,26 @@ from __future__ import annotations
 
 import random
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
+
+_TESTS = Path(__file__).resolve().parent
+_TIERS = {"unit", "integration", "e2e"}
+
+
+def pytest_collection_modifyitems(items):
+    """새 테스트의 경로와 마커가 어긋나면 부분 실행 전에 알린다."""
+    for item in items:
+        if not item.path.is_relative_to(_TESTS):
+            continue
+        tier = item.path.relative_to(_TESTS).parts[0]
+        marks = [m.name for m in item.iter_markers() if m.name in _TIERS]
+        if marks != [tier]:
+            raise pytest.UsageError(f"{item.nodeid} 경로와 일치하는 계층 마커가 하나 필요합니다. 현재 마커 {marks}")
+
 
 # PolicyValueNet 생성, set_dedup, train.main 경로가 바꾸는 프로세스 전역. 한 테스트가 남기면 같은 xdist 작업 프로세스의
 # 다음 테스트가 다른 조립 방식으로 돈다(예: F6 재생이 남긴 DEDUP="all" 때문에 test_g1e_3_dedup_mismatch 가 순서에 따라 실패).
