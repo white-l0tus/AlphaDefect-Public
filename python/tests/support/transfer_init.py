@@ -4,13 +4,14 @@ from pathlib import Path
 
 import torch
 
+from sts2env.rust_collector import decode_batch
 from sts2rl import train
 from sts2rl.catalog import Catalog
 from sts2rl.optim_setup import VALUE_SIDE
 from sts2rl.transfer import exclusive_ids, init_weights
 from tests.support import synthetic_train as synth
 from tests.support.models import varied_frame
-from tests.support.tactical_calc import attach_tc
+from tests.support.tactical_calc import attach_tc, make_body
 
 CPU = torch.device("cpu")
 
@@ -64,14 +65,20 @@ def check_ppo(cfg, tmp_path, monkeypatch, checkpoint=None):
         torch.save({"ema": net.state_dict(), "version": 10400, "opt": {"invalid": True}}, cfg.init_weights_from)
     init_weights(net, cfg)
     initial = net.state_dict()
-    monkeypatch.setattr(synth, "varied_frame", lambda n, seed: attach_tc([varied_frame(n, seed)], seed)[0])
+
+    def frame(n, seed):
+        obs = attach_tc([varied_frame(n, seed)], seed)[0]
+        body = make_body([obs], [0], section=(obs.tac_glob, obs.tac_cand), fmt=cfg.obs_format)
+        return decode_batch(body, {0}, tactical_calc=True, obs_format=cfg.obs_format)[0][1]
+
+    monkeypatch.setattr(synth, "varied_frame", frame)
     monkeypatch.setattr(train, "collect_and_prep", synth.replay_batch)
     latest = tmp_path / "latest.pt"
     with synth.training_session(monkeypatch):
         train.main(cfg=cfg, device=CPU)
         warm = torch.load(latest, map_location="cpu", weights_only=False)
         assert warm["transfer_warmup_left"] == 147
-        assert warm["version"] == 3 and warm["obs_format"] == 27 and warm["catalog_version"] == "v0.115.0"
+        assert warm["version"] == 3 and warm["obs_format"] == cfg.obs_format and warm["catalog_version"] == "v0.115.0"
         assert any(not torch.equal(v, initial[k]) for k, v in warm["state"].items() if k.startswith("value_"))
         for k, v in warm["state"].items():
             if k.split(".")[0] not in VALUE_SIDE and k != "hl_beta":

@@ -39,7 +39,11 @@ def read_tac_section(body, offset, n_slots, n_cands):
     return tac_g, tac_c, offset
 
 
-def decode_batch(body, expected, tactical_calc=False):
+def supports_obs_format(character, obs_format):
+    return obs_format in (0, p.FORMAT_FOOL4) or (character == "NECROBINDER" and obs_format == p.FORMAT_IRON2)
+
+
+def decode_batch(body, expected, tactical_calc=False, obs_format=p.FORMAT_FOOL4):
     """poll 응답 본문 해석. 끝의 u32 는 "확장 구획 수"(설계서 3.3절): 꺼짐 = 0(형식 27 본문과 바이트 동일, 예전과 같은 검사), 켜짐 = 1이고
     뒤에 u32 태그 "TAC1", u32 바이트 수(이 필드 다음부터 구획 끝까지), u32 24, u32 16, f32[n × 24], f32[ΣC × 16](슬롯 순서 = ids 순서)이 온다.
     tactical_calc=True 인데 구획이 없거나 폭·태그·바이트 수가 다르면, False 인데 구획이 있으면 즉시 EngineError."""
@@ -88,9 +92,9 @@ def decode_batch(body, expected, tactical_calc=False):
             raise EngineError(f"Rust poll has {n_ext} extension sections, expected the tactical block (old fool-envd without tactical_calc?)")
         tac_g, tac_c, offset = read_tac_section(body, offset, n, nc)
     elif n_ext:
-        raise EngineError("invalid Rust format 27 batch")
-    if offset != len(body) or np.any(headers[:, 0] != 27):
-        raise EngineError("invalid Rust format 27 batch")
+        raise EngineError(f"invalid Rust format {obs_format} batch")
+    if offset != len(body) or np.any(headers[:, 0] != obs_format):
+        raise EngineError(f"invalid Rust format {obs_format} batch")
     tf = np.pad(tf, ((0, 0), (0, p.TOK_FEATS - tf.shape[1])))
     cf = np.pad(cf, ((0, 0), (0, p.CAND_FEATS - cf.shape[1])))
     results = []
@@ -109,8 +113,8 @@ def decode_batch(body, expected, tactical_calc=False):
 class RustCollector:
     def __init__(self, cfg, log):
         self.obs_format = getattr(cfg, "obs_format", 0)
-        if self.obs_format not in (0, 27):
-            raise EngineError("Rust collector supports only format 27")
+        if not supports_obs_format(getattr(cfg, "character", None), self.obs_format):
+            raise EngineError(f"unsupported Rust observation format {self.obs_format} for this character")
         binary = find_rust_envd(cfg.rust_bin or None)
         self.process = subprocess.Popen([binary, "multi"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log)
         self.pending = {}
@@ -177,7 +181,7 @@ class RustCollector:
         if steps:
             self.write(dict(op="step", steps=steps))
         self.write(dict(op="poll"))
-        results = decode_batch(self.read(), set(self.pending), self.tactical_calc)
+        results = decode_batch(self.read(), set(self.pending), self.tactical_calc, self.obs_format or p.FORMAT_FOOL4)
         if self.tac_rng is not None:    # 드롭된 프레임은 블록 전체(valid 포함)가 0: 액터 추론과 궤적 저장이 같은 값을 본다
             for _, obs in results:
                 if self.tac_rng.random() < self.tac_drop_p:

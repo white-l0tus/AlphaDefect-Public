@@ -86,13 +86,13 @@ def _blob(dc=False, tc=0, character=None):
 
 # ================================================================ 6. 와이어: 수집기·평가 풀
 
-def make_body(obs, ids, section=None, n_ext=None, tag=b"TAC1", widths=(TAC_GLOB, TAC_CAND), nbytes=None, tail=b""):
-    """fool-envd poll 응답 본문(형식 27)을 합성한다. section 이 주어지면 확장 구획 1개를 붙인다."""
+def make_body(obs, ids, section=None, n_ext=None, tag=b"TAC1", widths=(TAC_GLOB, TAC_CAND), nbytes=None, tail=b"", fmt=27):
+    """fool-envd poll 응답 본문(형식 27·28)을 합성한다. section 이 주어지면 확장 구획 1개를 붙인다."""
     n = len(obs)
     b = bytearray(struct.pack("<I", n))
     b += np.asarray(ids, "<i4").tobytes() + np.zeros(n, "u1").tobytes()
     headers = np.stack([o.header for o in obs]).astype("<i4")
-    headers[:, 0] = 27
+    headers[:, 0] = fmt
     b += headers.tobytes()
     b += np.concatenate([[0], np.cumsum([len(o.tok_ints) for o in obs])]).astype("<i8").tobytes()
     b += np.concatenate([[0], np.cumsum([len(o.cand_ints) for o in obs])]).astype("<i8").tobytes()
