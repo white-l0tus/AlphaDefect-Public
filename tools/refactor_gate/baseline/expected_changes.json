@@ -603,7 +603,7 @@
   }
  },
  "sts2rl.train:_prep_proc_main": {
-  "reason": "v5 PPO 선택 후보 계산·전역 레이블 수 집계 및 생존 표본의 공유 메모리 전송·분산 인코딩",
+  "reason": "R1 완료 런 전용 위험률 표본 수집",
   "inventoried": true,
   "at": "sts2rl.prep_worker:_prep_proc_main",
   "fields": [
@@ -612,7 +612,7 @@
   "globals_diff": {
    "collect_and_prep": [
     "func:collect_and_prep:8b60663d90a0feef",
-    "func:collect_and_prep:14671a0aca87fc94"
+    "func:collect_and_prep:d41d1eb0c7b9b6aa"
    ]
   },
   "record": {
@@ -630,7 +630,7 @@
     "ThreadPoolExecutor": "class:concurrent.futures.thread.ThreadPoolExecutor",
     "_BatchArena": "class:_BatchArena",
     "_shm_unlink_name": "func:_shm_unlink_name:24f1ca918f5e8b27",
-    "collect_and_prep": "func:collect_and_prep:14671a0aca87fc94",
+    "collect_and_prep": "func:collect_and_prep:d41d1eb0c7b9b6aa",
     "cpu_thread_budget": "func:cpu_thread_budget:3f88f5be5b13b8e9",
     "dict": "class:builtins.dict",
     "isinstance": "builtin:builtins.isinstance",
@@ -645,7 +645,7 @@
   }
  },
  "sts2rl.train:collect_and_prep": {
-  "reason": "v5 PPO 선택 후보 계산·전역 레이블 수 집계 및 생존 표본의 공유 메모리 전송·분산 인코딩",
+  "reason": "R1 완료 런 전용 위험률과 승리 조건부 클리어 층",
   "inventoried": true,
   "at": "sts2rl.prep:collect_and_prep",
   "fields": [
@@ -654,14 +654,22 @@
    "globals"
   ],
   "globals_diff": {
+   "SURV_BINS": [
+    null,
+    "val:int:d30b0c7fbcfe0475"
+   ],
+   "max": [
+    null,
+    "builtin:builtins.max"
+   ],
    "pack_hazard": [
     null,
     "func:pack_hazard:dbe957495235366a"
    ]
   },
   "record": {
-   "code": "14671a0aca87fc94451e152f0dcbfb1dafaa083046cbab57bcb08289de8aed4d",
-   "ast": "823441461a5a63e4ae06904ca958bf1157e3f00fa6f66d3f4516b198b69dca9e",
+   "code": "d41d1eb0c7b9b6aa1f524283f378e18f49996fcc5e79533da1138b8efa043219",
+   "ast": "f6c5ee444f5225e58e7405501c44824fb9d227d2a62ab35ea86fc229b713b923",
    "defaults": "c80d4d0af2f94c5f85728b43e8114bccf7eb9723003d00313b59557101c38423",
    "globals": {
     "CO_POT_SLOTS": "val:int:166f829e016f2315",
@@ -677,6 +685,7 @@
     "REMOTE_RANK0": "val:int:041e5704fe90f2f8",
     "Ragged": "class:Ragged",
     "RuntimeError": "class:builtins.RuntimeError",
+    "SURV_BINS": "val:int:d30b0c7fbcfe0475",
     "_get_item": "func:_get_item:fef28888382f08c8",
     "any": "builtin:builtins.any",
     "bool": "class:builtins.bool",
@@ -693,6 +702,7 @@
     "int": "class:builtins.int",
     "len": "builtin:builtins.len",
     "macro_defer": "func:macro_defer:ad4405a94df5fcee",
+    "max": "builtin:builtins.max",
     "min": "builtin:builtins.min",
     "np": "module:numpy",
     "open": "builtin:_io.open",
@@ -906,7 +916,7 @@
   "at": "sts2rl.ckpt_io:save_checkpoint"
  },
  "sts2rl.train:surv_update": {
-  "reason": "v5 PPO 선택 후보 계산·전역 레이블 수 집계 및 생존 표본의 공유 메모리 전송·분산 인코딩",
+  "reason": "R1 완료 런 전용 위험률과 승리 조건부 클리어 층",
   "inventoried": true,
   "at": "sts2rl.aux_phases:surv_update",
   "fields": [
@@ -917,12 +927,12 @@
   "globals_diff": {
    "hazard_update": [
     "func:hazard_update:9c69ab5dde63b819",
-    "func:hazard_update:c1ee6b8281c2a853"
+    "func:hazard_update:f95286316a592d7a"
    ]
   },
   "record": {
-   "code": "9a0115c5ed5ebff2b1f6aa812f97bd10e8a5047ad3c09943797ce8465f1a3af1",
-   "ast": "9761ec94b71ba2d270c4eff36800ec83ce3ea395ac113a145cde58e7eb96dc1b",
+   "code": "50d2d8715a5267d8fca91eba0e7ddc1230cbc6eaaec8f95a434ba429cf37d080",
+   "ast": "a38691bbbbd772463fc6c7a118e6235bafc0307038a3eb7d2e2c505b71d86f0b",
    "defaults": "4ff60f3889aafa17503f0fc63199414c5af6ae31d425a77baae14ee2924361e3",
    "globals": {
     "F": "module:torch.nn.functional",
@@ -931,7 +941,7 @@
     "collate_ragged": "func:collate_ragged:ac22c0590b13a8d5",
     "float": "class:builtins.float",
     "guarded_step": "func:guarded_step:b21e145f404bb453",
-    "hazard_update": "func:hazard_update:c1ee6b8281c2a853",
+    "hazard_update": "func:hazard_update:f95286316a592d7a",
     "int": "class:builtins.int",
     "len": "builtin:builtins.len",
     "max": "builtin:builtins.max",

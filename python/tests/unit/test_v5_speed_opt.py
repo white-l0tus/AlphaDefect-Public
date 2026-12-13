@@ -84,16 +84,18 @@ def hazard_case(n):
     cfg = TrainConfig(model=net.cfg, survival_coef=.1)
     opt = optim_setup.build_opt_surv(net, optim_setup.plan_ownership(net, cfg))
     frames = [Ragged.from_obs([rich_combat_frame(j) for j in range(i)], np.ones(i, np.int32)) for i in (1, 2)]
-    items = [(frames[i % 2], None if i % 3 == 0 else np.ones(4), 22, i % 3 != 0) for i in range(n)]
+    items = [(frames[i % 2], np.ones(4) if i % 3 == 0 else np.zeros(4), 49 if i % 3 == 0 else 22, i % 3 != 0) for i in range(n)]
     return net, opt, items, cfg, CPU
 
 
 def test_hazard_chunks_optimizer_and_convergence(monkeypatch):
     prev = previous(monkeypatch, "aux_phases")
     z = torch.randn(5, 60, requires_grad=True)
-    args = (z, torch.arange(5), torch.arange(5) * 10, torch.arange(5) % 2)
+    args = (z, torch.arange(5), torch.arange(5) * 10, torch.ones(5))
     x, y = prev.hazard_loss(*args), aux_phases.hazard_loss(*args)
     assert torch.equal(x, y) and torch.equal(torch.autograd.grad(x, z)[0], torch.autograd.grad(y, z)[0])
+    # 승리 라벨 손실은 바뀌었으므로 양쪽에서 동일한 손실로 인코딩·갱신만 비교한다.
+    prev.hazard_loss = aux_phases.hazard_loss
     case = hazard_case(97)
     original = copy.deepcopy(case)
     ref = prev.surv_update(*original)
@@ -251,19 +253,30 @@ def test_three_rank_hazard_and_ppo(tmp_path, monkeypatch):
             torch.testing.assert_close(v, results[1]["state"][k], atol=1e-5, rtol=0)
 
 
-def test_hazard_shared_manifest_includes_stale_segments():
+def test_hazard_shared_manifest_only_completed_runs():
     import os
     from sts2rl import prep, prep_worker
     from tests.support.batches import ListSource, make_cfg, make_items
 
     items = make_items(n_groups=12, n_combat=10)
-    first = items[0][2]
+    runs = [x for _, _, x in items if x["mode"] == prep.MODE_RUN]
+    first = runs[0]
+    for x in runs[:6]:
+        x.update(segment=False, surv_ragged=x["ragged"])
+    first.update(start_act=2, win=True, floor=51)
+    runs[1].update(segment=True)
+    runs[2].update(stuck=True)
+    runs[3].update(win=False, floor=50, final_act=2)
+    runs[4].update(win=True, floor=99)
+    runs[5].update(win=False, floor=-1)
     first["vers"].fill(0)
     first["ragged"].header[:, 7] = 42
     cfg = make_cfg(batch_steps=150, survival_coef=.1, long_keep_steps=0, macro_cross_segment=False)
     cfg.model.survival_head = True
     cfg.model.survival_mode = "hazard"
     batch = prep.collect_and_prep(prep.PrepState(), ListSource(items), 10, cfg)
+    np.testing.assert_array_equal(batch.new_surv["ends"], [[51, 0], [50, 1], [54, 0], [0, 1]])
+    np.testing.assert_array_equal(batch.new_surv["targets"][:2], [[-1, -1, 1, 1], [1, 1, 0, 0]])
     assert 42 not in batch.data.header[batch.use, 7]
     assert 42 in batch.new_surv["rag"].header[:, 7]
     meta, owner = prep_worker.pack_batch(batch, f"sts2_v5_test_{os.getpid()}", min_bytes=1)
@@ -278,3 +291,18 @@ def test_hazard_shared_manifest_includes_stale_segments():
             restored.release()
     finally:
         owner.close()
+
+
+@pytest.mark.parametrize("died", [False, True])
+def test_hazard_small_batch_fallback(died):
+    net, opt, items, cfg, device = hazard_case(1)
+    cfg.ppg_every = cfg.phi_coef = 0
+    rag = items[0][0]
+    buf = aux_phases.pack_hazard([(rag, np.ones(4), 51, died)])
+    for rank in range(3):
+        assert aux_phases.distributed_hazard_features(net, buf, cfg, device, rank, 3) is None
+        assert aux_phases.distributed_hazard_features(net, [], cfg, device, rank, 3) is None
+    assert aux_phases.hazard_update(net, opt, [], cfg, device) == {}
+    stats = aux_phases.hazard_update(net, opt, buf, cfg, device)
+    assert stats["surv_n"] == 1 and np.isfinite(stats["loss_surv_floor"])
+    assert (net.surv_head[-1].bias.grad[-1] == 0).item() == died

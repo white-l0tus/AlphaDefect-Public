@@ -108,7 +108,7 @@ def phi_update(net, opt, items: list[dict], cfg, device):
 
 def surv_update(net, opt_surv, buf: deque | list | dict, cfg, device, steps: int = 2, runs_per_step: int = 32) -> dict:
     """V4-E 생존 곡선 보조 헤드 전용 업데이트(rank 0, g.detach() + 전용 AdamW).
-    softmax는 최근 완료 런을 추출하고 hazard는 현재 배치 전체와 중도절단 구간을 사용한다."""
+    softmax는 최근 완료 런을 추출하고 hazard는 현재 배치의 완료 런만 사용한다."""
     if cfg.model.survival_mode == "hazard":
         was_fast = net.fast
         net.fast = cfg.learner_fast and device.type == "cuda"
@@ -243,13 +243,18 @@ def aux_steps(cfg, *,
 
 
 def hazard_loss(logits, floor, last, died):
-    """55번 열은 클리어 자리이므로 위험률에 쓰지 않는다."""
+    """승리하면 이후 모든 층의 사망률은 0이다. 마지막 열은 승리 조건부 클리어 층을 예측한다."""
     x = logits[:, SURV_MILESTONES:-1].float()
     t = torch.arange(x.size(1), device=x.device)
-    mask = (t >= floor[:, None]) & (t <= last[:, None])
-    target = (t == last[:, None]) & died[:, None].bool()
+    died_b = died[:, None].bool()
+    mask = (t >= floor[:, None]) & (~died_b | (t <= last[:, None]))
+    target = (t == last[:, None]) & died_b
     loss = F.binary_cross_entropy_with_logits(x, target.float(), reduction="none")
-    return (loss * mask).sum() / mask.sum().clamp_min(1)
+    win_m = ~died.bool()
+    y_cf = ((last.float() - 49.0) / 5.0).clamp(0.0, 1.0)
+    cf = F.binary_cross_entropy_with_logits(logits[:, -1].float(), y_cf, reduction="none")
+    cf_loss = (cf * win_m).sum() / win_m.sum().clamp_min(1)
+    return (loss * mask).sum() / mask.sum().clamp_min(1) + 0.25 * cf_loss
 
 
 @torch.no_grad()
@@ -291,12 +296,14 @@ def distributed_hazard_features(net, buf, cfg, device, rank, world_size, max_fra
 
 
 def hazard_update(net, opt, buf, cfg, device, *, max_frames=2048):
-    """인코더만 큰 묶음으로 실행하고 AdamW 단계·정규화·건너뛰기는 기존 32구간 단위를 유지한다."""
+    """인코더만 큰 묶음으로 실행하고 AdamW 단계·정규화·건너뛰기는 기존 32런 단위를 유지한다."""
     if not buf:
         return {}
     if not isinstance(buf, dict):
         buf = pack_hazard(buf)
     rag, sizes = buf["rag"], buf["sizes"]
+    if not len(rag):
+        return {}
     targets = torch.as_tensor(buf["targets"].repeat(sizes, axis=0), device=device)
     ends = np.repeat(buf["ends"], sizes, axis=0)
     lasts, deaths = torch.as_tensor(ends, device=device).T

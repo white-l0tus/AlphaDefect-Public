@@ -12,7 +12,7 @@ from sts2env.protocol import DecisionKind
 from .actor import MODE_COMBAT, MODE_RUN
 from .features import Ragged, dedup_rows
 from .greedy import rep_actions
-from .model import CO_POT_SLOTS
+from .model import CO_POT_SLOTS, SURV_BINS
 from .shm_batch import _shm_release
 from .traj_transport import Frame, TrajSock, serve
 
@@ -312,14 +312,16 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
             phi_fresh.append(item["phi_label"])
         surv_rag = item.pop("surv_ragged", None)
         if (cfg.model.survival_mode == "hazard" and cfg.model.survival_head and cfg.survival_coef > 0
-                and item["mode"] == MODE_RUN and item["len"]):
-            # 완료 런은 전 구간 표본, 중도절단은 구간당 최대 4행. 현재 배치에서만 사용한다.
+                and surv_rag is not None and len(surv_rag)):
+            # 중간 구간의 마지막 층은 생존이 확정되지 않았다. 완료 런의 균등 표본만 사용한다.
             label = survival_label(item)
-            if surv_rag is None or label is None:
-                n = item["len"]
-                surv_rag = item["ragged"].select(np.linspace(0, n - 1, min(n, 4), dtype=np.int64))
-            last = int(item.get("floor", item["ragged"].header[-1, 7]))
-            new_surv.append((surv_rag, None if label is None else label[0], last, label is not None and not item.get("win")))
+            if label is not None:
+                y = label[0].copy()
+                start_act = int(item.get("start_act") or 0)
+                if start_act > 0:
+                    y[:start_act] = -1.0
+                last = int(item.get("floor", surv_rag.header[-1, 7]) or 0)
+                new_surv.append((surv_rag, y, max(0, min(last, SURV_BINS - 2)), not bool(item.get("win"))))
         elif cfg.model.survival_mode != "hazard" and surv_rag is not None and cfg.model.survival_head and cfg.survival_coef > 0:
             lb_s = survival_label(item)
             if lb_s is not None:

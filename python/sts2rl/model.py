@@ -1942,6 +1942,19 @@ def decode_surv_hazard(surv_logits, floor):
     return (1 - h).cumprod(-1), F.pad(h, (0, 1)).gather(-1, f).squeeze(-1)
 
 
+def decode_surv_hazard_expected_floor(surv_logits, floor):
+    """사망과 승리를 합친 기대 종료 층, 승리 조건부 기대 클리어 층을 반환한다."""
+    h = surv_logits[..., SURV_MILESTONES:-1].float().sigmoid()
+    t = torch.arange(h.size(-1), device=h.device, dtype=h.dtype)
+    h = h.masked_fill(t < _floor_indices(h, floor), 0)
+    s_incl = (1 - h).cumprod(-1)
+    s_prev = F.pad(s_incl[..., :-1], (1, 0), value=1.0)
+    p_die = s_prev * h
+    clear_floor_hat = 49.0 + 5.0 * surv_logits[..., -1].float().sigmoid()
+    exp_floor = (p_die * t).sum(-1) + s_incl[..., -1] * clear_floor_hat
+    return exp_floor, clear_floor_hat
+
+
 def decode_surv_softmax_renorm(surv_logits, floor):
     """과거 층을 빼고 클리어 범주를 포함해 다시 정규화한다."""
     x = surv_logits[..., SURV_MILESTONES:].float()

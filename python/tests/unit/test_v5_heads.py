@@ -13,7 +13,7 @@ from sts2rl.advantage import macro_defer
 from sts2rl.aux_phases import hazard_loss, surv_update
 from sts2rl.config import TrainConfig
 from sts2rl.features import Ragged
-from sts2rl.model import decode_surv_hazard, decode_surv_softmax_renorm
+from sts2rl.model import decode_surv_hazard, decode_surv_hazard_expected_floor, decode_surv_softmax_renorm
 from sts2rl.optim_setup import build_opt_surv, plan_ownership
 from sts2rl.ppo_step import risk_loss, room_predictions
 from tests.support.architecture import A1, batch, net_of, rich_combat_frame
@@ -25,12 +25,13 @@ pytestmark = pytest.mark.unit
 def test_hazard_mask_and_decode():
     z = torch.zeros(3, 60, requires_grad=True)
     floor = torch.tensor([2, 53, 55])
-    loss = hazard_loss(z, floor, torch.tensor([4, 55, 55]), torch.tensor([1, 0, 1]))
-    assert loss.item() == pytest.approx(np.log(2))
+    loss = hazard_loss(z, floor, torch.tensor([4, 53, 54]), torch.tensor([1, 0, 1]))
+    assert loss.item() == pytest.approx(1.25 * np.log(2))
     loss.backward()
     expected = torch.zeros_like(z)
     expected[0, 6:9] = torch.tensor([.1, .1, -.1])
     expected[1, 57:59] = .1
+    expected[1, -1] = .25 * (.5 - .8)
     torch.testing.assert_close(z.grad, expected)
     s, die = decode_surv_hazard(z, floor)
     assert s[0, :5].tolist() == [1, 1, .5, .25, .125]
@@ -85,15 +86,15 @@ def test_next_combat_and_cross_segment_coverage():
     np.testing.assert_allclose(risk_labels([o, a], end)["room_y"][0], [1, 1, .8, 1])
 
 
-def test_hazard_all_items_and_censored():
+def test_hazard_completed_runs_across_chunks():
     net = net_of(randomize=False, **A1, survival_mode="hazard")
     cfg = TrainConfig(model=net.cfg, survival_coef=.1)
     opt = build_opt_surv(net, plan_ownership(net, cfg))
     rag = Ragged.from_obs([rich_combat_frame()], np.ones(1, np.int32))
-    items = [(rag, None, 50, False)] * 32 + [(rag, np.ones(4), 54, False)]
+    items = [(rag, np.zeros(4), 50, True)] * 32 + [(rag, np.ones(4), 54, False)]
     stats = surv_update(net, opt, items, cfg, torch.device("cpu"))
     assert stats["surv_n"] == 33 and stats["loss_surv_ms"] > 0
-    assert net.surv_head[-1].bias.grad[-1] == 0
+    assert net.surv_head[-1].bias.grad[-1] < 0
     assert all(p.grad is None for n, p in net.named_parameters() if not n.startswith("surv_head."))
 
 
@@ -126,3 +127,42 @@ def test_actor_batch_and_public_export(unified):
         assert len(out) == (2 if skip else 5)
         assert torch.equal(out[0], lg) and torch.equal(out[1], v)
         assert len(called) == (0 if skip else 2)
+
+
+def test_expected_floor():
+    z = torch.full((2, 3, 60), -1000.)
+    z[..., -1] = torch.tensor([-1000., torch.logit(torch.tensor(.4)), -4.6])
+    z[0, :, 4 + 32] = 1000.
+    z[..., 4 + 7] = 1000.  # 현재 층보다 앞선 사망은 제외한다.
+    exp, clear = decode_surv_hazard_expected_floor(z, 8)
+    torch.testing.assert_close(clear, torch.tensor([[49., 51., 49.04976]]).expand(2, -1))
+    torch.testing.assert_close(exp[0], torch.full((3,), 32.))
+    torch.testing.assert_close(exp[1], clear[1])
+    z[0, :, 4 + 32] = 0
+    exp, _ = decode_surv_hazard_expected_floor(z, 8)
+    torch.testing.assert_close(exp[0], (32 + clear[0]) / 2)
+
+
+def test_hazard_calibration_mixed_clear_floors():
+    # 각 집단 400런. 49층 20%, 연장 시 50층 25%, 51층 10%가 조건부로 사망한다.
+    last = torch.tensor([49] * 400 + [49] * 80 + [50] * 80 + [51] * 240)
+    died = torch.tensor([True] * 80 + [False] * 320 + [True] * 184 + [False] * 216)
+    floor = torch.full_like(last, 49)
+    x = torch.eye(2)
+    head = torch.nn.Linear(2, 60, bias=False)
+    torch.nn.init.zeros_(head.weight)
+    opt = torch.optim.Adam(head.parameters(), lr=.25)
+    for _ in range(200):
+        opt.zero_grad()
+        loss = hazard_loss(head(x).repeat_interleave(400, 0), floor, last, died)
+        loss.backward()
+        opt.step()
+    logits = head(x).detach()
+    h = logits[:, 4 + 49:-1].sigmoid()
+    rates = torch.tensor([[.2, 0, 0, 0, 0, 0], [.2, .25, .1, 0, 0, 0]])
+    cal = h[rates > 0] / rates[rates > 0]
+    torch.testing.assert_close(cal, torch.ones_like(cal), atol=.1, rtol=0)
+    assert h[rates == 0].max() < .01
+    _, clear = decode_surv_hazard_expected_floor(logits, 49)
+    torch.testing.assert_close(clear, torch.tensor([49., 51.]), atol=.05, rtol=0)
+    print("cal", cal.tolist(), "clear", clear.tolist())
