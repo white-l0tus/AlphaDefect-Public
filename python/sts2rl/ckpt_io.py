@@ -155,19 +155,20 @@ def build_teacher(tb: dict, student_mcfg: ModelConfig, device) -> PolicyValueNet
 class SlotTeachers(torch.nn.Module):
     """교사를 모두 같은 배치로 호출한다. 슬롯 구성에 따라 텐서 형상이 변하지 않는다."""
 
-    def __init__(self, teachers, indices):
+    def __init__(self, teachers, indices, compile_each: bool = False):
         super().__init__()
         self.teachers = torch.nn.ModuleList(teachers)
         self.register_buffer("indices", torch.tensor(indices, dtype=torch.long), persistent=False)
+        self._fwds = [torch.compile(t.forward, dynamic=True) if compile_each else t.forward for t in self.teachers]
 
     @torch.no_grad()
     def forward(self, batch):
         if self.indices.numel() == 1:
-            return (self.teachers[0](batch)[0],)
+            return (self._fwds[0](batch)[0],)
         ids = self.indices.index_select(0, batch["ppo_slot"])
-        logits = self.teachers[0](batch)[0]
-        for i, teacher in enumerate(self.teachers[1:], 1):
-            logits = torch.where((ids == i)[:, None], teacher(batch)[0], logits)
+        logits = self._fwds[0](batch)[0]
+        for i, fwd in enumerate(self._fwds[1:], 1):
+            logits = torch.where((ids == i)[:, None], fwd(batch)[0], logits)
         return (logits,)
 
 
@@ -181,10 +182,12 @@ def build_slot_teachers(cfg, fast, device):
         blob = torch.load(path, map_location="cpu", weights_only=True)
         teacher = build_teacher(blob, cfg.model, device)
         teacher.fast = fast
+        teacher.requires_grad_(False)
         indices[path] = len(teachers)
         teachers.append(teacher)
         del blob
-    return SlotTeachers(teachers, [indices[p] for p in paths]).to(device).eval().requires_grad_(False)
+    compile_each = bool(getattr(cfg, "learner_compile", False) and torch.device(device).type == "cuda")
+    return SlotTeachers(teachers, [indices[p] for p in paths], compile_each=compile_each).to(device).eval().requires_grad_(False)
 
 
 @dataclass
