@@ -114,7 +114,7 @@ def test_v5_full_and_ema_resume(tmp_path, monkeypatch):
     old = previous(monkeypatch, "model")
     mc = ModelConfig(**SMALL, **RUN9, **V5)
     cfg = TrainConfig(model=mc, survival_coef=.1)
-    net = old.PolicyValueNet(old.ModelConfig(**vars(mc)))
+    net = old.PolicyValueNet(old.ModelConfig(**cfg.to_dict()["model"]))
     plan = optim_setup.plan_ownership(net, cfg)
     main, _ = optim_setup.build_adam(net, cfg, plan, CPU)
     opt = optim_setup.build_opt_surv(net, plan)
@@ -140,11 +140,13 @@ def test_v5_full_and_ema_resume(tmp_path, monkeypatch):
 
 
 @pytest.mark.slow
-def test_compile_graph_breaks(monkeypatch):
+@pytest.mark.parametrize("detach", [True, False])
+def test_compile_graph_breaks(monkeypatch, detach):
     v4 = previous(monkeypatch, "model", "40f3e7b")
-    nets = [v4.PolicyValueNet(v4.ModelConfig(**SMALL, **RUN9, **A1)), net_of(**V5).train()]
+    nets = [v4.PolicyValueNet(v4.ModelConfig(**SMALL, **RUN9, **A1)), net_of(**V5, cand_room_detach=detach).train()]
     b = batch([rich_combat_frame(i) for i in range(3)], [1] * 3)
     b["dense_width_ref"] = torch.empty(b["ca_dense_W"], 0)
+    b["cand_feats"][:, :4] = .25
     rows = torch.tensor([0, 5, 10])
     breaks = []
     for net, kw in zip(nets, [{}, dict(ppo=True, room_rows=rows)]):
@@ -152,10 +154,16 @@ def test_compile_graph_breaks(monkeypatch):
         assert report.graph_count > 0
         breaks.append(report.graph_break_count)
     print("Dynamo graph breaks v4/v5", breaks)
-    assert breaks[1] <= breaks[0]
+    assert breaks[1] == 0
     run = torch.compile(nets[1].forward_all, dynamic=True, fullgraph=True, backend="eager")
     result = run(b, ppo=True, room_rows=rows)[3]
     torch.testing.assert_close(result["cand_room"], nets[1].forward_all(b)[3]["cand_room"][rows])
+    result["cand_room"].sum().backward()
+    grad = nets[1].cand_feat.weight.grad
+    if detach:
+        assert grad is None
+    else:
+        assert grad is not None and grad.abs().sum() > 0
 
 
 @pytest.mark.slow
@@ -306,3 +314,50 @@ def test_hazard_small_batch_fallback(died):
     stats = aux_phases.hazard_update(net, opt, buf, cfg, device)
     assert stats["surv_n"] == 1 and np.isfinite(stats["loss_surv_floor"])
     assert (net.surv_head[-1].bias.grad[-1] == 0).item() == died
+
+
+def test_cand_room_detach_config(monkeypatch, tmp_path):
+    import json
+    old = previous(monkeypatch, "model", "3d8e541")
+    old_cfg = previous(monkeypatch, "config", "3d8e541")
+    for kw in ({}, V5):
+        cfg = TrainConfig(model=ModelConfig(**kw))
+        before = old_cfg.TrainConfig(model=old.ModelConfig(**kw))
+        assert cfg.model.cand_room_detach
+        assert json.dumps(cfg.to_dict()) == json.dumps(before.to_dict())
+    for flag in ("--cand-room-detach", "--model-cand-room-detach"):
+        cfg = TrainConfig.from_args(["--cand-room-head", flag, "false"])
+        assert cfg.to_dict()["model"]["cand_room_detach"] is False
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(cfg.to_dict()))
+    assert not TrainConfig.from_args(["--config", str(path)]).model.cand_room_detach
+    assert TrainConfig.from_args(["--config", str(path), "--cand-room-detach"]).model.cand_room_detach
+
+
+def test_cand_room_detach_gradients(monkeypatch):
+    from tests.support.value import assert_identical
+
+    old = previous(monkeypatch, "model", "3d8e541")
+    net = net_of(**V5).train()
+    ref = old.PolicyValueNet(old.ModelConfig(**SMALL, **RUN9, **V5))
+    ref.load_state_dict(net.state_dict(), strict=True)
+    b = batch([rich_combat_frame(i) for i in range(3)], [1] * 3)
+    b["cand_feats"][:, :4] = .25
+    rows = torch.tensor([0, 5, 10])
+
+    def step(model):
+        model.zero_grad(set_to_none=True)
+        lg, v, _, ex = model.forward_all(b, ppo=True, room_rows=rows)
+        room = ex["cand_room"]
+        ppo_step.risk_loss(room, torch.ones_like(room)).backward()
+        return (lg, v, room), {n: p.grad for n, p in model.named_parameters()}
+
+    before = step(ref)
+    out, grads = step(net)
+    assert_identical(before, (out, grads))
+    assert all(g is None for n, g in grads.items() if not n.startswith("cand_room."))
+    net.cfg.cand_room_detach = False
+    joint, grads = step(net)
+    assert_identical(out, joint)
+    for prefix in ("encoder.", "cand_feat.", "cand_room."):
+        assert any(g is not None and g.abs().sum() > 0 for n, g in grads.items() if n.startswith(prefix))

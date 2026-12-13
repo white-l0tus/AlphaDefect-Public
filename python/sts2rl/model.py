@@ -167,6 +167,7 @@ class ModelConfig:
     survival_mode: str = "softmax"
     combat_aux_v5: bool = False
     cand_room_head: bool = False
+    cand_room_detach: bool = True
 # ---------------------------------------------------------------- 동결 구역 부속 끝: ModelConfig
 
 
@@ -1425,7 +1426,7 @@ class PolicyValueNet(nn.Module):
             if self.cfg.cand_room_head:
                 # zc 끝 두 블록은 [후보 문맥, 전역 표현]이다.
                 # PPO는 행마다 한 후보만 읽는다. 불리언 필터 없이 출력 크기를 B로 고정한다.
-                feat = zc.detach()[:, 2 * d:]
+                feat = (zc.detach() if self.cfg.cand_room_detach else zc)[:, 2 * d:]
                 if room_rows is not None and feat.shape[0]:
                     feat = feat.index_select(0, room_rows.clamp_min(0))
                 room = self.cand_room(torch.cat((feat[:, d:], feat[:, :d]), -1))

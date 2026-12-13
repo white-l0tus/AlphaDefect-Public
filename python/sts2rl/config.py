@@ -694,7 +694,7 @@ class TrainConfig:
                         else type(getattr(cfg.model, f.name)))
             p.add_argument("--model-" + f.name.replace("_", "-"), type=arg_type, default=None)
         p.add_argument("--survival-mode", dest="model_survival_mode", choices=("softmax", "hazard"))
-        for flag in ("combat_aux_v5", "cand_room_head"):
+        for flag in ("combat_aux_v5", "cand_room_head", "cand_room_detach"):
             p.add_argument("--" + flag.replace("_", "-"), dest="model_" + flag, type=_parse_bool, nargs="?", const=True)
         p.add_argument("--public-value-hl", dest="model_public_value_hl", type=_parse_bool, nargs="?", const=True)
         p.add_argument("--engine")
@@ -802,6 +802,8 @@ class TrainConfig:
 
     def to_dict(self) -> dict:
         out = dataclasses.asdict(self)
+        if self.model.cand_room_detach:
+            del out["model"]["cand_room_detach"]
         # 기존 설정과 configure 요청은 바이트 단위로 유지한다.
         for key in ("obs_format", "game_version", "init_weights_from", "init_zero_char_emb"):
             if out[key] == getattr(TrainConfig, key):

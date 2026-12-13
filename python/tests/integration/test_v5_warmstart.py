@@ -171,3 +171,54 @@ def test_onnx_public_only(tmp_path):
     expected = [lg, v, ex["surv"], ex["aux_v5"], ex["cand_room"]]
     for a, y in zip(model.run(None, inputs), expected, strict=True):
         torch.testing.assert_close(torch.from_numpy(a), y, atol=1e-5, rtol=0)
+
+
+@pytest.mark.skipif(not os.getenv("V5_HAZARD_FULL"), reason="V5_HAZARD_FULL에 기존 hazard 풀 체크포인트 경로 지정")
+@pytest.mark.parametrize("detach", [True, False])
+def test_real_hazard_resume(detach):
+    from sts2rl.content import with_catalog
+
+    path = Path(os.environ["V5_HAZARD_FULL"])
+    blob = torch.load(path, map_location=CPU, weights_only=False)
+    raw = dict(blob["config"])
+    cfg = TrainConfig(model=ModelConfig(**raw.pop("model")), **raw)
+    assert cfg.model.survival_mode == "hazard" and cfg.model.cand_room_head
+    cfg.model.cand_room_detach = detach
+    net = with_catalog(PolicyValueNet(cfg.model), cfg.game_version)
+    net.load_state_dict(blob["state"], strict=True)
+    _, main, muon, surv, rs = build(net, cfg, path)
+    assert rs.version == blob["version"]
+    assert_identical(blob["state"], net.state_dict())
+    assert_identical(blob["ema"], rs.ema_loaded)
+    assert_identical(blob["opt_sf"]["state"], main.state_dict()["state"])
+    assert_identical(blob["muon"], muon.state_dict())
+    assert_identical(blob["opt_surv"], surv.state_dict())
+
+
+def test_cand_room_joint_three_ppo_steps(tmp_path, monkeypatch):
+    import json
+    from sts2rl import train
+    from tests.support import synthetic_train as synth
+
+    def replay(*args, **kwargs):
+        prepared = synth.replay_batch(*args, **kwargs)
+        prepared.per_step["room_y"][:] = [1., 1., .3, 0.]
+        return prepared
+
+    monkeypatch.setattr(train, "collect_and_prep", replay)
+    cfg = dict(actors=0, eval_runs=0, learner_threads=1, batch_steps=32, total_steps=96,
+               minibatch=32, epochs=1, phi_coef=0, survival_coef=.1,
+               model=dict(d=32, heads=2, layers=1, unified_cand=True, survival_head=True,
+                          survival_mode="hazard", cand_room_head=True, cand_room_detach=False))
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(cfg))
+    run = tmp_path / "run"
+    with synth.training_session(monkeypatch):
+        train.main(["--config", str(path), "--learner-device", "cpu", "--run-dir", str(run)])
+    logs = [json.loads(line) for line in (run / "log.jsonl").read_text().splitlines()]
+    assert len(logs) == 3
+    assert all(not row["nan_skipped"] and row["cand_room_n"] == 32 for row in logs)
+    blob = torch.load(run / "latest.pt", map_location=CPU, weights_only=False)
+    assert blob["config"]["model"]["cand_room_detach"] is False
+    assert blob["state"]["cand_room.2.weight"].count_nonzero()
+    assert all(t.isfinite().all() for t in blob["state"].values())
