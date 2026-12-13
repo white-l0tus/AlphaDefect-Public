@@ -295,7 +295,7 @@
   }
  },
  "sts2rl.config:TrainConfig.from_args": {
-  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다. + Hard-case Slice B: hard_case_frac 범위, 은행 경로, rust 백엔드 검사 + 사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장 + R2 후보 방 예측 기울기 전달 선택, 기본 직렬화 보존 + R3 전투 보조 손실 기울기 전달 선택, 기본 직렬화 보존 + 네크로바인더 Rust 수집에 관측 형식 28 허용",
+  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다. + Hard-case Slice B: hard_case_frac 범위, 은행 경로, rust 백엔드 검사 + 사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장 + R2 후보 방 예측 기울기 전달 선택, 기본 직렬화 보존 + R3 전투 보조 손실 기울기 전달 선택, 기본 직렬화 보존 + 네크로바인더 Rust 수집에 관측 형식 28 허용 + 아이언클래드 Rust 수집의 관측 형식 28 지원 안내",
   "inventoried": true,
   "fields": [
    "code",
@@ -303,8 +303,8 @@
   ],
   "globals_diff": {},
   "record": {
-   "code": "d7cc5401d12e4652e5683297e053db6a12b7696e88162d2becd3b7a7474d9b49",
-   "ast": "6853d332030179c99890f6116eaa731e924803b0401752405a77e7381bee66d7",
+   "code": "5eb226ea87b232f8962c38fa12f5073625921ad2f0941dbfee64c194248d96d5",
+   "ast": "f7a3289fda0d818b48f1ecaec5beda90962315968d3b8b88ea6156f0d0b0b229",
    "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
    "globals": {
     "ModelConfig": "class:ModelConfig",
