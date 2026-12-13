@@ -49,7 +49,7 @@ def slim_summary(t: dict) -> dict:
 def slim_traj(t: dict) -> dict:
     """trajs 里的一局在主进程里的样子：主线程（value_probe.observe、remote_used）读的标量与逐步数组（共享内存里的视图）。"""
     out = {"len": int(t["len"]), "mode": int(t["mode"]), **{k: bool(t.get(k)) for k in TRAJ_FLAG_KEYS}}
-    for k in ("probe_terminated", "value_probe"):
+    for k in ("probe_terminated", "value_probe", "slot_id", "game_mode_id"):
         if k in t:
             out[k] = t[k]
     for k in TRAJ_STEP_KEYS:
@@ -67,6 +67,9 @@ def _encode_trajs(trajs: list[dict]) -> dict:
            **{k: np.fromiter((bool(t.get(k)) for t in trajs), bool, n) for k in TRAJ_FLAG_KEYS},
            "extra": {i: {k: t[k] for k in ("probe_terminated", "value_probe") if k in t}
                      for i, t in enumerate(trajs) if "probe_terminated" in t or "value_probe" in t}}
+    for key in ("slot_id", "game_mode_id"):
+        if n and key in trajs[0]:
+            enc[key] = np.fromiter((t[key] for t in trajs), np.int32, n)
     for k in TRAJ_STEP_KEYS:
         has = np.fromiter((isinstance(t.get(k), np.ndarray) and len(t[k]) == t["len"] for t in trajs), bool, n)
         parts = [t[k] for t, h in zip(trajs, has) if h]
@@ -98,6 +101,9 @@ class TrajSummaries:
             raise IndexError(i)
         e = self.enc; n_i = int(e["len"][i])
         out = {"len": n_i, "mode": int(e["mode"][i]), **{k: bool(e[k][i]) for k in TRAJ_FLAG_KEYS}, **e["extra"].get(i, {})}
+        for key in ("slot_id", "game_mode_id"):
+            if key in e:
+                out[key] = int(e[key][i])
         for k in TRAJ_STEP_KEYS:
             has, off, arr = self.step[k]
             if has[i]:

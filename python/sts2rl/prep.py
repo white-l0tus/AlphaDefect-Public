@@ -43,6 +43,20 @@ def cur_key(item: dict) -> str:
     return f"{slot}_{str(item.get('room') or '').lower()}" if slot in ("act1", "act2", "act3", "mix") else slot
 
 
+def slot_statistics(slots, ended, per_step, fresh):
+    """스텝은 학습에 들어온 최신 행, 승률과 층수는 처음부터 시작해 종료한 런 기준이다."""
+    counts = np.bincount(per_step["ppo_slot"][fresh], minlength=len(slots))
+    out = {}
+    for i, slot in enumerate(slots):
+        runs = [t for t in ended if t["slot_id"] == i and t["mode"] == MODE_RUN and not t.get("start_act")]
+        bosses = [win for t in runs for key, win in t.get("bosses", ()) if key.startswith("2:")]
+        out[slot["name"]] = dict(episodes=len(runs), steps=int(counts[i]),
+                                 run_win_rate=float(np.mean([t["win"] for t in runs])) if runs else None,
+                                 run_floor_mean=float(np.mean([t["floor"] for t in runs])) if runs else None,
+                                 boss3_win_rate=float(np.mean(bosses)) if bosses else None)
+    return out
+
+
 def intake_stats(items: list[dict], runs: list[dict]) -> dict:
     """（决策记录 168，只统计、不影响学习）整局各步有没有进学习，以及强制探索改选的去向。items 为这一批收到的整局轨迹
     （分段提交时含中途送出的段），runs 为这一批结束的整局；都含全部过旧、没进学习的。
@@ -205,6 +219,7 @@ class PreparedBatch:
     stage0: dict | None = None
     # 제안 5 K 암(config.confident_keep < 1): 서브샘플링 통계(ck_n_total, ck_n_kept, ck_kappa, ck_kept_conf, ck_dropped_conf, ck_ipw_mean). 꺼져 있으면 None
     ck: dict | None = None
+    slot_stats: dict | None = None
 
     def release(self) -> None:
         """组批进程（async_prep_proc）送来的批：解除 /dev/shm 共享内存块的名字并关闭映射。同步、线程组批的批没有共享内存，什么也不做。
@@ -297,6 +312,11 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
         st.got_any = True
         if kind == "error":
             raise RuntimeError(f"采集进程 {rank} 出错：\n{item}")
+        if cfg.slot_mix:
+            sid = item.get("slot_id")
+            if (type(sid) is not int or not 0 <= sid < len(cfg.slot_mix)
+                    or item.get("game_mode_id") != int(cfg.slot_mix[sid]["game_mode"] == "dread")):
+                raise ValueError(f"액터 {rank}의 궤적 슬롯 또는 모드 오류")
         if (pf := item.pop("prof", None)) is not None:
             actor_prof["n"] = actor_prof.get("n", 0) + 1
             for pk, pv in pf.items():
@@ -515,6 +535,11 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
                        macro_gae_center=gae_done-step_gae_done, ragged_wait=joined-gae_done,
                        ragged_copy=arena.copy_seconds if arena else 0.0, actions=dedup_done-joined,
                        normalize_stats=assembled-dedup_done, per_step_ev=time.perf_counter()-assembled)
+    slot_stats = None
+    if cfg.slot_mix:
+        for col, key in (("ppo_slot", "slot_id"), ("ppo_game_mode", "game_mode_id")):
+            per_step[col] = np.repeat(np.array([t[key] for t in trajs], np.int32), [t["len"] for t in trajs])
+        slot_stats = slot_statistics(cfg.slot_mix, ended, per_step, fresh)
     if new_surv and cfg.model.survival_mode == "hazard":
         new_surv = pack_hazard(new_surv)
     t_prep = time.time() - t_prep
@@ -524,7 +549,7 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
         phi_fresh=phi_fresh, new_wp=new_wp, new_surv=new_surv, group_c=st.group_c, n_macro_pending=len(st.macro_pending), n_group_pending=len(st.group_pending),
         luck=luck, fight_end=fight_end, data=data, actions=actions, old_logp=old_logp, beh_logp=beh_logp, adv=adv, ret=ret, macro=macro,
         fresh=fresh, forced=forced, legacy=legacy, det=det, use=use, adv_n=adv_n, w_pi=w_pi, det_used=det_used, N=N, dec=dec, multi=multi,
-        macro_eff=macro_eff, per_step=per_step, health_ev=health_ev, t_collect=t_collect, t_prep=t_prep, stage0=stage0, ck=ck_stats)
+        macro_eff=macro_eff, per_step=per_step, health_ev=health_ev, t_collect=t_collect, t_prep=t_prep, stage0=stage0, ck=ck_stats, slot_stats=slot_stats)
 
 
 class PrepPipeline:

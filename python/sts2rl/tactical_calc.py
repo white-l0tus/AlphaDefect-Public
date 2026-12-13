@@ -2,16 +2,16 @@
 
 Rust 어댑터가 프레임 옆에 붙이는 전술 확장 블록 두 배열을 0 초기화한 잔차로 읽는다. 형식 27 프레임 바이트는 한 바이트도 바뀌지 않는다.
 
-- glob_tc [G, 24] float32 (프레임당 1행, 전역 기록 glob_tok 순서로 펼친다): 0–22열은 `Linear(23, d)`, 23열(권능 번호 0–12)은 `Embedding(13, d)`.
+- glob_tc [G, 24] float32 (프레임당 1행, 전역 기록 glob_tok 순서로 펼친다): 0–22열은 `Linear(23, d)`, 23열은 v1에서 권능 번호 0–12, v2에서 권능 없는 공포 13까지 읽는다.
   전역 기록 임베딩에 더해진다(인코더 앞, `dc` 와 같은 자리) → 정책·V·V_pub 이 모두 본다.
 - cand_tc [C, 16] float32 (후보 행 순서, 중복 제거 시 대표 행만): `Linear(16, d)` 로 후보 행동 임베딩에 더한다.
-- 파라미터 23·d + 16·d + 13·d = 52·d (d=256 이면 13,312). 전부 0 초기화, 편향 없음 → 켜고 막 올린 순간의 출력은 꺼진 설정과 같다.
+- 파라미터는 v1에서 52·d, 공포 공통 임베딩을 더한 v2에서 55·d. 전부 0 초기화, 편향 없음 → 켜고 막 올린 순간의 출력은 꺼진 설정과 같다.
 
 학습 옵티마이저에서는 `dc` 뒤 맨 끝 Adam 그룹 "tc"(optim_setup.TC_GROUP), Muon 제외(`tc.`).
 `tactical_calc=0` 이면 collate_ragged 는 이 모듈의 계산을 하지 않고 Batch 의 두 필드는 None 이다(기존 배치와 비트 단위로 같다).
 
 블록 마스킹(절제, 설계서 6.4절): `BLOCKS` 의 이름으로 입력 일부를 0으로 가린다(`zero_blocks`). 평가 계약의 `tc_zero` 와 collate_ragged 의 `tc_zero` 인자가 쓴다.
-블록 드롭(`drop_frames`): 학습 수집에서 프레임 단위로 블록 전체(valid 포함)를 0으로 만든다(설계서 3.7절, TrainConfig.tac_drop_p).
+블록 드롭(`drop_frames`): 학습 수집에서 프레임 단위로 블록을 0으로 만든다(v2는 23열 유지)(설계서 3.7절, TrainConfig.tac_drop_p).
 """
 from __future__ import annotations
 
@@ -61,15 +61,15 @@ def zero_blocks(glob: np.ndarray, cand: np.ndarray, cand_kind: np.ndarray, names
     return glob, cand
 
 
-def drop_frames(glob: np.ndarray, cand: np.ndarray, cand_off: np.ndarray, p: float, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
-    """프레임별로 확률 p 로 블록 전체(valid 포함)를 0으로 만든 사본. glob [N, 24], cand [ΣM, 16], cand_off [N+1]."""
+def drop_frames(glob: np.ndarray, cand: np.ndarray, cand_off: np.ndarray, p: float, rng: np.random.Generator, ver: int = 1) -> tuple[np.ndarray, np.ndarray]:
+    """프레임별로 확률 p 로 블록을 0으로 만든 사본(v2는 23열 유지). glob [N, 24], cand [ΣM, 16], cand_off [N+1]."""
     if not 0.0 <= p < 1.0:
         raise ValueError("tac_drop_p 는 [0, 1) 이어야 한다")
     drop = rng.random(len(glob)) < p
     if not drop.any():
         return glob, cand
     glob, cand = glob.copy(), cand.copy()
-    glob[drop] = 0
+    glob[drop, :GLOB_LIN if ver == 2 else None] = 0
     rows = np.repeat(drop, np.diff(cand_off))
     cand[rows] = 0
     return glob, cand
@@ -81,12 +81,18 @@ class TacticalCalcProj(nn.Module):
     (Embedding 은 padding_idx=0: 권능 없음 행은 기울기를 받지 않아 0 으로 남는다 → 패딩 행·권능 없는 프레임의 기여가 정확히 0).
     생성 중에는 CPU 난수 상태를 보존한다(바깥 난수열이 꺼진 설정과 같다)."""
 
-    def __init__(self, d: int):
+    def __init__(self, d: int, ver: int = 1):
         super().__init__()
+        if ver not in (1, 2):
+            raise ValueError(f"전술 스키마 오류 {ver}")
+        self.ver = ver
         with torch.random.fork_rng(devices=[]):
             self.glob = nn.Linear(GLOB_LIN, d, bias=False)
             self.cand = nn.Linear(CAND_TC, d, bias=False)
-            self.dom = nn.Embedding(N_DOM, d, padding_idx=0)
+            self.dom = nn.Embedding(N_DOM if ver == 1 else 14, d, padding_idx=0)
+            if ver == 2:
+                self.gm = nn.Embedding(2, d, padding_idx=0)
+                nn.init.zeros_(self.gm.weight)
         nn.init.zeros_(self.glob.weight)
         nn.init.zeros_(self.cand.weight)
         nn.init.zeros_(self.dom.weight)
@@ -101,8 +107,14 @@ class TacticalCalcProj(nn.Module):
     def glob_add(self, b: dict, dtype: torch.dtype) -> torch.Tensor:
         """[G, d]: 전역 기록 임베딩에 더할 양(b["glob_tok"] 순서). 권능 색인은 반올림 → clamp → long(데이터 의존 분기 없음: CUDA Graph 안전)."""
         x = self._need(b, "glob_tc").to(self.glob.weight.dtype)
-        dom = x[:, GLOB_LIN].round().clamp(0, N_DOM - 1).long()
-        return (self.glob(x[:, :GLOB_LIN]) + self.dom(dom)).to(dtype)
+        dom = x[:, GLOB_LIN].round()
+        if self.ver == 1:  # v2의 권능 없는 공포 프레임을 기존 교사에 전달한다.
+            dom = torch.where(dom == 13, torch.zeros_like(dom), dom)
+        dom = dom.clamp(0, self.dom.num_embeddings - 1).long()
+        out = self.glob(x[:, :GLOB_LIN]) + self.dom(dom)
+        if self.ver == 2:
+            out = out + self.gm((dom > 0).long())
+        return out.to(dtype)
 
     def cand_add(self, b: dict, act: torch.Tensor) -> torch.Tensor:
         """[C, d]: 후보 행동 임베딩에 더할 양."""

@@ -119,7 +119,7 @@ class RustCollector:
         self.process = subprocess.Popen([binary, "multi"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log)
         self.pending = {}
         self.seq = [0] * cfg.envs_per_actor
-        self.tactical_calc = bool(getattr(getattr(cfg, "model", None), "tactical_calc", 0))
+        self.tactical_calc = int(getattr(getattr(cfg, "model", None), "tactical_calc", 0))
         # 학습 수집의 프레임 단위 블록 드롭(TrainConfig.tac_drop_p, 설계서 3.7절). 난수는 이 수집기 전용이라 액터의 다른 난수열을 건드리지 않는다
         self.tac_drop_p = float(getattr(cfg, "tac_drop_p", 0.0)) if self.tactical_calc else 0.0
         self.tac_rng = np.random.default_rng([int(getattr(cfg, "seed", 0)), 0x7AC, os.getpid()]) if self.tac_drop_p > 0 else None
@@ -128,7 +128,7 @@ class RustCollector:
             version = config.get("game_version") or os.environ.get("FOOL_GAME_VERSION", "v0.114.0")
             config["expected"] = {"protocol": 2, "format": self.obs_format or 27, "game_version": version}
             if self.tactical_calc:      # 켰을 때만 요구한다: 옛 바이너리는 기동 단계에서 멈춘다(support::validate), 꺼진 요청은 예전과 바이트 동일
-                config["expected"]["tactical_calc_ver"] = p.TAC_VER
+                config["expected"]["tactical_calc_ver"] = self.tactical_calc
             req = dict(op="configure", envs=len(self.seq), threads=cfg.rust_env_threads, config=config)
             if self.tactical_calc:
                 req["defaults"] = {"tactical_calc": True}
@@ -182,10 +182,10 @@ class RustCollector:
             self.write(dict(op="step", steps=steps))
         self.write(dict(op="poll"))
         results = decode_batch(self.read(), set(self.pending), self.tactical_calc, self.obs_format or p.FORMAT_FOOL4)
-        if self.tac_rng is not None:    # 드롭된 프레임은 블록 전체(valid 포함)가 0: 액터 추론과 궤적 저장이 같은 값을 본다
+        if self.tac_rng is not None:    # v2는 권능·모드 열을 유지한다. 액터 추론과 궤적 저장이 같은 값을 본다
             for _, obs in results:
                 if self.tac_rng.random() < self.tac_drop_p:
-                    obs.tac_glob = np.zeros_like(obs.tac_glob)
+                    obs.tac_glob[:23 if self.tactical_calc == 2 else None] = 0
                     obs.tac_cand = np.zeros_like(obs.tac_cand)
         self.pending.clear()
         return results

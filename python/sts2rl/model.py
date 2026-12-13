@@ -821,9 +821,9 @@ class PolicyValueNet(nn.Module):
         if cfg.domain_calc:         # Proposal 3 도메인 계산기(맨 끝 등록, 0 초기화, 생성 중 난수 상태 보존)
             self.dc = _dc.DomainCalcProj(d)
         if cfg.tactical_calc:       # Rust 전술 계산기(dc 뒤 맨 끝 등록: state_dict 키 순서 보존, 0 초기화, 생성 중 난수 상태 보존)
-            if int(cfg.tactical_calc) != 1:
+            if cfg.tactical_calc not in (1, 2):
                 raise ValueError(f"tactical_calc 는 0(꺼짐) 또는 1(스키마 v1) 이다(받은 값 {cfg.tactical_calc!r})")
-            self.tc = _tc.TacticalCalcProj(d)
+            self.tc = _tc.TacticalCalcProj(d, ver=cfg.tactical_calc)
         if cfg.survival_mode not in ("softmax", "hazard"):
             raise ValueError(f"survival_mode={cfg.survival_mode!r}")
         if cfg.survival_head and cfg.survival_mode == "hazard":

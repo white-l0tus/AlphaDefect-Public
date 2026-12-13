@@ -1,17 +1,18 @@
 {
  "_doc": "F0-e pinned intended edits (fingerprints.py expect). See README 'Wave 1 사용법'.",
  "sts2rl.actor:Trajectory.__init__": {
-  "reason": "Hard-case Slice B: is_hard_case, hc_fell_back 슬롯 초기화",
+  "reason": "Hard-case Slice B: is_hard_case, hc_fell_back 슬롯 초기화 / Gate 1 U0 슬롯 표지 전달·모드별 전투 종료 보정·슬롯별 집계",
   "inventoried": true,
   "fields": [
    "code",
-   "ast"
+   "ast",
+   "defaults"
   ],
   "globals_diff": {},
   "record": {
-   "code": "3f15bc85444afeeead65204374e41b9910a79942beecea8130ab82cfcf68c78b",
-   "ast": "42660337a7087ce47363675d07e2fca9e30075853864fe3ea4b01389c4e3f949",
-   "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
+   "code": "73ba40fdce4a221cc178657237c67c6f25aafb5de235c25bdc20509d58af9632",
+   "ast": "f04f89dc786389db3314d4d906e6acc6b6904f0b3e168d1fc14434136bf8117e",
+   "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
    "globals": {
     "Counter": "class:collections.Counter",
     "os": "module:os",
@@ -20,16 +21,26 @@
   }
  },
  "sts2rl.actor:_actor_loop": {
-  "reason": "설계서 4.4·5.3절 Wave 2B: receive() 의 보상 블록 넷을 actor_rewards 호출로 바꿨다(순서·누적 불변). + Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). _actor_loop 는 reset 요청에 mode_flags 를 싣고 커리큘럼에 game_mode 를 넘긴다. + Hard-case Slice B: hard_case_frac > 0일 때만 전용 난수로 은행 항목을 reset에 싣고, 그 런을 전투 연습 풀에서 뺀다. 0이면 F6 비트 동일 + 사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장",
+  "reason": "설계서 4.4·5.3절 Wave 2B: receive() 의 보상 블록 넷을 actor_rewards 호출로 바꿨다(순서·누적 불변). + Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). _actor_loop 는 reset 요청에 mode_flags 를 싣고 커리큘럼에 game_mode 를 넘긴다. + Hard-case Slice B: hard_case_frac > 0일 때만 전용 난수로 은행 항목을 reset에 싣고, 그 런을 전투 연습 풀에서 뺀다. 0이면 F6 비트 동일 + 사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장 / Gate 1 U0 슬롯 표지 전달·모드별 전투 종료 보정·슬롯별 집계",
   "inventoried": true,
   "fields": [
    "code",
-   "ast"
+   "ast",
+   "globals"
   ],
-  "globals_diff": {},
+  "globals_diff": {
+   "allocate_slots": [
+    null,
+    "func:allocate_slots:37884f422b5a9974"
+   ],
+   "hasattr": [
+    null,
+    "builtin:builtins.hasattr"
+   ]
+  },
   "record": {
-   "code": "d7a75661deb0cd1e9dd387a016a8bf99987fd019f015ce47f1e7cb006a1487b2",
-   "ast": "571668dbcc62127bf4553eda8432e3e8f01a0a228917693b5d91ebb533653827",
+   "code": "6f3081ac4ad1980bcfdf081ee2a0959a6ce7e94793ad8bd36ab55a4f6ec4c32d",
+   "ast": "2008217d741cd1cc75df9738a5ca57c4aa6745a6d44b2dc7fe2933bc9b781459",
    "defaults": "7689cd8172f7b2e15617384320c2aa122d026bc62cb766d04e4032aa5fee0c5e",
    "globals": {
     "ActionKind": "class:ActionKind",
@@ -63,6 +74,7 @@
     "_cur_version": "state:list",
     "_finish": "func:_finish:41d8ea91bd981bba",
     "all": "builtin:builtins.all",
+    "allocate_slots": "func:allocate_slots:37884f422b5a9974",
     "ancient_offer": "func:ancient_offer:5317475c37d3dce9",
     "ancient_rows": "func:ancient_rows:dbbbef8a9a7c598f",
     "any": "builtin:builtins.any",
@@ -90,6 +102,7 @@
     "float": "class:builtins.float",
     "frame_sig": "func:frame_sig:9af74ccccd5406a1",
     "getattr": "builtin:builtins.getattr",
+    "hasattr": "builtin:builtins.hasattr",
     "held_potion_ids": "func:held_potion_ids:7597853fe4c991fd",
     "hp_potential": "func:hp_potential:f50206ddf78a49cd",
     "infer_autocast": "func:infer_autocast:a160e921ff9d4f07",
@@ -139,50 +152,29 @@
   }
  },
  "sts2rl.actor:_finish": {
-  "reason": "설계서 4.4·5.3절 Wave 2B: _finish() 의 종국 정산(⑤ 퍼텐셜 종국 정산, 승리 보상, 마일스톤 환급, 연속 보스 연습·단판 전투 정산)을 문장 순서 그대로 actor_rewards.settle_terminal(cfg, t, final, win, t.mode == MODE_RUN) 한 줄로 바꿨다. 나머지 본문(생존 프레임 추출의 전역 np.random.choice 포함) 불변. F6 비트 동일. + Hard-case Slice B: hard-case·대체 런의 항목에만 hard_case / hc_fallback 키를 붙인다",
+  "reason": "설계서 4.4·5.3절 Wave 2B: _finish() 의 종국 정산(⑤ 퍼텐셜 종국 정산, 승리 보상, 마일스톤 환급, 연속 보스 연습·단판 전투 정산)을 문장 순서 그대로 actor_rewards.settle_terminal(cfg, t, final, win, t.mode == MODE_RUN) 한 줄로 바꿨다. 나머지 본문(생존 프레임 추출의 전역 np.random.choice 포함) 불변. F6 비트 동일. + Hard-case Slice B: hard-case·대체 런의 항목에만 hard_case / hc_fallback 키를 붙인다 / Gate 1 U0 슬롯 표지 전달·모드별 전투 종료 보정·슬롯별 집계",
   "inventoried": true,
   "fields": [
-   "code",
-   "ast",
    "globals"
   ],
   "globals_diff": {
-   "milestone_scale": [
-    "func:milestone_scale:543d0dc6da6d97e5",
-    null
-   ],
-   "next": [
-    "builtin:builtins.next",
-    null
-   ],
-   "reversed": [
-    "class:builtins.reversed",
-    null
-   ],
-   "reward_event": [
-    "func:reward_event:16e30d4ec5b31fe4",
-    null
-   ],
-   "settle_terminal": [
-    null,
-    "func:settle_terminal:034a71de13a09ec6"
-   ],
-   "str": [
-    "class:builtins.str",
-    null
+   "_steps": [
+    "func:_steps:94a704049824e053",
+    "func:_steps:e5a0579e326a6b4f"
    ]
   },
   "record": {
-   "code": "bdcfefd0fbf29c5ac589fa63a1aa7ace4e0a0639dad75abc81d9553b883430a9",
-   "ast": "376ef59f937de1738ccbfc667004616348f0572b0f8977dd3d4c33546504cdb8",
+   "code": "41d8ea91bd981bba4e1189ad569423ac7c261879b11d65e20134b2d83b506b28",
+   "ast": "f40b614a63c8522f89403e1d27bb013df80c2259a8af76f3c092c62d2015ea3d",
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {
     "MODE_RUN": "val:int:e79e418e48623569",
     "Ragged": "class:Ragged",
     "TokenKind": "class:TokenKind",
     "Zone": "class:Zone",
+    "_prof_key": "func:_prof_key:ed564a9e12ab2050",
     "_put": "func:_put:90e1a4aaf0a8be06",
-    "_steps": "func:_steps:10652844fb6aa03a",
+    "_steps": "func:_steps:e5a0579e326a6b4f",
     "bool": "class:builtins.bool",
     "boss_score": "func:boss_score:6cad11b6185a8093",
     "dict": "class:builtins.dict",
@@ -199,28 +191,98 @@
    }
   }
  },
- "sts2rl.actor:run_actor": {
-  "reason": "설계서 4.4·5.3절 Wave 2B: 본문 불변. 읽는 전역 _actor_loop 의 지문만 바뀐다. + Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). + Hard-case Slice B: 본문 불변. 전역 _actor_loop의 변경 + 사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장",
+ "sts2rl.actor:_steps": {
+  "reason": "Gate 1 U0 슬롯 표지 전달·모드별 전투 종료 보정·슬롯별 집계",
   "inventoried": true,
   "fields": [
+   "code",
+   "ast"
+  ],
+  "globals_diff": {},
+  "record": {
+   "code": "e5a0579e326a6b4fca96f9a76790e16f90a095b5ac3b1dd5ff515c5938ebdfc9",
+   "ast": "a2bb40d03b201d7b8d0a7f20b094046997e3c8eb031f4e898cb687984a07013e",
+   "defaults": "7689cd8172f7b2e15617384320c2aa122d026bc62cb766d04e4032aa5fee0c5e",
+   "globals": {
+    "MODE_RUN": "val:int:e79e418e48623569",
+    "Ragged": "class:Ragged",
+    "_CO_LABELS": "state:list",
+    "_DEDUP_MODE": "state:list",
+    "_FH_LABELS": "state:list",
+    "_cur_version": "state:list",
+    "any": "builtin:builtins.any",
+    "bool": "class:builtins.bool",
+    "co_labels": "func:co_labels:d263b056e3e1fbc2",
+    "combat_aux_labels": "func:combat_aux_labels:b1fc78b5823b7ee4",
+    "float": "class:builtins.float",
+    "future_labels": "func:future_labels:fe1b6d422e7c660e",
+    "int": "class:builtins.int",
+    "is_macro": "func:is_macro:4d614c885b23aa12",
+    "len": "builtin:builtins.len",
+    "np": "module:numpy",
+    "time": "module:time"
+   }
+  }
+ },
+ "sts2rl.actor:load_weights": {
+  "reason": "Gate 1 U0 전술 스키마 v2 생성·가중치 이식",
+  "inventoried": true,
+  "fields": [
+   "code",
+   "ast",
+   "defaults",
+   "globals"
+  ],
+  "globals_diff": {
+   "load_state": [
+    "func:load_state:a4e04de6764e3e6a",
+    "func:load_state:59378a9d0ba99aab"
+   ]
+  },
+  "record": {
+   "code": "9314453ab4f3704e9e2d3e6434b423365ba347c9eb33ea6a6ab72255f7a42b1f",
+   "ast": "12f0fe621b548b362bd5ffef18d296477e098a15d048dd178d27b5c4012161e3",
+   "defaults": "a78422bf5ecc8d517857156e71049f3ef98bd2a18a59f5b8fa3d2b77c1a59035",
+   "globals": {
+    "Exception": "class:builtins.Exception",
+    "_weights_mtime": "state:dict",
+    "float": "class:builtins.float",
+    "load_state": "func:load_state:59378a9d0ba99aab",
+    "os": "module:os",
+    "torch": "module:torch",
+    "winprob_online": "module:sts2rl.winprob_online"
+   }
+  }
+ },
+ "sts2rl.actor:run_actor": {
+  "reason": "설계서 4.4·5.3절 Wave 2B: 본문 불변. 읽는 전역 _actor_loop 의 지문만 바뀐다. + Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). + Hard-case Slice B: 본문 불변. 전역 _actor_loop의 변경 + 사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장 / Gate 1 U0 슬롯 표지 전달·모드별 전투 종료 보정·슬롯별 집계",
+  "inventoried": true,
+  "fields": [
+   "code",
+   "ast",
    "globals"
   ],
   "globals_diff": {
    "_actor_loop": [
     "func:_actor_loop:26c6f5ca58893bb6",
-    "func:_actor_loop:d7a75661deb0cd1e"
+    "func:_actor_loop:6f3081ac4ad1980b"
+   ],
+   "allocate_slots": [
+    null,
+    "func:allocate_slots:37884f422b5a9974"
    ]
   },
   "record": {
-   "code": "20ef40911709e9573153c64d5f127a9ffbd38b053c89a89d5cf2d88877a2f453",
-   "ast": "f9f65bd2d7ba4c28a3e21be8367384d9e637f2932a67f28c83033b2ff5e4f046",
+   "code": "b75ffd751f49aafbcf78cc4a0cd2458badc19194283cdb3de2c21acd1051c378",
+   "ast": "c020b9dec70ef969ab0101b3a619b92679791a080047e0e2cb89b68e4ee9725c",
    "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
    "globals": {
     "Exception": "class:builtins.Exception",
     "OSError": "class:builtins.OSError",
     "SystemExit": "class:builtins.SystemExit",
     "_STOP": "state:NoneType",
-    "_actor_loop": "func:_actor_loop:d7a75661deb0cd1e",
+    "_actor_loop": "func:_actor_loop:6f3081ac4ad1980b",
+    "allocate_slots": "func:allocate_slots:37884f422b5a9974",
     "contextlib": "module:contextlib",
     "open": "builtin:_io.open",
     "os": "module:os",
@@ -230,34 +292,39 @@
   }
  },
  "sts2rl.actor:send_segment": {
-  "reason": "Hard-case Slice B: hard-case 런의 중간 분할에만 start_act, hard_case 키를 붙인다",
+  "reason": "Hard-case Slice B: hard-case 런의 중간 분할에만 start_act, hard_case 키를 붙인다 / Gate 1 U0 슬롯 표지 전달·모드별 전투 종료 보정·슬롯별 집계",
   "inventoried": true,
   "fields": [
-   "code",
-   "ast"
+   "globals"
   ],
-  "globals_diff": {},
+  "globals_diff": {
+   "_steps": [
+    "func:_steps:94a704049824e053",
+    "func:_steps:e5a0579e326a6b4f"
+   ]
+  },
   "record": {
-   "code": "a311aa3212153249213d060845b877feecc2f7795d943c44506e94c4f888ff39",
-   "ast": "c6cb2a77e2be968f5020f0a5c49a074b5af8f65b1b583a1ae37c83eb804ed51d",
-   "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
+   "code": "d53a6e38eba75d0e6a777340c9a37fa012bc46083060e1df2236f3307e9d0136",
+   "ast": "c61f93c5cd8caf61f4504de40ad4b14e36f25f50d32794e9d54ec22c6263c638",
+   "defaults": "7689cd8172f7b2e15617384320c2aa122d026bc62cb766d04e4032aa5fee0c5e",
    "globals": {
+    "_prof_key": "func:_prof_key:ed564a9e12ab2050",
     "_put": "func:_put:90e1a4aaf0a8be06",
-    "_steps": "func:_steps:10652844fb6aa03a",
+    "_steps": "func:_steps:e5a0579e326a6b4f",
     "float": "class:builtins.float",
     "len": "builtin:builtins.len"
    }
   }
  },
  "sts2rl.config:TrainConfig.__eq__": {
-  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다. + Hard-case Slice B: TrainConfig.hard_case_frac, hard_case_bank 추가 + 사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장",
+  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다. + Hard-case Slice B: TrainConfig.hard_case_frac, hard_case_bank 추가 + 사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장 / Gate 1 U0 슬롯 설정·전술 스키마 검증과 기본 직렬화 보존",
   "inventoried": true,
   "fields": [
    "code"
   ],
   "globals_diff": {},
   "record": {
-   "code": "1adf4815179f6a100bbdb820d56c8daab95e7dce74e73a84541a2f239cfc6352",
+   "code": "7d249dd4370c5fb2c4810b7c1239063f462bc8febdb6e9dbe453c8cb512c4472",
    "ast": null,
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {
@@ -266,7 +333,7 @@
   }
  },
  "sts2rl.config:TrainConfig.__init__": {
-  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다. + Hard-case Slice B: TrainConfig.hard_case_frac, hard_case_bank 추가 + 사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장",
+  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다. + Hard-case Slice B: TrainConfig.hard_case_frac, hard_case_bank 추가 + 사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장 / Gate 1 U0 슬롯 설정·전술 스키마 검증과 기본 직렬화 보존",
   "inventoried": true,
   "fields": [
    "code",
@@ -274,28 +341,14 @@
   ],
   "globals_diff": {},
   "record": {
-   "code": "a552e0971d489135f86a9a766fc8d50c873b7d25f22dcd3617ed3e9e91b936de",
+   "code": "cebbf0526263bbf883a1aa92be3d68966bb6028695443ed35fd4ca0948aeae03",
    "ast": null,
-   "defaults": "339aeb193dadff67e969d2d5dad3e4125e9a4925c8e59bb96f9b26b74620f43f",
+   "defaults": "be8719015b0131add97edde0988f7f0f3069484506520c497eb15b483263b069",
    "globals": {}
   }
  },
- "sts2rl.config:TrainConfig.__repr__": {
-  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다. + Hard-case Slice B: TrainConfig.hard_case_frac, hard_case_bank 추가 + 사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장",
-  "inventoried": true,
-  "fields": [
-   "code"
-  ],
-  "globals_diff": {},
-  "record": {
-   "code": "3364cc03e1999547170c2756e912fb18b9fc092fbb3b8be48146a71174e63e0b",
-   "ast": null,
-   "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
-   "globals": {}
-  }
- },
- "sts2rl.config:TrainConfig.from_args": {
-  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다. + Hard-case Slice B: hard_case_frac 범위, 은행 경로, rust 백엔드 검사 + 사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장 + R2 후보 방 예측 기울기 전달 선택, 기본 직렬화 보존 + R3 전투 보조 손실 기울기 전달 선택, 기본 직렬화 보존 + 네크로바인더 Rust 수집에 관측 형식 28 허용 + 아이언클래드 Rust 수집의 관측 형식 28 지원 안내",
+ "sts2rl.config:TrainConfig.__post_init__": {
+  "reason": "Gate 1 U0 슬롯 설정·전술 스키마 검증과 기본 직렬화 보존",
   "inventoried": true,
   "fields": [
    "code",
@@ -303,8 +356,39 @@
   ],
   "globals_diff": {},
   "record": {
-   "code": "5eb226ea87b232f8962c38fa12f5073625921ad2f0941dbfee64c194248d96d5",
-   "ast": "f7a3289fda0d818b48f1ecaec5beda90962315968d3b8b88ea6156f0d0b0b229",
+   "code": "f45405d7d6a22afdac7aed3a8d6a423ffb591f5c1e86fd6008b49054cb5f7a41",
+   "ast": "14b9a6a4162b20c82bd8e013a22470e96a51eef2f14f55e379449f77790445fe",
+   "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
+   "globals": {
+    "ValueError": "class:builtins.ValueError"
+   }
+  }
+ },
+ "sts2rl.config:TrainConfig.__repr__": {
+  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다. + Hard-case Slice B: TrainConfig.hard_case_frac, hard_case_bank 추가 + 사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장 / Gate 1 U0 슬롯 설정·전술 스키마 검증과 기본 직렬화 보존",
+  "inventoried": true,
+  "fields": [
+   "code"
+  ],
+  "globals_diff": {},
+  "record": {
+   "code": "1e8abaa01787c5d6a8aca678e74cf2feb10ff20839cd8042cc8ad852df6fb5e1",
+   "ast": null,
+   "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
+   "globals": {}
+  }
+ },
+ "sts2rl.config:TrainConfig.from_args": {
+  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다. + Hard-case Slice B: hard_case_frac 범위, 은행 경로, rust 백엔드 검사 + 사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장 + R2 후보 방 예측 기울기 전달 선택, 기본 직렬화 보존 + R3 전투 보조 손실 기울기 전달 선택, 기본 직렬화 보존 + 네크로바인더 Rust 수집에 관측 형식 28 허용 + 아이언클래드 Rust 수집의 관측 형식 28 지원 안내 / Gate 1 U0 슬롯 설정·전술 스키마 검증과 기본 직렬화 보존",
+  "inventoried": true,
+  "fields": [
+   "code",
+   "ast"
+  ],
+  "globals_diff": {},
+  "record": {
+   "code": "5e32bc40dfa3e7f7a2017d0c1a8f8b928d2fc0deffcb5ef90ac5ef0e63b3582e",
+   "ast": "df45d9f78f5404732dc885dbe20bdce7b4e24642e2b0c69d3d90eef94febbc23",
    "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
    "globals": {
     "ModelConfig": "class:ModelConfig",
@@ -332,7 +416,7 @@
   }
  },
  "sts2rl.config:TrainConfig.to_dict": {
-  "reason": "사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장 + R2 후보 방 예측 기울기 전달 선택, 기본 직렬화 보존 + R3 전투 보조 손실 기울기 전달 선택, 기본 직렬화 보존",
+  "reason": "사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장 + R2 후보 방 예측 기울기 전달 선택, 기본 직렬화 보존 + R3 전투 보조 손실 기울기 전달 선택, 기본 직렬화 보존 / Gate 1 U0 슬롯 설정·전술 스키마 검증과 기본 직렬화 보존",
   "inventoried": true,
   "fields": [
    "code",
@@ -350,8 +434,8 @@
    ]
   },
   "record": {
-   "code": "94d52a08c7e4f85c7127b4abbf8704d7e7b9f8ad5feeefa6e99764c3120fceba",
-   "ast": "e1a45c8bd0d5951f9a600e6b962e0f03361b2c242ace885c34b0961b351f6a27",
+   "code": "d77e862110d59f583743c3598037bc990e4b7962c93f584ea9044f8fa7d249b4",
+   "ast": "fa242c699bda77eafa34552edb68a1854288df6cb6df0372ee6f05fecce0d953",
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {
     "TrainConfig": "class:TrainConfig",
@@ -557,6 +641,66 @@
    "globals": {}
   }
  },
+ "sts2rl.model:PolicyValueNet.__init__": {
+  "reason": "Gate 1 U0 전술 스키마 v2 생성·가중치 이식",
+  "inventoried": true,
+  "fields": [
+   "code",
+   "ast"
+  ],
+  "globals_diff": {},
+  "record": {
+   "code": "51740356bedc382ceaefaccd6b49a1d1409e37e6f6f12cdd68aa1d5c268e6a5c",
+   "ast": "e6e1b5091aca727280082a5775d6f41d0d27b59e8794f24ea3429da998a3cd4d",
+   "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
+   "globals": {
+    "CandAttnBlock": "class:CandAttnBlock",
+    "FUT_CODES": "val:int:8e9a85ddb3acd334",
+    "ID_ROLES": "val:tuple:8552b0c90bce1b2f",
+    "N_POOLS": "val:int:166f829e016f2315",
+    "ORC_SLOTS": "val:int:9f5ce5988a92d739",
+    "ORC_SUBS": "val:int:91c2a5652b88665d",
+    "PLE_CAND_COLS": "val:tuple:1c06ce4ddac0e81d",
+    "PLE_EDGES": "val:tuple:fbb73996eeec7830",
+    "PLE_TOK_COLS": "val:tuple:b67ec7c69ce16df8",
+    "RCY_C": "val:int:aa4fb8a61cab7db7",
+    "RCY_S": "val:int:3089c464221340fe",
+    "STEM_F": "val:int:210d181e850e9855",
+    "STEM_TYPES": "val:int:f88bf08a92daddcb",
+    "SURV_BINS": "val:int:d30b0c7fbcfe0475",
+    "SURV_MILESTONES": "val:int:3089c464221340fe",
+    "V29_CF": "val:int:aa4fb8a61cab7db7",
+    "V29_KINDS": "val:int:6f3e903d8f4bfe59",
+    "V29_TF": "val:int:0c59629d81806b2b",
+    "ValueError": "class:builtins.ValueError",
+    "XM_OWNERS": "val:int:d189e509a912fc3e",
+    "XM_ROLES": "val:int:0c59629d81806b2b",
+    "XM_SUBS": "val:int:6ce9d79a4ce259ad",
+    "XRead": "class:XRead",
+    "_dc": "module:sts2rl.domain_calc",
+    "_features": "module:sts2rl.features",
+    "_risk_head": "func:_risk_head:16e4f466294de5d3",
+    "_tc": "module:sts2rl.tactical_calc",
+    "abs": "builtin:builtins.abs",
+    "bool": "class:builtins.bool",
+    "content_table": "callable:_lru_cache_wrapper:sts2rl.content.content_table",
+    "enumerate": "class:builtins.enumerate",
+    "float": "class:builtins.float",
+    "int": "class:builtins.int",
+    "len": "builtin:builtins.len",
+    "max": "builtin:builtins.max",
+    "min": "builtin:builtins.min",
+    "nn": "module:torch.nn",
+    "np": "module:numpy",
+    "range": "class:builtins.range",
+    "reset_hazard": "func:reset_hazard:e0c0f8bafda8e781",
+    "set": "class:builtins.set",
+    "super": "class:builtins.super",
+    "torch": "module:torch",
+    "tuple": "class:builtins.tuple"
+   }
+  }
+ },
  "sts2rl.model:PolicyValueNet.forward_all": {
   "reason": "v5 PPO 선택 후보 계산·전역 레이블 수 집계 및 생존 표본의 공유 메모리 전송·분산 인코딩 + R2 후보 방 예측 기울기 전달 선택, 기본 직렬화 보존 + R3 전투 보조 손실 기울기 전달 선택, 기본 직렬화 보존",
   "inventoried": true,
@@ -583,6 +727,42 @@
     "torch": "module:torch"
    }
   }
+ },
+ "sts2rl.model:load_state": {
+  "reason": "Gate 1 U0 전술 스키마 v2 생성·가중치 이식",
+  "inventoried": true,
+  "fields": [
+   "code",
+   "ast",
+   "globals"
+  ],
+  "globals_diff": {
+   "expand_tactical_state": [
+    null,
+    "func:expand_tactical_state:5ea01878ffc04b5e"
+   ]
+  },
+  "record": {
+   "code": "59378a9d0ba99aab0028260b96a3ac25c1681c6341e1b9456681d1b5cb52eefd",
+   "ast": "14c12cd2782543aebf46deac621f26c7d9cfe0753ba1f795f86f7b67f4aa675a",
+   "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
+   "globals": {
+    "RuntimeError": "class:builtins.RuntimeError",
+    "_NEW_HEADS": "val:dict:c3a32e56cd20cb6b",
+    "_REMAP_SEEN": "state:set",
+    "any": "builtin:builtins.any",
+    "checkpoint_content_names": "func:checkpoint_content_names:7b05ec6266fda7cb",
+    "dict": "class:builtins.dict",
+    "expand_tactical_state": "func:expand_tactical_state:5ea01878ffc04b5e",
+    "len": "builtin:builtins.len",
+    "list": "class:builtins.list",
+    "print": "builtin:builtins.print",
+    "remap_columns": "func:remap_columns:3f9b4ae8b63af272",
+    "torch": "module:torch",
+    "tuple": "class:builtins.tuple"
+   }
+  },
+  "at": "sts2rl.model_state:load_state"
  },
  "sts2rl.muon:select": {
   "reason": "설계서 4.5절 ①·7절: muon.select 의 제외 접두사 인자화. deny=None 이면 optim_setup.muon_deny()(STEPPER_RULES 접두사 + MUON_DENY_PREFIX, MUON_DENY_SUFFIX)를 읽는다. 결과 집합·순서는 기준선과 같다(F3, test_optim_ownership.py). train 이름공간의 muon_select 정체성만 바뀐다.",
@@ -647,17 +827,111 @@
    }
   }
  },
- "sts2rl.train:_prep_proc_main": {
-  "reason": "R1 완료 런 전용 위험률 표본 수집",
+ "sts2rl.train:PreparedBatch.__eq__": {
+  "reason": "Gate 1 U0 슬롯 표지 전달·모드별 전투 종료 보정·슬롯별 집계",
   "inventoried": true,
-  "at": "sts2rl.prep_worker:_prep_proc_main",
+  "fields": [
+   "code"
+  ],
+  "globals_diff": {},
+  "record": {
+   "code": "93ba899b6a9e49371abfa9e2dd2b8ec134f306a34785221fc087d10b5df1ec6c",
+   "ast": null,
+   "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
+   "globals": {
+    "NotImplemented": "obj:builtins.NotImplementedType"
+   }
+  },
+  "at": "sts2rl.prep:PreparedBatch.__eq__"
+ },
+ "sts2rl.train:PreparedBatch.__init__": {
+  "reason": "Gate 1 U0 슬롯 표지 전달·모드별 전투 종료 보정·슬롯별 집계",
+  "inventoried": true,
+  "fields": [
+   "code",
+   "defaults"
+  ],
+  "globals_diff": {},
+  "record": {
+   "code": "93c340c230fff5009b319b5cda55f364db554c4bbc696b78a400ae79430df0f3",
+   "ast": null,
+   "defaults": "e6e059055e8af99cada45c2982a5177ed070d10c424b69df6255a9091af56df2",
+   "globals": {}
+  },
+  "at": "sts2rl.prep:PreparedBatch.__init__"
+ },
+ "sts2rl.train:PreparedBatch.__repr__": {
+  "reason": "Gate 1 U0 슬롯 표지 전달·모드별 전투 종료 보정·슬롯별 집계",
+  "inventoried": true,
+  "fields": [
+   "code"
+  ],
+  "globals_diff": {},
+  "record": {
+   "code": "f55814116737388bc32079d2a99c952ff04bb2c681fde7a50603077e1bd2ef74",
+   "ast": null,
+   "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
+   "globals": {}
+  },
+  "at": "sts2rl.prep:PreparedBatch.__repr__"
+ },
+ "sts2rl.train:TrajSummaries.__getitem__": {
+  "reason": "Gate 1 U0 슬롯 표지 전달·모드별 전투 종료 보정·슬롯별 집계",
+  "inventoried": true,
+  "fields": [
+   "code",
+   "ast"
+  ],
+  "globals_diff": {},
+  "record": {
+   "code": "d439253ba6aedaef1de2404a4d049d1988472ad8ccfd96e2577336601122ec0f",
+   "ast": "c06b42938213070b02d4e55bf40a10b2f8478db676e6da8d2a7951d3d48176eb",
+   "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
+   "globals": {
+    "IndexError": "class:builtins.IndexError",
+    "TRAJ_FLAG_KEYS": "val:tuple:6659378e1b49ec7d",
+    "TRAJ_STEP_KEYS": "val:tuple:988cf2cef1495a22",
+    "bool": "class:builtins.bool",
+    "int": "class:builtins.int"
+   }
+  },
+  "at": "sts2rl.prep_worker:TrajSummaries.__getitem__"
+ },
+ "sts2rl.train:_encode_trajs": {
+  "reason": "Gate 1 U0 슬롯 표지 전달·모드별 전투 종료 보정·슬롯별 집계",
+  "inventoried": true,
+  "fields": [
+   "code",
+   "ast"
+  ],
+  "globals_diff": {},
+  "record": {
+   "code": "6c0972b163f94a2339d8f661beef1f94379bcd009fa50f7520b0caf81b2e387d",
+   "ast": "322c01c8725b0721e4053c858e52a82ba4621e92e6a0964bd519d260afcd93c6",
+   "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
+   "globals": {
+    "TRAJ_FLAG_KEYS": "val:tuple:6659378e1b49ec7d",
+    "TRAJ_STEP_KEYS": "val:tuple:988cf2cef1495a22",
+    "bool": "class:builtins.bool",
+    "enumerate": "class:builtins.enumerate",
+    "isinstance": "builtin:builtins.isinstance",
+    "len": "builtin:builtins.len",
+    "np": "module:numpy",
+    "zip": "class:builtins.zip"
+   }
+  },
+  "at": "sts2rl.prep_worker:_encode_trajs"
+ },
+ "sts2rl.train:_prep_proc_main": {
+  "reason": "R1 완료 런 전용 위험률 표본 수집 / Gate 1 U0 슬롯별 교사와 선형 KL 감쇠·통계 기록",
+  "inventoried": true,
   "fields": [
    "globals"
   ],
   "globals_diff": {
    "collect_and_prep": [
     "func:collect_and_prep:8b60663d90a0feef",
-    "func:collect_and_prep:d41d1eb0c7b9b6aa"
+    "func:collect_and_prep:6a53c2e7ebf1fffa"
    ]
   },
   "record": {
@@ -675,7 +949,7 @@
     "ThreadPoolExecutor": "class:concurrent.futures.thread.ThreadPoolExecutor",
     "_BatchArena": "class:_BatchArena",
     "_shm_unlink_name": "func:_shm_unlink_name:24f1ca918f5e8b27",
-    "collect_and_prep": "func:collect_and_prep:d41d1eb0c7b9b6aa",
+    "collect_and_prep": "func:collect_and_prep:6a53c2e7ebf1fffa",
     "cpu_thread_budget": "func:cpu_thread_budget:3f88f5be5b13b8e9",
     "dict": "class:builtins.dict",
     "isinstance": "builtin:builtins.isinstance",
@@ -687,12 +961,51 @@
     "time": "module:time",
     "zip": "class:builtins.zip"
    }
-  }
+  },
+  "at": "sts2rl.prep_worker:_prep_proc_main"
+ },
+ "sts2rl.train:build_teacher": {
+  "reason": "Gate 1 U0 슬롯별 교사와 선형 KL 감쇠·통계 기록",
+  "inventoried": true,
+  "fields": [
+   "code",
+   "ast",
+   "globals"
+  ],
+  "globals_diff": {
+   "ValueError": [
+    null,
+    "class:builtins.ValueError"
+   ],
+   "expand_teacher": [
+    null,
+    "func:expand_teacher:b24f691ef93d1186"
+   ],
+   "load_state": [
+    "func:load_state:a4e04de6764e3e6a",
+    "func:load_state:59378a9d0ba99aab"
+   ]
+  },
+  "record": {
+   "code": "9ab5aa60ae3ace089494cfcbb17d139dab29648000113e97b8e86dfc6e25187f",
+   "ast": "e48df323c6d3da63bfaf6f0a066ac087dcfb38f452c621f1175adec5cc186b20",
+   "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
+   "globals": {
+    "PolicyValueNet": "class:PolicyValueNet",
+    "SystemExit": "class:builtins.SystemExit",
+    "ValueError": "class:builtins.ValueError",
+    "_features": "module:sts2rl.features",
+    "bool": "class:builtins.bool",
+    "expand_teacher": "func:expand_teacher:b24f691ef93d1186",
+    "load_state": "func:load_state:59378a9d0ba99aab",
+    "teacher_model_config": "func:teacher_model_config:d1036a3ffd469b77"
+   }
+  },
+  "at": "sts2rl.ckpt_io:build_teacher"
  },
  "sts2rl.train:collect_and_prep": {
-  "reason": "R1 완료 런 전용 위험률과 승리 조건부 클리어 층",
+  "reason": "R1 완료 런 전용 위험률과 승리 조건부 클리어 층 / Gate 1 U0 슬롯 표지 전달·모드별 전투 종료 보정·슬롯별 집계",
   "inventoried": true,
-  "at": "sts2rl.prep:collect_and_prep",
   "fields": [
    "code",
    "ast",
@@ -703,6 +1016,18 @@
     null,
     "val:int:d30b0c7fbcfe0475"
    ],
+   "ValueError": [
+    null,
+    "class:builtins.ValueError"
+   ],
+   "fight_end_center": [
+    "func:fight_end_center:b43d0d4482e19b65",
+    "func:fight_end_center:ab3fee193ea57aa5"
+   ],
+   "macro_defer": [
+    "func:macro_defer:ad4405a94df5fcee",
+    "func:macro_defer:47491bd1351e43e0"
+   ],
    "max": [
     null,
     "builtin:builtins.max"
@@ -710,11 +1035,19 @@
    "pack_hazard": [
     null,
     "func:pack_hazard:dbe957495235366a"
+   ],
+   "slot_statistics": [
+    null,
+    "func:slot_statistics:7833cc0e15b9c1e7"
+   ],
+   "type": [
+    null,
+    "class:builtins.type"
    ]
   },
   "record": {
-   "code": "d41d1eb0c7b9b6aa1f524283f378e18f49996fcc5e79533da1138b8efa043219",
-   "ast": "f6c5ee444f5225e58e7405501c44824fb9d227d2a62ab35ea86fc229b713b923",
+   "code": "6a53c2e7ebf1fffada8c5011d4939ac861b6ac293972aec501b0238733f540f2",
+   "ast": "fcb0759c57ad0fcf97e40cbb9634fdbbfb7ad6d52768cd064499d1c969cde77a",
    "defaults": "c80d4d0af2f94c5f85728b43e8114bccf7eb9723003d00313b59557101c38423",
    "globals": {
     "CO_POT_SLOTS": "val:int:166f829e016f2315",
@@ -731,6 +1064,7 @@
     "Ragged": "class:Ragged",
     "RuntimeError": "class:builtins.RuntimeError",
     "SURV_BINS": "val:int:d30b0c7fbcfe0475",
+    "ValueError": "class:builtins.ValueError",
     "_get_item": "func:_get_item:fef28888382f08c8",
     "any": "builtin:builtins.any",
     "bool": "class:builtins.bool",
@@ -738,7 +1072,7 @@
     "dedup_fix_actions": "func:dedup_fix_actions:9be71ea1b87f2766",
     "explained_variance": "func:explained_variance:705620d5e4aa38c7",
     "fight_cuts": "func:fight_cuts:90e28fb7c720e7ac",
-    "fight_end_center": "func:fight_end_center:b43d0d4482e19b65",
+    "fight_end_center": "func:fight_end_center:ab3fee193ea57aa5",
     "float": "class:builtins.float",
     "gae": "func:gae:ae184e1be386b25e",
     "gae_macro": "func:gae_macro:b4e2faefb3852da0",
@@ -746,7 +1080,7 @@
     "group_release": "func:group_release:4b1e52a4cfadf865",
     "int": "class:builtins.int",
     "len": "builtin:builtins.len",
-    "macro_defer": "func:macro_defer:ad4405a94df5fcee",
+    "macro_defer": "func:macro_defer:47491bd1351e43e0",
     "max": "builtin:builtins.max",
     "min": "builtin:builtins.min",
     "np": "module:numpy",
@@ -755,14 +1089,102 @@
     "print": "builtin:builtins.print",
     "queue": "module:queue",
     "round": "builtin:builtins.round",
+    "slot_statistics": "func:slot_statistics:7833cc0e15b9c1e7",
     "survival_label": "func:survival_label:7dbc5204fffd0203",
     "time": "module:time",
+    "type": "class:builtins.type",
     "zip": "class:builtins.zip"
    }
-  }
+  },
+  "at": "sts2rl.prep:collect_and_prep"
+ },
+ "sts2rl.train:fight_end_center": {
+  "reason": "Gate 1 U0 슬롯 표지 전달·모드별 전투 종료 보정·슬롯별 집계",
+  "inventoried": true,
+  "fields": [
+   "code",
+   "ast"
+  ],
+  "globals_diff": {},
+  "record": {
+   "code": "ab3fee193ea57aa582e3d3766bb08089966763446dd9269fa4821280e17b6e86",
+   "ast": "601bff14d6cb21ca0d84a75351bc7034edaccee161a8549b47552bb398b864c0",
+   "defaults": "992a18598c5b0a7ee560db8af1cba921feaf883f9d1228c2a793d857a2f58648",
+   "globals": {
+    "MODE_RUN": "val:int:e79e418e48623569",
+    "enumerate": "class:builtins.enumerate",
+    "fight_spans": "func:fight_spans:a1ef9e05e4a36dea",
+    "float": "class:builtins.float",
+    "int": "class:builtins.int",
+    "len": "builtin:builtins.len",
+    "max": "builtin:builtins.max",
+    "np": "module:numpy",
+    "round": "builtin:builtins.round",
+    "sorted": "builtin:builtins.sorted"
+   }
+  },
+  "at": "sts2rl.advantage:fight_end_center"
+ },
+ "sts2rl.train:load_resume_weights": {
+  "reason": "Gate 1 U0 전술 스키마 v2 생성·가중치 이식",
+  "inventoried": true,
+  "fields": [
+   "globals"
+  ],
+  "globals_diff": {
+   "load_state": [
+    "func:load_state:b89fa3923039f0cb",
+    "func:load_state:59378a9d0ba99aab"
+   ]
+  },
+  "record": {
+   "code": "a864728136cf920a04b91be02fa42ecd86b26ffea033144102090dbfa3fcf5a8",
+   "ast": "6784776524d5a0b54091e40a10359f6fc9d80ccf742fd76b917b8f306c909f46",
+   "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
+   "globals": {
+    "RuntimeError": "class:builtins.RuntimeError",
+    "any": "builtin:builtins.any",
+    "getattr": "builtin:builtins.getattr",
+    "hasattr": "builtin:builtins.hasattr",
+    "hazard_transition": "func:hazard_transition:cadff48f7f8ac167",
+    "load_state": "func:load_state:59378a9d0ba99aab",
+    "print": "builtin:builtins.print",
+    "set": "class:builtins.set",
+    "switch_groups_of": "func:switch_groups_of:c378b2b12238d449"
+   }
+  },
+  "at": "sts2rl.ckpt_io:load_resume_weights"
+ },
+ "sts2rl.train:macro_defer": {
+  "reason": "Gate 1 U0 슬롯 표지 전달·모드별 전투 종료 보정·슬롯별 집계",
+  "inventoried": true,
+  "fields": [
+   "code",
+   "ast"
+  ],
+  "globals_diff": {},
+  "record": {
+   "code": "47491bd1351e43e08a22266a656d38172d45d4d2a7c4ad020f3940b44965d9be",
+   "ast": "cfda959ce14f8de71f71268afbbb75ece0b43b81ffa945462b5f7a77e2fd2982",
+   "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
+   "globals": {
+    "MODE_RUN": "val:int:e79e418e48623569",
+    "Ragged": "class:Ragged",
+    "all": "builtin:builtins.all",
+    "bool": "class:builtins.bool",
+    "float": "class:builtins.float",
+    "gae_macro": "func:gae_macro:b4e2faefb3852da0",
+    "len": "builtin:builtins.len",
+    "np": "module:numpy",
+    "reversed": "class:builtins.reversed",
+    "survival_label": "func:survival_label:7dbc5204fffd0203",
+    "time": "module:time"
+   }
+  },
+  "at": "sts2rl.advantage:macro_defer"
  },
  "sts2rl.train:main": {
-  "reason": "설계서 4.2절·5.3절 Wave 2A: main() 의 준비 구간 M1–M7 을 함수로 뺐다(parse_entry·check_entry·build_net·load_teacher·build_search_kl·build_side_models·start_runtime 은 train.py, load_resume 은 ckpt_io.py, finish_optimizers·restore_fh_opt·value_side_params 는 optim_setup.py). 본문·문장 순서 불변(난수 소비·DDP 집합 연산·옵티마이저 생성 순서, 부록 D). ckpt.exists() 재검사는 load_resume 의 blob is not None 으로. 학습 루프(M8–M15)와 클로저(shaping·wp_coef·wp_state·pub_extra·ck_extra·terminate)는 그대로. Wave 1Z 의 M3 교체·시작 단언·첫 버전 감사를 포함한다. (Wave 2Z) rank 0 의 opt_surv 는 start_runtime 안의 옛 자리(생존 버퍼 뒤, t_last·조립 파이프라인 앞)에서 만들어 Runtime 으로 받는다. (Wave 2C) M14 기록 조립(sps 계산 다음 줄부터 rec 식 끝까지)을 train_stats.build_record 로 뺐다(본문 AST 동일, 지역 이름 → 같은 이름의 키워드 인자, (rec, flush_cards) 반환). ppo_profile·parent_profile 덧붙임과 기록·상태 파일 쓰기는 main() 에 남는다. (Wave 2C) M12 보조 단계 호출부(PPG 보관·보조 단계, 덱 점수, 승률 망, 생존 헤드, 탐색 증류)를 aux_phases.aux_steps 로 뺐다(본문 AST 동일, 전역 np.random 소비 순서 불변, 다시 대입하는 지역은 AuxResult 로 받는다). + Hard-case Slice B: 본문 불변. 전역 build_record(hc_n/hc_win/hc_fallback)의 변경 + 사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장 + v5 PPO 선택 후보 계산·전역 레이블 수 집계 및 생존 표본의 공유 메모리 전송·분산 인코딩",
+  "reason": "설계서 4.2절·5.3절 Wave 2A: main() 의 준비 구간 M1–M7 을 함수로 뺐다(parse_entry·check_entry·build_net·load_teacher·build_search_kl·build_side_models·start_runtime 은 train.py, load_resume 은 ckpt_io.py, finish_optimizers·restore_fh_opt·value_side_params 는 optim_setup.py). 본문·문장 순서 불변(난수 소비·DDP 집합 연산·옵티마이저 생성 순서, 부록 D). ckpt.exists() 재검사는 load_resume 의 blob is not None 으로. 학습 루프(M8–M15)와 클로저(shaping·wp_coef·wp_state·pub_extra·ck_extra·terminate)는 그대로. Wave 1Z 의 M3 교체·시작 단언·첫 버전 감사를 포함한다. (Wave 2Z) rank 0 의 opt_surv 는 start_runtime 안의 옛 자리(생존 버퍼 뒤, t_last·조립 파이프라인 앞)에서 만들어 Runtime 으로 받는다. (Wave 2C) M14 기록 조립(sps 계산 다음 줄부터 rec 식 끝까지)을 train_stats.build_record 로 뺐다(본문 AST 동일, 지역 이름 → 같은 이름의 키워드 인자, (rec, flush_cards) 반환). ppo_profile·parent_profile 덧붙임과 기록·상태 파일 쓰기는 main() 에 남는다. (Wave 2C) M12 보조 단계 호출부(PPG 보관·보조 단계, 덱 점수, 승률 망, 생존 헤드, 탐색 증류)를 aux_phases.aux_steps 로 뺐다(본문 AST 동일, 전역 np.random 소비 순서 불변, 다시 대입하는 지역은 AuxResult 로 받는다). + Hard-case Slice B: 본문 불변. 전역 build_record(hc_n/hc_win/hc_fallback)의 변경 + 사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장 + v5 PPO 선택 후보 계산·전역 레이블 수 집계 및 생존 표본의 공유 메모리 전송·분산 인코딩 / Gate 1 U0 슬롯별 교사와 선형 KL 감쇠·통계 기록",
   "inventoried": true,
   "fields": [
    "code",
@@ -776,7 +1198,7 @@
    ],
    "check_entry": [
     "func:check_entry:97ab1e7596df1ce0",
-    "func:check_entry:605a699d225eb34b"
+    "func:check_entry:6a65adeebdde5285"
    ],
    "distributed_hazard_features": [
     null,
@@ -785,6 +1207,10 @@
    "load_resume": [
     "func:load_resume:d0faf636319b21f6",
     "func:load_resume:23fe928d26080c29"
+   ],
+   "load_teacher": [
+    "func:load_teacher:82a5782bbd7b01c8",
+    "func:load_teacher:2a6182246a0486c9"
    ],
    "risk_loss": [
     null,
@@ -804,8 +1230,8 @@
    ]
   },
   "record": {
-   "code": "a7b0d4e0e6343251322d8625fbc4ed67a6fb77c5e5ac86cf729ec9a4027449aa",
-   "ast": "286d0ccc2a0a4320082ea6ca72d56ab80aa78354017f617c96c06d35296ff8f4",
+   "code": "706b9b9499bf3153c501565c19aac6903ab15c5a77b220cfbf08f67a4f20961a",
+   "ast": "cd7072a9400552ed1e8c3160cc7ef9f4d328317a77061d1142c2e96e159bfb70",
    "defaults": "3cbaf243ebed722c9a0a3edcedd12877561820fc9b18f95eb81bcb95b6affd6d",
    "globals": {
     "BrokenPipeError": "class:builtins.BrokenPipeError",
@@ -837,7 +1263,7 @@
     "build_record": "func:build_record:ab8fb25ddee1ee4b",
     "build_search_kl": "func:build_search_kl:eb048f1b97e68bd7",
     "build_side_models": "func:build_side_models:0eb9fd0c9a21aa53",
-    "check_entry": "func:check_entry:605a699d225eb34b",
+    "check_entry": "func:check_entry:6a65adeebdde5285",
     "chosen_cand_rows": "func:chosen_cand_rows:fc02d94ab043fb48",
     "confident_keep": "module:sts2rl.confident_keep",
     "contextlib": "module:contextlib",
@@ -858,7 +1284,7 @@
     "len": "builtin:builtins.len",
     "list": "class:builtins.list",
     "load_resume": "func:load_resume:23fe928d26080c29",
-    "load_teacher": "func:load_teacher:82a5782bbd7b01c8",
+    "load_teacher": "func:load_teacher:2a6182246a0486c9",
     "macro_diag": "func:macro_diag:d8463ff86a5e50fd",
     "make_stats_fns": "func:make_stats_fns:f612af318b9b9632",
     "max": "builtin:builtins.max",
@@ -899,6 +1325,37 @@
     "zip": "class:builtins.zip"
    }
   }
+ },
+ "sts2rl.train:pack_batch": {
+  "reason": "Gate 1 U0 슬롯 표지 전달·모드별 전투 종료 보정·슬롯별 집계",
+  "inventoried": true,
+  "fields": [
+   "globals"
+  ],
+  "globals_diff": {
+   "_encode_trajs": [
+    "func:_encode_trajs:8a827f76ad08b506",
+    "func:_encode_trajs:6c0972b163f94a23"
+   ]
+  },
+  "record": {
+   "code": "e020a313cdf525f4a54f6830584ee09e7a2989fb1354201489f9fe8b247fca38",
+   "ast": "e6f1429e0780bc997af3e8b092e5d94dad135cdde76a070ea956e01476d47f70",
+   "defaults": "5ace9273bdea3b3cc9d8b61e64262cb6a66267e14d9f23b3e0e2e21837848002",
+   "globals": {
+    "MODE_RUN": "val:int:e79e418e48623569",
+    "PreparedBatch": "class:PreparedBatch",
+    "_encode_trajs": "func:_encode_trajs:6c0972b163f94a23",
+    "getattr": "builtin:builtins.getattr",
+    "int": "class:builtins.int",
+    "intake_stats": "func:intake_stats:f283683f7413d2ce",
+    "pack_fields": "func:pack_fields:1b3484162f7b436b",
+    "slim_summary": "func:slim_summary:fc22058875b1a352",
+    "sum": "builtin:builtins.sum",
+    "time": "module:time"
+   }
+  },
+  "at": "sts2rl.prep_worker:pack_batch"
  },
  "sts2rl.train:save_checkpoint": {
   "reason": "사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장",
@@ -959,6 +1416,30 @@
    }
   },
   "at": "sts2rl.ckpt_io:save_checkpoint"
+ },
+ "sts2rl.train:slim_traj": {
+  "reason": "Gate 1 U0 슬롯 표지 전달·모드별 전투 종료 보정·슬롯별 집계",
+  "inventoried": true,
+  "fields": [
+   "code",
+   "ast"
+  ],
+  "globals_diff": {},
+  "record": {
+   "code": "f9214469a152fad18c9324475dde16b04a220b41b1024ef4b563213b276718e3",
+   "ast": "9c56cd39adb5332e7b6fb51401c6dfd8775ca3948b7bfdba53c83513e7cbcb0a",
+   "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
+   "globals": {
+    "TRAJ_FLAG_KEYS": "val:tuple:6659378e1b49ec7d",
+    "TRAJ_STEP_KEYS": "val:tuple:988cf2cef1495a22",
+    "bool": "class:builtins.bool",
+    "int": "class:builtins.int",
+    "isinstance": "builtin:builtins.isinstance",
+    "len": "builtin:builtins.len",
+    "np": "module:numpy"
+   }
+  },
+  "at": "sts2rl.prep_worker:slim_traj"
  },
  "sts2rl.train:surv_update": {
   "reason": "R1 완료 런 전용 위험률과 승리 조건부 클리어 층",

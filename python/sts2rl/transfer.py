@@ -5,7 +5,7 @@ import torch
 
 from .catalog import Catalog
 from .content import remap_columns
-from .model_state import _VOCAB_TABLES
+from .model_state import _VOCAB_TABLES, expand_tactical_state
 
 
 def exclusive_ids(catalog: Catalog, character: str) -> list[int]:
@@ -30,6 +30,8 @@ def exclusive_ids(catalog: Catalog, character: str) -> list[int]:
 @torch.no_grad()
 def init_weights(net, cfg):
     """학습 상태는 반환하지 않는다. v5 헤드는 통째로 없는 경우에만 새로 만든 값을 허용한다."""
+    if cfg.init_zero_char_emb and getattr(cfg, "slot_mix", None):
+        raise ValueError("slot_mix와 init_zero_char_emb를 함께 사용할 수 없습니다")
     path = Path(cfg.init_weights_from).expanduser()
     blob = torch.load(path, map_location="cpu", weights_only=True)
     key = next((k for k in ("ema", "model", "state") if blob.get(k)), None)
@@ -65,6 +67,7 @@ def init_weights(net, cfg):
             state.update({k: target[k] for k in keys})
         else:
             heads[head] = "이식"
+    expand_tactical_state(state, target)
     net.load_state_dict(state, strict=True)
     if heads.get("surv_head") == "이식" and net.cfg.survival_mode == "hazard" and old and old.get("survival_mode", "softmax") == "softmax":
         from .model import reset_hazard
@@ -85,3 +88,66 @@ def init_weights(net, cfg):
             table.index_fill_(0, torch.tensor(ids, device=table.device), 0)
         sample = [(i, catalog.vocab[i]) for i in ids[:5]]
         print(f"{cfg.character} 전용 ID {len(ids)}개, {tables} 총 {len(ids) * len(tables)}행 0 초기화, 예시 {sample}", flush=True)
+
+
+@torch.no_grad()
+def build_merged_init_checkpoint(base_ckpt, other_ckpt, base_char, other_char, alpha=0.5,
+                                 target_catalog_version="v0.115.0", target_tactical_calc=2,
+                                 base_weights="auto", other_weights="sf_x"):
+    """두 전문가의 공유 가중치만 보간하고 전용 ID와 캐릭터 행은 원본에서 이식한다."""
+    from sts2eval.policy import select_weights
+    from .content import with_catalog
+    from .model import ModelConfig, PolicyValueNet
+
+    if not 0 <= alpha <= 1:
+        raise ValueError("alpha는 0 이상 1 이하입니다")
+    catalog = Catalog(target_catalog_version)
+    base_char, other_char = base_char.upper(), other_char.upper()
+    rows = [exclusive_ids(catalog, c) + [catalog.vocab.index(f"CHARACTER.{c}")] for c in (base_char, other_char)]
+    if set(rows[0]).intersection(rows[1]):
+        raise ValueError("전문가 전용 행 중복")
+
+    def read(source):
+        return source if isinstance(source, dict) else torch.load(source, map_location="cpu", weights_only=True)
+
+    base = read(base_ckpt)
+    cfg = dict(base["config"], character=base_char, game_version=target_catalog_version,
+               model=dict(base["config"]["model"], tactical_calc=target_tactical_calc))
+    for key in ("init_weights_from", "init_zero_char_emb", "anchor_ckpts", "combat_anchor_ckpt", "slot_mix"):
+        cfg.pop(key, None)
+    net = with_catalog(PolicyValueNet(ModelConfig(**cfg["model"])), target_catalog_version)
+    target = net.state_dict()
+
+    def aligned(blob, weights):
+        _, selected = select_weights(blob, weights)
+        state = dict(selected)
+        proj = "content_proj.weight"
+        names = tuple(blob.get("content_names") or ())
+        if names:
+            if len(set(names)) != len(names) or len(names) != state[proj].shape[1]:
+                raise ValueError("content_names 중복 또는 사영 너비 불일치")
+            state[proj], _ = remap_columns(state[proj], names, net.content_names)
+        elif blob.get("catalog_version", blob["config"].get("game_version")) != target_catalog_version:
+            raise ValueError("카탈로그 변경 시 content_names 필요")
+        expand_tactical_state(state, target)
+        net.load_state_dict(state, strict=True)
+        return state
+
+    left = aligned(base, base_weights)
+    right = aligned(read(other_ckpt), other_weights)
+    merged = {}
+    for name, a in left.items():
+        b = right[name]
+        if torch.is_floating_point(a):
+            merged[name] = a + alpha * (b - a)
+        elif torch.equal(a, b):
+            merged[name] = a.clone()
+        else:
+            raise ValueError(f"비실수 버퍼 불일치 {name}")
+    for name in ("sid_emb.weight", "fut_emb.weight"):
+        for ids, source in zip(rows, (left, right)):
+            merged[name][ids] = source[name][ids]
+    if not all(torch.isfinite(t).all() for t in merged.values()):
+        raise ValueError("병합 결과에 비유한 가중치")
+    return dict(state=merged, config=cfg, catalog_version=target_catalog_version, content_names=list(net.content_names),
+                vocab_n=catalog.vocab_size, obs_format=base.get("obs_format") or cfg.get("obs_format") or 27, version=0)

@@ -138,7 +138,7 @@ def test_param_count_zero_init_and_rng_preserved():
     assert keys[-3:] == ["tc.glob.weight", "tc.cand.weight", "tc.dom.weight"] and keys.index("dc.glob.weight") < keys.index("tc.glob.weight")
     assert [k for k in keys if k.startswith("dc.")] == ["dc.glob.weight", "dc.cand.weight"]
     with pytest.raises(ValueError, match="tactical_calc"):
-        PolicyValueNet(mcfg(tc=2))
+        PolicyValueNet(mcfg(tc=3))
 
 
 @pytest.mark.integration
@@ -386,6 +386,7 @@ def test_adinfer_hello_bytes_and_batchpolicy_frames(tmp_path):
     assert adinfer.hello(0) == h1 and len(h1) == 20
     h2 = adinfer.hello(1)
     assert h2 == b"ADINFER2" + struct.pack("<IIIII", 34, 22, 14, 24, 16) and len(h2) == 28
+    assert adinfer.hello(2) == h2
     assert adinfer.parse_hello(h1) == 0 and adinfer.parse_hello(h2) == 1
     with pytest.raises(ValueError):
         adinfer.parse_hello(b"ADINFER2" + struct.pack("<IIIII", 34, 22, 14, 24, 15))
@@ -473,13 +474,15 @@ def subprocess_devnull():
 @pytest.mark.integration
 def test_collector_configure_and_reset_requests(monkeypatch, tmp_path):
     cfgs = {}
-    for tc in (0, 1):
+    for tc in (0, 1, 2):
         sub = tmp_path / f"tc{tc}"
         sub.mkdir()
         RC, col, script = _collector(monkeypatch, sub, tc)
         col.send(0, {"op": "reset", "mode": "run", "seed": "S"})
         cfgs[tc] = (json.loads((Path(str(script) + ".log")).read_text().splitlines()[0]), dict(col.pending[0]))
         col.process.stdin.close(); col.process.stdout.close(); col.process.wait(timeout=5)
+    assert cfgs[2][0]["config"]["expected"]["tactical_calc_ver"] == 2
+    assert cfgs[2][1]["tactical_calc"] is True
     off_req, off_pending = cfgs[0]
     on_req, on_pending = cfgs[1]
     assert off_req["config"]["expected"] == {"protocol": 2, "format": 27, "game_version": "v0.114.0"}            # 끔: 예전과 같다
@@ -494,17 +497,19 @@ def test_collector_recv_ready_decodes_and_drops_blocks(monkeypatch, tmp_path):
     ids = [0, 1]
     g, c = np.stack([f.tac_glob for f in frames]), np.concatenate([f.tac_cand for f in frames])
     body = make_body(frames, ids, section=(g, c))
-    for p_drop, dropped in ((0.0, False), (0.999999, True)):
-        sub = tmp_path / f"p{int(dropped)}"
+    for ver, p_drop, dropped in ((1, 0.0, False), (1, 0.999999, True), (2, 0.999999, True)):
+        sub = tmp_path / f"v{ver}p{int(dropped)}"
         sub.mkdir()
-        RC, col, _ = _collector(monkeypatch, sub, 1, p_drop)
+        RC, col, _ = _collector(monkeypatch, sub, ver, p_drop)
         col.write = lambda req: None
         col.read = lambda: body
         col.pending = {0: {"op": "reset"}, 1: {"op": "reset"}}
         res = dict(col.recv_ready(0.0))
         for k in ids:
             if dropped:
-                assert not res[k].tac_glob.any() and not res[k].tac_cand.any() and res[k].tac_cand.shape == frames[k].tac_cand.shape
+                assert not res[k].tac_glob[:23].any()
+                assert res[k].tac_glob[23] == (frames[k].tac_glob[23] if ver == 2 else 0)
+                assert not res[k].tac_cand.any() and res[k].tac_cand.shape == frames[k].tac_cand.shape
             else:
                 np.testing.assert_array_equal(res[k].tac_glob, frames[k].tac_glob)
         col.process.stdin.close(); col.process.stdout.close(); col.process.wait(timeout=5)

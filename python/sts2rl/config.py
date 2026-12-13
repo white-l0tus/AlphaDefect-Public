@@ -347,6 +347,8 @@ class TrainConfig:
         if engine is not None and self.env_backend not in (None, engine):
             raise ValueError("engine and env_backend disagree")
         self.env_backend = self.env_backend or engine or "csharp"
+        if self.slot_mix or self.anchor_ckpts:
+            self.check_slots()
     # 战斗课程里用各幕真实快照重打普通战、精英战的比例（占全部战斗，不计入进度调节）及其中打精英战的比例。
     # 第二幕 0.15 → 0.35（构筑训练起）→ 0.4；第一、三幕 0 → 0.15、0.1（真实局面扩到三幕起）
     act1_fraction: float = 0.15
@@ -674,6 +676,45 @@ class TrainConfig:
     game_version: str = "v0.114.0"
     init_weights_from: str = ""
     init_zero_char_emb: bool = False
+    slot_mix: list[dict] = field(default_factory=list)
+    anchor_ckpts: dict[str, str] = field(default_factory=dict)
+
+    def check_slots(self) -> None:
+        import math
+        from sts2env.rust_collector import supports_obs_format
+
+        if not isinstance(self.slot_mix, list) or not isinstance(self.anchor_ckpts, dict):
+            raise ValueError("slot_mix는 목록, anchor_ckpts는 사전이어야 합니다")
+        if self.slot_mix and self.init_zero_char_emb:
+            raise ValueError("slot_mix와 init_zero_char_emb를 함께 사용할 수 없습니다")
+        names = set()
+        for i, slot in enumerate(self.slot_mix):
+            if not isinstance(slot, dict):
+                raise ValueError(f"slot_mix[{i}] 형식 오류")
+            name, char, mode, fmt, weight = (slot.get(k) for k in ("name", "character", "game_mode", "obs_format", "weight"))
+            if (not isinstance(name, str) or not name.strip() or name in names
+                    or char not in ("FOOL", "SILENT", "DEFECT", "REGENT", "NECROBINDER", "IRONCLAD")
+                    or mode not in ("standard", "dread") or type(fmt) is not int or not supports_obs_format(char, fmt)
+                    or type(weight) not in (int, float) or not math.isfinite(weight) or weight <= 0):
+                raise ValueError(f"slot_mix[{i}] 설정 오류 {slot}")
+            names.add(name)
+        if self.anchor_ckpts:
+            self.teacher_paths()
+
+    def teacher_paths(self) -> list[str]:
+        paths = []
+        for slot in self.slot_mix or [dict(character=self.character)]:
+            path = self.anchor_ckpts.get(slot.get("name"), self.anchor_ckpts.get(slot["character"].upper()))
+            if not isinstance(path, str) or not path:
+                raise ValueError(f"슬롯 교사 경로 누락 {slot}")
+            paths.append(path)
+        return paths
+
+    def for_slot(self, i: int) -> "TrainConfig":
+        slot = self.slot_mix[i]
+        cfg = dataclasses.replace(self, **{k: slot[k] for k in ("character", "game_mode", "obs_format")})
+        cfg.slot_id = i  # 프로세스 내부 표지로만 사용하고 설정에는 직렬화하지 않는다.
+        return cfg
 
     @staticmethod
     def from_args(argv: list[str] | None = None) -> "TrainConfig":
@@ -681,6 +722,9 @@ class TrainConfig:
         p = argparse.ArgumentParser(description="战斗课程 + 整局 PPO（角色见 --character）")
         p.add_argument("--config", help="JSON 配置文件（命令行参数优先）")
         for f in dataclasses.fields(TrainConfig):
+            if f.name in ("slot_mix", "anchor_ckpts"):
+                p.add_argument("--" + f.name.replace("_", "-"), type=json.loads)
+                continue
             if f.name == "init_zero_char_emb":
                 p.add_argument("--init-zero-char-emb", type=_parse_bool, nargs="?", const=True)
                 continue
@@ -739,16 +783,16 @@ class TrainConfig:
                 p.error("--hard-case-frac > 0 cannot be combined with non-default --run-start-probs")
         if cfg.model.survival_mode not in ("softmax", "hazard"):
             p.error("--survival-mode must be softmax or hazard")
-        if cfg.model.tactical_calc not in (0, 1):
-            p.error("--model-tactical-calc must be 0 or 1")
+        if cfg.model.tactical_calc not in (0, 1, 2):
+            p.error("--model-tactical-calc must be 0, 1 or 2")
         if cfg.model.tactical_calc and cfg.env_backend != "rust":
             p.error("--model-tactical-calc requires --env-backend rust (only fool-envd emits the tactical block)")
-        if cfg.model.tactical_calc and cfg.eval_runs > 0:
+        if cfg.model.tactical_calc and cfg.eval_runs > 0 and not cfg.slot_mix:
             p.error("--model-tactical-calc 1 requires --eval-runs 0 (the in-training evaluator uses the C# engine, which emits no tactical block; evaluate with sts2eval on the rust backend)")
         if not 0.0 <= cfg.tac_drop_p < 1.0:
             p.error("--tac-drop-p must be in [0.0, 1.0)")
         if cfg.tac_drop_p > 0 and not cfg.model.tactical_calc:
-            p.error("--tac-drop-p > 0 requires --model-tactical-calc 1")
+            p.error("--tac-drop-p > 0 requires --model-tactical-calc 1 or 2")
         if not (0.0 < cfg.combat_temperature <= 10.0):
             p.error("--combat-temperature must be in (0.0, 10.0]")
         if cfg.combat_temp_ramp < 0:
@@ -763,6 +807,7 @@ class TrainConfig:
             if cfg.value_probe:
                 p.error("--combat-temperature != 1.0 cannot be combined with --value-probe")
         try:
+            cfg.check_slots()
             cfg.check_confident()
         except ValueError as e:
             p.error(str(e))
@@ -803,6 +848,9 @@ class TrainConfig:
 
     def to_dict(self) -> dict:
         out = dataclasses.asdict(self)
+        for key in ("slot_mix", "anchor_ckpts"):
+            if not out[key]:
+                del out[key]
         if self.model.cand_room_detach:
             del out["model"]["cand_room_detach"]
         if self.model.combat_aux_v5_detach:

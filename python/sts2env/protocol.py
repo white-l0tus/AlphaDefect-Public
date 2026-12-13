@@ -222,7 +222,7 @@ class Obs:
         return int(self.header[16]), int(self.header[17])
 
 
-def parse(buf: bytes) -> Obs:
+def parse(buf: bytes, tactical_calc_ver: int = TAC_VER) -> Obs:
     ver = int(np.frombuffer(buf, dtype=np.int32, count=1)[0])
     if ver not in COMPAT_VERSIONS:
         raise ValueError(f"观测格式版本不符：引擎 {ver}，Python {FORMAT_VERSION}")
@@ -258,14 +258,14 @@ def parse(buf: bytes) -> Obs:
         extra = json.loads(buf[off + 4:off + 4 + extra_len].decode("utf-8"))
     tac_glob = tac_cand = None
     if isinstance(extra, dict) and "tac" in extra:      # 단일 프레임 경로(설계서 3.3절): extra["tac"] = {"ver": 1, "g": [24], "c": [[16] × m]}
-        tac_glob, tac_cand = parse_tac(extra["tac"], m)
+        tac_glob, tac_cand = parse_tac(extra["tac"], m, tactical_calc_ver)
     return Obs(a, tok_ints, tok_feats, tok_priv, cand_ints, cand_feats, labels, extra, tac_glob, tac_cand)
 
 
-def parse_tac(tac: dict, m: int) -> tuple[np.ndarray, np.ndarray]:
+def parse_tac(tac: dict, m: int, ver: int = TAC_VER) -> tuple[np.ndarray, np.ndarray]:
     """단일 프레임 extra 의 "tac" 객체 → (glob float32[24], cand float32[m, 16]). 버전·폭·행 수가 다르면 즉시 실패한다(조용히 0으로 채우지 않는다)."""
-    if not isinstance(tac, dict) or int(tac.get("ver", -1)) != TAC_VER:
-        raise ValueError(f"전술 확장 블록 tac_ver 불일치: 기대 {TAC_VER}, 받음 {tac.get('ver') if isinstance(tac, dict) else tac!r}")
+    if ver not in (1, 2) or not isinstance(tac, dict) or int(tac.get("ver", -1)) != ver:
+        raise ValueError(f"전술 확장 블록 tac_ver 불일치: 기대 {ver}, 받음 {tac.get('ver') if isinstance(tac, dict) else tac!r}")
     g = np.asarray(tac["g"], np.float32)
     c = np.asarray(tac["c"], np.float32).reshape(-1, TAC_CAND) if len(tac["c"]) else np.zeros((0, TAC_CAND), np.float32)
     if g.shape != (TAC_GLOB,) or c.shape != (m, TAC_CAND):

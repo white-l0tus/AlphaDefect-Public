@@ -123,7 +123,7 @@ def _worker_init(model_cfg, tasks, counters, stop_event, caps, loop_log, device:
               stop=_Alive(stop_event, os.getppid()), caps=caps, loop_log=loop_log, all_dir=all_dir, merge=merge, dedup=dedup)
 
 
-def _worker_drain(snapshot: str, version: int, envs: int) -> list[dict]:
+def _worker_drain(snapshot: str, version: int, envs: int, rust_cfg=None) -> list[dict]:
     """从共享队列取对局打，直到队列取空。"""
     if _W["version"] != version:
         _W["net"].load_state_dict(torch.load(snapshot, map_location="cpu"))
@@ -140,7 +140,7 @@ def _worker_drain(snapshot: str, version: int, envs: int) -> list[dict]:
         with c.get_lock():
             c.value += 1
     return play(_W["net"], _W["device"], next_task, envs, _W["stop"], done_one, _W["caps"], _W["loop_log"], version, all_dir=_W["all_dir"],
-                policy=_worker_policy(), time_cap=_W["caps"].get("_time", 600.0))
+                policy=_worker_policy(), rust_cfg=rust_cfg, time_cap=_W["caps"].get("_time", 600.0))
 
 
 def _worker_policy() -> dict | None:
@@ -189,9 +189,13 @@ def _loop(cfg, weights_path: str, run_dir: Path, stop_event) -> None:
 def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, counters) -> None:
     version = -1
     last = 0.0
-    cur = CombatCurriculum(Catalog(cfg.game_version), CurriculumConfig.for_character(cfg.character, game_mode=cfg.game_mode), seed=4242)        # 只建一次：每次新建会让 128 场都是同一场
-    combat_specs = [cur.sample(0.5) for _ in range(cfg.eval_combats)]
-    eval_seeds = list(cfg.eval_seeds) if cfg.eval_seeds else [f"EVAL{k:03d}" for k in range(cfg.eval_runs)]
+    slots = [cfg.for_slot(i) for i in range(len(cfg.slot_mix))] or [cfg]
+    combat_specs = []
+    for slot in slots:
+        cur = CombatCurriculum(Catalog(slot.game_version), CurriculumConfig.for_character(slot.character, game_mode=slot.game_mode), seed=4242)
+        combat_specs.append([cur.sample(0.5) for _ in range(slot.eval_combats)])
+    seeds = list(cfg.eval_seeds) if cfg.eval_seeds else [f"EVAL{k:03d}" for k in range(cfg.eval_runs)]
+    eval_seeds = seeds * len(slots)
     done_versions = {r.get("version") for r in _read_jsonl(run_dir / "eval.jsonl")}   # 续训后不重复评测同一版本
     # 固定考卷（tools/exam_build.py 生成 exam.json，2026-10-26 起）：每 exam_every 版用贪心把冻结的 Boss 局面各打一遍，结果写 exam.jsonl
     exam = (_read_json(run_dir / "exam.json") or {}).get("items") or []
@@ -213,33 +217,41 @@ def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, co
         torch.save(net.state_dict(), snapshot)       # 工作进程从快照载入，一轮评测里所有对局用同一个版本
         last = time.time()
         status = _read_json(run_dir / "status.json")
-        prog = Progress(run_dir / "eval_progress.json", {"version": v, "start": last, "runs": cfg.eval_runs, "combats": len(combat_specs)})
+        prog = Progress(run_dir / "eval_progress.json", {"version": v, "start": last, "runs": len(eval_seeds), "combats": sum(map(len, combat_specs))})
         for c in counters.values():
             with c.get_lock():
                 c.value = 0
         # 金币由策略自己领（决策记录 160）：过渡期内评测照旧自动领，曲线前后可比；过渡结束（版本 ≥ start + span）后改为由策略领
         manual_gold = cfg.manual_gold_start is not None and v >= cfg.manual_gold_start + cfg.manual_gold_span
         lc = cfg.cut_flags(evaluating=True)     # 局面重复截断、跨回合无进展判输（判输线用 eval_stall_turns）
-        gm = cfg.mode_flags()                   # 게임 모드와 관측 형식
-        for k, seed in enumerate(eval_seeds):
-            tasks.put(({"mode": "run", "character": cfg.character, "ascension": 10, "seed": seed, "snapshots": True, "tag": k,
-                       "route_summary": cfg.route_summary, **({"auto_gold": False} if manual_gold else {}), **lc, **gm}, MODE_RUN, "run"))
-        for s in combat_specs:
-            tasks.put(({"mode": "combat", "spec": s, **lc, **gm}, MODE_COMBAT, "combat"))
+        results = []
         do_exam = bool(exam) and cfg.exam_every > 0 and v - last_exam >= cfg.exam_every
-        if do_exam:
-            last_exam = v
-            for k, it in enumerate(exam):
-                tasks.put(({"mode": "combat", "spec": it["spec"], "tag": k, **gm}, MODE_COMBAT, "exam"))
-        futs = [pool.submit(_worker_drain, snapshot, v, cfg.eval_envs) for _ in range(cfg.eval_workers)]
-        while True:
-            _, pending = wait(futs, timeout=1.0)
-            prog.update(counters["run"].value, counters["combat"].value)
-            if not pending or alive.is_set():
-                break
-        if alive.is_set():
-            break
-        results = [r for f in futs for r in f.result()]
+        for sid, slot in enumerate(slots):
+            gm = slot.mode_flags()
+            for k, seed in enumerate(seeds):
+                tasks.put(({"mode": "run", "character": slot.character, "ascension": 10, "seed": seed, "snapshots": True,
+                            "tag": sid * len(seeds) + k, "route_summary": cfg.route_summary,
+                            **({"auto_gold": False} if manual_gold else {}), **lc, **gm}, MODE_RUN, "run"))
+            for spec in combat_specs[sid]:
+                tasks.put(({"mode": "combat", "spec": spec, **lc, **gm}, MODE_COMBAT, "combat"))
+            if do_exam and sid == 0:
+                last_exam = v
+                for k, it in enumerate(exam):
+                    tasks.put(({"mode": "combat", "spec": it["spec"], "tag": k, **gm}, MODE_COMBAT, "exam"))
+            rust = slot if cfg.slot_mix and cfg.env_backend == "rust" else None
+            futs = [pool.submit(_worker_drain, snapshot, v, cfg.eval_envs, rust) for _ in range(cfg.eval_workers)]
+            while True:
+                _, pending = wait(futs, timeout=1.0)
+                prog.update(counters["run"].value, counters["combat"].value)
+                if alive.is_set():
+                    return
+                if not pending:
+                    break
+            for future in futs:
+                for result in future.result():
+                    if cfg.slot_mix:
+                        result.update(slot_id=sid, game_mode_id=int(slot.game_mode == "dread"))
+                    results.append(result)
         if do_exam:   # 考卷结果：按题目顺序的 0/1 串，便于不同版本按题配对
             res = ["-"] * len(exam)
             for r in results:
@@ -311,6 +323,13 @@ def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, co
             # 路线（只在打开路线摘要时有）：各幕走到 Boss 的局里，实际走的精英、休息处、前面有火堆的精英，与这一幕开头能做到的最多值
             "route": merge_route(r.get("route") for r in runs),
         }
+        if cfg.slot_mix:
+            rec["slot_stats"] = {}
+            for i, slot in enumerate(cfg.slot_mix):
+                subset = [r for r in runs if r["slot_id"] == i]
+                rec["slot_stats"][slot["name"]] = dict(
+                    episodes=len(subset), run_win_rate=float(np.mean([r["win"] for r in subset])) if subset else None,
+                    run_floor_mean=float(np.mean([r["floor"] for r in subset])) if subset else None)
         prev = _recent_rates(run_dir / "eval.jsonl", rec["runs"], cfg.eval_high_window, rec["seed_set"])
         with open(run_dir / "eval.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -649,7 +668,7 @@ def _dd_of(dd: str | None) -> str:
 
 def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict | None = None, loop_log: str | None = None,
          version: int | None = None, replay_all: bool = False, on_result=None, all_dir: str | None = None, policy: dict | None = None,
-         time_cap: float | None = 600.0) -> list[dict]:
+         time_cap: float | None = 600.0, rust_cfg=None) -> list[dict]:
     """用贪心策略打对局：next_task() 返回 (请求, 对局模式, 类别) 或 None（没有了）。
     引擎空出来就取下一局；返回每局的结果（含类别 kind），on_done(类别) 在每局结束时调用。
     caps：各类别的单局步数上限，超过按卡住结束（贪心策略可能来回打转）；最后几十步的决策类型记到 loop_log。
@@ -679,7 +698,13 @@ def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict
     boss_snaps: dict[int, dict] = {}     # boss_snaps：第一、二幕 Boss 开打前的快照（结果的 boss1、boss2 项）
     stage2: set[int] = set()     # 连打（spec 带 next_encounter）打到了第二场的引擎（头部 23 为本幕已打赢的 Boss 数）
     log = open(os.path.join(os.path.dirname(loop_log), "engine.log"), "ab") if loop_log else subprocess.DEVNULL
-    with VecEnv(envs, log=log, engine="csharp") as env:     # 评测始终用游戏本体（准绳），不随采集换引擎
+    if rust_cfg is None:
+        backend = VecEnv(envs, log=log, engine="csharp")
+    else:
+        from dataclasses import replace
+        from sts2env.rust_collector import RustCollector
+        backend = contextlib.closing(RustCollector(replace(rust_cfg, envs_per_actor=envs, tac_drop_p=0.0), log))
+    with backend as env:
         start_hp, mode_of, kind_of, steps, recent, req_of, last, combats, choices, offers, routes = {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
         ancients: dict[int, dict] = {}
         relics: dict[int, dict] = {}        # 跳过遗物的探针：(层, 界面, 遗物) → [幕, 0 提供 / 1 拿了 / 2 跳过]
@@ -809,12 +834,12 @@ def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict
                 return
             obs[i] = o
 
-        for i in range(len(env)):
+        for i in range(envs if rust_cfg is not None else len(env)):
             launch(i)
         while (env.pending or obs) and not stop_event.is_set():
             for i, o in env.recv_ready(timeout=1.0):
                 receive(i, o)
-            if time_cap and time.time() >= next_check:
+            if rust_cfg is None and time_cap and time.time() >= next_check:
                 next_check = time.time() + 5.0
                 for i in list(env.pending):
                     if i not in killed and i in t0 and time.time() - t0[i] > time_cap + 60:

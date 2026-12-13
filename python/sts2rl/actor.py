@@ -64,7 +64,7 @@ MODE_COMBAT, MODE_RUN = 0, 1
 
 
 class Trajectory:
-    __slots__ = ("mode", "obs", "actions", "logp", "logp_mu", "values", "rewards", "version", "vers", "hp_start", "max_hp", "potions", "spec", "floor", "act", "t0",
+    __slots__ = ("slot_tags", "mode", "obs", "actions", "logp", "logp_mu", "values", "rewards", "version", "vers", "hp_start", "max_hp", "potions", "spec", "floor", "act", "t0",
                  "snap", "snap_n", "view", "label_view", "phi", "phi_prev", "shaped", "hp_last", "hp_shaped", "choices", "pot_held", "pot_pending", "pot_wasted", "deck_phi", "deck_shaped",
                  "room", "cb_hp", "cb_max", "dmg_shaped", "pot_cost", "skip_cost", "relic_phi", "relic_shaped", "cb_key", "cb_floor", "bosses",
                  "elite_fights", "elite_pots", "boss_pots", "ancient", "cards", "req", "cb_log", "forced", "anc", "seg0", "stage2",
@@ -73,7 +73,8 @@ class Trajectory:
                  "co_real", "cb_first", "co_pred", "seg_fill", "det", "srch_ctx", "srch_b3", "fight0", "nv",
                  "is_hard_case", "hc_fell_back", "hc_entry", "hc_mismatch", "temp", "pmax")
 
-    def __init__(self, mode: int, version: int, spec: dict):
+    def __init__(self, mode: int, version: int, spec: dict, slot_tags=None):
+        self.slot_tags = slot_tags or {}
         self.mode, self.version, self.spec = mode, version, spec
         self.req = None     # 这一局的 reset 请求（卡住时记进 stuck.jsonl，照着重放可复现）
         self.cb_log = None  # 整局：当前战斗抽中要记房间结果时，开打时的那一半记录（room_log.py）
@@ -168,11 +169,28 @@ class Trajectory:
 _STOP = None
 
 
+def allocate_slots(n_actors: int, slots: list[dict]) -> list[int]:
+    """최대 잔여법으로 순서대로 배정하고 빈 슬롯은 가장 과다 배정된 슬롯에서 채운다."""
+    weights = np.array([s["weight"] for s in slots], dtype=np.float64)
+    quotas = n_actors * (weights / weights.sum())
+    counts = quotas.astype(int)
+    order = np.argsort(counts - quotas, kind="stable")
+    counts[order[:n_actors - counts.sum()]] += 1
+    if n_actors >= len(slots):
+        for empty in np.flatnonzero(counts == 0):
+            donor = np.argmax(np.where(counts > 1, counts - quotas, -np.inf))
+            counts[donor] -= 1
+            counts[empty] += 1
+    return np.repeat(np.arange(len(slots)), counts).tolist()
+
+
 def run_actor(rank: int, cfg, weights_path: str, out_queue, stop_event, infer_sock: str | None = None) -> None:
     """infer_sock：config.actor_infer_server 时推理进程的套接字（sts2rl/actor_infer_server.py）；这时采集进程不建网络、不读权重文件、
     不碰显卡，整批帧发给推理进程。None（默认）时与原来相同，本进程自己持有网络推理。"""
     global _STOP
     _STOP = stop_event
+    if cfg.slot_mix:
+        cfg = cfg.for_slot(allocate_slots(cfg.actors, cfg.slot_mix)[rank])
     # 采集进程（连同之后创建的线程和引擎子进程，nice 按线程继承）让学习进程优先用 CPU：
     # 4090 机上 CPU 被 256 个引擎占满时，学习一次从 3.05 秒降到 2.89 秒，训练吞吐 +6.5%（2026-10-26 实测）
     if cfg.actor_nice:
@@ -403,6 +421,11 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
         from .buildvalue_model import Estimator, obs_row as bv_row
         bv_est = Estimator(cfg.bv_model)
     rng = np.random.default_rng(cfg.seed * 1000 + rank)
+    slot_tags = {}
+    if cfg.slot_mix:
+        if not hasattr(cfg, "slot_id"):
+            cfg = cfg.for_slot(allocate_slots(cfg.actors, cfg.slot_mix)[rank])
+        slot_tags = dict(slot_id=cfg.slot_id, game_mode_id=int(cfg.game_mode == "dread"))
     cat = Catalog(cfg.game_version)
     vocab = cat.vocab
     free_pots = {i for i, k in enumerate(vocab) if k.startswith("POTION.") and k[len("POTION."):] in set(cfg.potion_free)}
@@ -547,7 +570,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
                 entry, reseed = hc
                 req.update(seed=entry["seed"], replay=entry["actions"], reseed_ooc=int(reseed), fallback_seed=spec["seed"])
                 spec["seed"] = entry["seed"]
-            trajs[i] = Trajectory(MODE_RUN, version, spec)
+            trajs[i] = Trajectory(MODE_RUN, version, spec, slot_tags)
             trajs[i].req = req
             if hc is not None:
                 trajs[i].start_act = int(entry["act"]) + 1     # 0이 아니어야 정규 런 통계·생존 라벨과 분리된다
@@ -563,7 +586,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
         elif chain["path"] and (chain_reload() or chain["items"]):
             spec = cur.chain_problem(chain["items"], chain["w"])
             spec.pop("_pid", None)
-            trajs[i] = Trajectory(MODE_COMBAT, version, spec)
+            trajs[i] = Trajectory(MODE_COMBAT, version, spec, slot_tags)
             trajs[i].label_view = None
             trajs[i].pq_v = None
             trajs[i].req = {"op": "reset", "mode": "combat", "spec": spec, "privileged": True, **cfg.cut_flags(), **bonus_flags, **mode_flags}
@@ -577,7 +600,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
                               cfg.second_boss_share, cfg.boss_chain_share)
             view = spec.pop("_view", None)
             pv = spec.pop("_pv", None)
-            trajs[i] = Trajectory(MODE_COMBAT, version, spec)
+            trajs[i] = Trajectory(MODE_COMBAT, version, spec, slot_tags)
             trajs[i].label_view = view
             trajs[i].pq_v = pv
             trajs[i].req = {"op": "reset", "mode": "combat", "spec": spec, "privileged": True, **cfg.cut_flags(), **bonus_flags, **mode_flags}
@@ -1239,7 +1262,7 @@ def _steps(t: Trajectory, boot: float, after=None, model=None) -> dict:
     if model and (model.combat_aux_v5 or model.cand_room_head):
         from .actor_labels import risk_labels
         co.update(risk_labels(t.obs[s:], after, model.combat_aux_v5, model.cand_room_head and t.mode == MODE_RUN))
-    return {**co, "aux_m": aux_m, "aux_win": aux_win, "aux_hp": aux_hp, "mode": t.mode, "macro": np.array([t.mode == MODE_RUN and is_macro(o) for o in t.obs[s:]], bool),
+    return {**t.slot_tags, **co, "aux_m": aux_m, "aux_win": aux_win, "aux_hp": aux_hp, "mode": t.mode, "macro": np.array([t.mode == MODE_RUN and is_macro(o) for o in t.obs[s:]], bool),
             "phi": np.array(t.phi[s:], np.float32), "ragged": Ragged.from_obs(t.obs[s:], np.full(len(t.obs) - s, t.mode)),
             "actions": np.array(t.actions[s:], np.int64), "logp": np.array(t.logp[s:], np.float32),
             "logp_mu": np.array(t.logp_mu[s:], np.float32), "forced": np.array(t.forced[s:], bool), "anc": np.array(t.anc[s:], bool),

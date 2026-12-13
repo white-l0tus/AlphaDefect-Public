@@ -134,19 +134,57 @@ def build_teacher(tb: dict, student_mcfg: ModelConfig, device) -> PolicyValueNet
         raise SystemExit("메모리 읽기(xmem_attn) 교사에 메모리 없는 학생은 지원하지 않는다: 두 망이 한 배치를 읽고 배치의 mem_* 는 학생 설정을 따른다")
     if bool(t_mcfg.domain_calc) and not bool(student_mcfg.domain_calc):
         raise SystemExit("도메인 계산기(domain_calc) 교사에 계산기 없는 학생은 지원하지 않는다: 배치의 glob_dc·cand_dc 는 학생 설정을 따른다")
-    if bool(t_mcfg.tactical_calc) and not bool(student_mcfg.tactical_calc):
-        raise SystemExit("전술 계산기(tactical_calc) 교사에 계산기 없는 학생은 지원하지 않는다: 배치의 glob_tc·cand_tc 는 학생 설정(환경이 내는 블록)을 따른다")
+    if t_mcfg.tactical_calc > student_mcfg.tactical_calc:
+        raise SystemExit("전술 계산기(tactical_calc) 교사보다 낮은 스키마의 학생은 지원하지 않는다")
     saved, saved_x, saved_dc, saved_tc = _features.ATTEND, _features.XMEM, _features.DOMAIN_CALC, _features.TACTICAL_CALC
     try:
-        teacher = PolicyValueNet(t_mcfg)
+        from .content import with_catalog
+        teacher = with_catalog(PolicyValueNet(t_mcfg), tb.get("catalog_version") or tb.get("config", {}).get("game_version"))
     finally:
         _features.ATTEND, _features.XMEM, _features.DOMAIN_CALC, _features.TACTICAL_CALC = saved, saved_x, saved_dc, saved_tc
     if teacher.cfg.macro_attend != student_mcfg.macro_attend:
         raise SystemExit(f"老师网络 macro_attend={teacher.cfg.macro_attend} 与学生 {student_mcfg.macro_attend} 不一致")
     ema = tb.get("ema") or tb.get("ema_state")
-    t_state = {**tb["state"], **ema} if ema else tb["state"]
+    t_state = {**(tb.get("state") or tb.get("model") or {}), **(ema or {})}
+    if not t_state:
+        raise ValueError("교사 가중치 누락")
     load_state(teacher, t_state, tb.get("content_names"))
     return teacher.to(device).eval()
+
+
+class SlotTeachers(torch.nn.Module):
+    """교사를 모두 같은 배치로 호출한다. 슬롯 구성에 따라 텐서 형상이 변하지 않는다."""
+
+    def __init__(self, teachers, indices):
+        super().__init__()
+        self.teachers = torch.nn.ModuleList(teachers)
+        self.register_buffer("indices", torch.tensor(indices, dtype=torch.long), persistent=False)
+
+    @torch.no_grad()
+    def forward(self, batch):
+        if self.indices.numel() == 1:
+            return (self.teachers[0](batch)[0],)
+        ids = self.indices.index_select(0, batch["ppo_slot"])
+        logits = self.teachers[0](batch)[0]
+        for i, teacher in enumerate(self.teachers[1:], 1):
+            logits = torch.where((ids == i)[:, None], teacher(batch)[0], logits)
+        return (logits,)
+
+
+def build_slot_teachers(cfg, fast, device):
+    paths = [Path(p).expanduser().resolve() for p in cfg.teacher_paths()]
+    indices = {}
+    teachers = []
+    for path in paths:
+        if path in indices:
+            continue
+        blob = torch.load(path, map_location="cpu", weights_only=True)
+        teacher = build_teacher(blob, cfg.model, device)
+        teacher.fast = fast
+        indices[path] = len(teachers)
+        teachers.append(teacher)
+        del blob
+    return SlotTeachers(teachers, [indices[p] for p in paths]).to(device).eval().requires_grad_(False)
 
 
 @dataclass

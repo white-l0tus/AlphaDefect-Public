@@ -97,7 +97,10 @@ def fight_end_center(trajs, advs, rets, cuts, gl: float, min_n: int = 32) -> dic
             # At each fight end, use the latest cut only if it lies inside this fight.
             last_cut = np.maximum.accumulate(np.where(cuts[k], np.arange(len(cuts[k])), -1))
             spans.extend((k, max(s, int(last_cut[last])), last, act) for s, last, act in fights)
-    by: dict[int, list[float]] = {}
+    mixed = len({t.get("game_mode_id", 0) for t in trajs}) > 1
+    if mixed:
+        spans = [(k, s, last, (trajs[k]["game_mode_id"], act)) for k, s, last, act in spans]
+    by = {}
     for k, s, last, act in spans:
         by.setdefault(act, []).append(float(advs[k][last]))
     mean = {a: float(np.mean(v)) for a, v in by.items() if len(v) >= min_n}
@@ -113,7 +116,7 @@ def fight_end_center(trajs, advs, rets, cuts, gl: float, min_n: int = 32) -> dic
             weights[key] = w
         advs[k][s:last + 1] -= w
         rets[k][s:last + 1] -= w
-    return {int(a): [len(v), round(float(np.mean(v)), 4)] for a, v in sorted(by.items())}
+    return {(f"{a[0]}:{a[1]}" if mixed else int(a)): [len(v), round(float(np.mean(v)), 4)] for a, v in sorted(by.items())}
 
 
 def gae_macro(values: np.ndarray, rewards: np.ndarray, macro: np.ndarray, lam: float, adv: np.ndarray, ret: np.ndarray, cut: np.ndarray | None = None,
@@ -195,6 +198,7 @@ def macro_defer(item: dict, pending: dict, version: int, cfg) -> dict | None:
     # 采样时的去重模式（actor._DEDUP_MODE）：各段一致才沿用，否则（或有段没有）记 None，学习端对这条轨迹照旧跑 rep_actions
     dms = {p.get("dedup_mode") for p in pieces}
     return {**({"room_y": cat("room_y")} if all("room_y" in p for p in pieces) else {}),
+            **{k: item[k] for k in ("slot_id", "game_mode_id") if k in item},
             "deferred": True, "dedup_mode": dms.pop() if len(dms) == 1 else None, "segment": True, "mode": MODE_RUN, "remote": item.get("remote", False), "len": n,
             "ragged": Ragged.concat([p["ragged"] for p in pieces]), "actions": cat("actions"), "logp": cat("logp"), "logp_mu": cat("logp_mu"),
             "forced": forced, "anc": cat("anc"), "values": v, "rewards": R.astype(np.float32), "vers": vers, "macro": np.ones(n, bool),

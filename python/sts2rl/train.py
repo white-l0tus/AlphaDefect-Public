@@ -156,6 +156,7 @@ def parse_entry(argv):
 def check_entry(cfg) -> str:
     """M1 검증과 동작 중복 제거 모드 설정. 돌려주는 dd 는 set_dedup 의 결과(수집·조립 쪽에 넘긴다)."""
     try:
+        cfg.check_slots()
         cfg.check_confident()       # 제안 5 K 암: confident_keep은 1.0 또는 1/k(k >= 2 정수), 범위 밖 손실과 동시 사용 금지(코드에서 직접 만든 cfg도 시작 시 한 번 검증)
     except ValueError as e:
         raise SystemExit(str(e))
@@ -199,6 +200,9 @@ def load_teacher(cfg, net, run_dir: Path, device, rank: int, distributed: bool):
     순서: (rank 0) latest.pt → 교사 파일 복사 → (DDP) barrier → 존재 확인 → 생성. 교사 방송은 main 이 check_layout·학생 방송 뒤에 한다."""
     teacher = None      # 战斗锚定（决策记录 267）：冻结的老师网络，只做前向
     if cfg.combat_anchor_coef > 0:
+        if cfg.anchor_ckpts:
+            from .ckpt_io import build_slot_teachers
+            return build_slot_teachers(cfg, net.fast, device)
         if not cfg.combat_anchor_ckpt:
             raise SystemExit("combat_anchor_coef > 0 要给 combat_anchor_ckpt")
         if rank == 0 and not Path(cfg.combat_anchor_ckpt).exists() and (run_dir / "latest.pt").exists():
@@ -675,7 +679,11 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
             gd_acc = {"n": 0}
             n_mb_ep = -(-len(use) // mb_size)    # 每遍的小批数（最后一组可能不满 acc_n 个）
             # 这一版小批的读者：学生，锚定系数 > 0 时还有冻结的老师（内部 version ≥ combat_anchor_until 后老师不再前向，旧架构老师要的 pk_* 也就不附）
-            mb_needs = batch_needs(cfg.model, teacher.cfg if teacher_on else None)
+            if teacher_on and cfg.anchor_ckpts:
+                needs = [batch_needs(cfg.model, t.cfg) for t in teacher.teachers]
+                mb_needs = {k: any(n[k] for n in needs) for k in needs[0]}
+            else:
+                mb_needs = batch_needs(cfg.model, teacher.cfg if teacher_on else None)
             # L1-e：batch_counts 的计数在主机上按全局下标求和（各进程用同一份数据，判定一致：要么都走主机、要么都 all_reduce）
             v5_counts = cfg.model.combat_aux_v5 or cfg.model.cand_room_head
             if distributed:
@@ -1170,6 +1178,13 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                 rec.update(B.ck)
                 rec["ck_minibatch"] = mb_size; rec["ck_n_mb_ep"] = n_mb_ep
                 rec["sps_collect"] = round(sps * B.ck["ck_n_total"] / max(N, 1))      # sps 는 입훈한(솎고 남은) 행 기준이라 κ배로 찍힌다
+            if B.slot_stats is not None:
+                rec["slot_stats"] = B.slot_stats
+                # 일반 실행은 표준 출력을 train.log로 리다이렉트한다. 직접 실행 시에도 슬롯 기록을 남긴다.
+                train_log = run_dir / "train.log"
+                if version % cfg.log_every == 0 and not (train_log.exists() and os.path.samefile(train_log, 1)):
+                    with train_log.open("a", encoding="utf-8") as slot_log:
+                        print(f"version={version} slot_stats={json.dumps(B.slot_stats, ensure_ascii=False)}", file=slot_log)
             if B.stage0 is not None:      # 제안 5 0단계 계측(config.stage0_telemetry): 읽기 전용, 학습 수치 불변
                 rec["stage0"] = B.stage0
             if flush_cards:

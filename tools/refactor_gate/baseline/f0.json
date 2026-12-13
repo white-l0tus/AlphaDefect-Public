@@ -50,8 +50,8 @@
    "PolicyValueNet.__init__": {
     "qualname": "PolicyValueNet.__init__",
     "module": "sts2rl.model",
-    "code": "273875d12f487298fe23d20b1ca866fdd467730b0186cd32964191ba35b5a200",
-    "ast": "6b62f1c243cd96cc8374bdcddac0d35e06216b12bda478907e919da96fd069f3",
+    "code": "51740356bedc382ceaefaccd6b49a1d1409e37e6f6f12cdd68aa1d5c268e6a5c",
+    "ast": "e6e1b5091aca727280082a5775d6f41d0d27b59e8794f24ea3429da998a3cd4d",
     "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
     "globals": {
      "CandAttnBlock": "class:CandAttnBlock",
@@ -8194,6 +8194,16 @@
      "init_zero_char_emb",
      "bool",
      "False"
+    ],
+    [
+     "slot_mix",
+     "list[dict]",
+     "factory:list:4f53cda18c2baa0c"
+    ],
+    [
+     "anchor_ckpts",
+     "dict[str, str]",
+     "factory:dict:44136fa355b3678a"
     ]
    ]
   },
@@ -8507,7 +8517,7 @@
    "top_keys_in_field_order": false
   },
   "counts": {
-   "TrainConfig": 329,
+   "TrainConfig": 331,
    "ModelConfig": 57
   }
  },

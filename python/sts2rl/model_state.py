@@ -111,10 +111,19 @@ def checkpoint_content_names(net: nn.Module, w, content_names=None) -> tuple[str
     return legacy_content_names(w.shape[1], cfg.vocab_size, cfg.content_enchant, cfg.content_upgrade) if cfg is not None else None
 
 
+def expand_tactical_state(state: dict, target: dict) -> None:
+    """v1 → v2 가중치 이식만 허용한다. 나머지 형상 오류는 엄격 적재에서 검출한다."""
+    name = "tc.dom.weight"
+    if name in state and "tc.gm.weight" in target and state[name].shape == (13, target[name].size(1)):
+        state[name] = torch.nn.functional.pad(state[name], (0, 0, 0, 1))
+        state.setdefault("tc.gm.weight", torch.zeros_like(target["tc.gm.weight"]))
+
+
 def load_state(net: nn.Module, state: dict, content_names=None) -> None:
     """加载权重；只允许缺后来新增的头（_NEW_HEADS），局外决策的头从战斗的头复制，其余必须一一对应。
     content_names：检查点里内容先验的特征名（checkpoint 的 content_names）；换了游戏版本时按名字对齐 content_proj 的列，没给时按列数推断。"""
     state = dict(state)
+    expand_tactical_state(state, net.state_dict())
     w, cur = state.get("content_proj.weight"), net.state_dict().get("content_proj.weight")
     old_names = checkpoint_content_names(net, w, content_names)
     if old_names is not None and w is not None and cur is not None and w.shape[0] == cur.shape[0] and old_names != net.content_names:

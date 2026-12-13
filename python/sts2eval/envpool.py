@@ -183,7 +183,7 @@ class CsEnvPool(_PoolBase):
         self._vec.close()
 
 
-def _decode_envd(body: bytes, expected: set[int], tactical_calc: bool = False) -> list[tuple[int, P.Obs | EngineError]]:
+def _decode_envd(body: bytes, expected: set[int], tactical_calc: int = 0) -> list[tuple[int, P.Obs | EngineError]]:
     """`fool-envd` poll 응답(`server.rs` `poll`) 해독. `rust_collector.decode_batch`와 같은 형식이지만 슬롯 오류를
     배치 전체 예외가 아니라 그 슬롯의 `EngineError`로 돌려준다(C# 풀과 같은 의미: 오류 난 런만 끝난다)."""
     off = 0
@@ -246,15 +246,15 @@ def _decode_envd(body: bytes, expected: set[int], tactical_calc: bool = False) -
 class _Envd:
     """`fool-envd` 프로세스 하나(프로세스당 환경 여러 개, 스레드 1)."""
 
-    def __init__(self, binary: str, envs: int, game_version: str, log: Any, tactical_calc: bool = False):
+    def __init__(self, binary: str, envs: int, game_version: str, log: Any, tactical_calc: int = 0):
         self.p = subprocess.Popen([binary, "multi"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0)
-        self.tactical_calc = bool(tactical_calc)
+        self.tactical_calc = int(tactical_calc)
         self.queue: dict[int, dict] = {}        # 아직 쓰지 않은 요청(로컬 슬롯 → 요청)
         self.inflight: set[int] = set()         # poll을 써 놓고 응답을 기다리는 로컬 슬롯
         self.seq = [0] * envs
         expected = {"protocol": 2, "format": RUST_FORMAT, "game_version": game_version}
         if self.tactical_calc:      # 켰을 때만 요구한다: 옛 바이너리는 기동 단계에서 멈춘다. 꺼짐이면 요청이 예전과 같다
-            expected["tactical_calc_ver"] = P.TAC_VER
+            expected["tactical_calc_ver"] = self.tactical_calc
         self.write({"op": "hello"})
         cfg_req = {"op": "configure", "envs": envs, "threads": 1, "config": {"expected": expected}}
         if self.tactical_calc:
@@ -322,7 +322,7 @@ class RustEnvPool(_PoolBase):
     def _spawn(self, k: int) -> _Envd:
         # 엔진 악수는 이 작업 공간의 게임 버전(engine/game_version.txt, rust_collector와 같다)을 기대한다.
         # contract.game_version은 체크포인트가 학습된 카탈로그 버전(기록용)이라 이전 버전 체크포인트에서 어긋난다
-        return _Envd(self.binary, min(self.per, self.n - k * self.per), GAME_VERSION, self._log, bool(getattr(self.contract, "tactical_calc", 0)))
+        return _Envd(self.binary, min(self.per, self.n - k * self.per), GAME_VERSION, self._log, int(getattr(self.contract, "tactical_calc", 0)))
 
     def __len__(self) -> int:
         return self.n

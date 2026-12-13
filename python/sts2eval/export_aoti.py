@@ -82,7 +82,7 @@ def frame_bytes(contract, *, macro=False, minimal=False):
     buf = b"".join(x.tobytes() for x in (h, np.array(tokens, "<i4"), tf, np.zeros((n, 2), "<f4"),
                                          np.array(candidates, "<i4"), cf)) + struct.pack("<I", 0)
     if contract.tactical_calc:
-        tac = dict(ver=p.TAC_VER, g=(np.arange(p.TAC_GLOB)/32).tolist(), c=[(np.arange(p.TAC_CAND)/16).tolist()]*m)
+        tac = dict(ver=contract.tactical_calc, g=(np.arange(p.TAC_GLOB)/32).tolist(), c=[(np.arange(p.TAC_CAND)/16).tolist()]*m)
         extra = json.dumps({"tac": tac}).encode()
         buf += struct.pack("<I", len(extra)) + extra
     return buf
@@ -91,7 +91,7 @@ def frame_bytes(contract, *, macro=False, minimal=False):
 def example(contract, dims, device):
     for count, minimal in ((min(dims[0], 2), False), (1, False), (1, True)):
         frames = [frame_bytes(contract, macro=bool(i), minimal=minimal) for i in range(count)]
-        r = Ragged.from_obs(list(map(p.parse, frames)), np.ones(count, np.int64))
+        r = Ragged.from_obs([p.parse(f, contract.tactical_calc) for f in frames], np.ones(count, np.int64))
         batch = collate_ragged(r, **({"tactical_calc": False} | contract.collate_kwargs())).to("cpu")
         need = (count, batch["core_idx"].shape[1], batch["mem_W"] or 0, len(r.tok_ints), batch["width"])
         if all(x <= y for x, y in zip(need, dims)):
@@ -142,7 +142,8 @@ def _export(policy, out_dir, buckets, precision, skip_aux, fixture, device):
     net = policy.net
     mixed = precision == Precision.BF16_TRUNK
     if mixed:
-        net = _MixedNet(net.cfg)
+        from sts2rl.content import with_catalog
+        net = with_catalog(_MixedNet(net.cfg), policy.contract.game_version)
         net.load_state_dict(policy.net.state_dict(), assign=True)
         net.to(device).infer_ready().eval()
     # 액터와 같이 고정 가중치의 내용 사영은 한 번만 계산한다.
@@ -151,7 +152,7 @@ def _export(policy, out_dir, buckets, precision, skip_aux, fixture, device):
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     contract = {"tactical_calc": False} | policy.contract.collate_kwargs()
-    manifest = dict(schema_version=1, checkpoint_sha256=policy.provenance["sha256"], device=device.type,
+    manifest = dict(schema_version=1, tactical_calc=policy.contract.tactical_calc, checkpoint_sha256=policy.provenance["sha256"], device=device.type,
                     precision=precision, skip_aux=skip_aux, contract=contract, buckets=[])
     for i, dims in enumerate(buckets):
         frames, batch, stage = example(policy.contract, dims, device)

@@ -257,6 +257,7 @@ def serve(argv=None):
     server = BatchPolicy(policy, value_mode=args.value_mode, lcb_beta=args.lcb_beta)
     server.warmup()
     args.dtype = args.precision
+    args.tactical_calc = policy.contract.tactical_calc
     wire.serve(args, server)
 
 

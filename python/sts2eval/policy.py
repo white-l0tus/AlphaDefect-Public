@@ -126,7 +126,7 @@ def load_policy(path, *, weights: str = "auto", device: str = "cpu") -> LoadedPo
     if cat_ver:
         with_catalog(net, cat_ver)
     load_state(net, state, blob.get("content_names"))
-    old_n, vocab_n = contract.vocab_n, Catalog().vocab_size
+    old_n, vocab_n = contract.vocab_n, (Catalog(cat_ver) if cat_ver else Catalog()).vocab_size
     n_unk = 0
     if old_n < vocab_n:
         with torch.no_grad():
