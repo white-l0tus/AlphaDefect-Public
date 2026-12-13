@@ -1,4 +1,5 @@
 """새 학습에서만 사용하는 캐릭터 간 가중치 이식."""
+import math
 from pathlib import Path
 
 import torch
@@ -95,26 +96,50 @@ def build_merged_init_checkpoint(base_ckpt, other_ckpt, base_char, other_char, a
                                  target_catalog_version="v0.115.0", target_tactical_calc=2,
                                  base_weights="auto", other_weights="sf_x"):
     """두 전문가의 공유 가중치만 보간하고 전용 ID와 캐릭터 행은 원본에서 이식한다."""
+    if not 0 <= alpha <= 1:
+        raise ValueError("alpha는 0 이상 1 이하입니다")
+    return build_multi_expert_init_checkpoint(
+        {base_char: base_ckpt, other_char: other_ckpt}, {base_char: 1 - alpha, other_char: alpha},
+        weight_keys={base_char: base_weights, other_char: other_weights},
+        target_catalog_version=target_catalog_version, target_tactical_calc=target_tactical_calc,
+        target_obs_format=None)
+
+
+@torch.no_grad()
+def build_multi_expert_init_checkpoint(experts, weights, *, weight_keys=None, zero_chars=(),
+                                       target_catalog_version="v0.115.0", target_tactical_calc=2,
+                                       target_obs_format=28):
+    """캐릭터별 체크포인트와 상대 비중을 받는다. 풀 체크포인트의 변형은 weight_keys에 명시한다."""
     from sts2eval.policy import select_weights
     from .content import with_catalog
     from .model import ModelConfig, PolicyValueNet
 
-    if not 0 <= alpha <= 1:
-        raise ValueError("alpha는 0 이상 1 이하입니다")
+    weight_keys = weight_keys or {}
+    if len(experts) < 2 or experts.keys() != weights.keys() or not weight_keys.keys() <= experts.keys():
+        raise ValueError("두 명 이상의 전문가와 일치하는 가중치가 필요합니다")
+    chars = [c.upper() for c in experts]
+    zero = [c.upper() for c in zero_chars]
+    if len(set(chars + zero)) != len(chars + zero):
+        raise ValueError("전문가와 0 초기화 캐릭터 중복")
+    total = sum(weights.values())
+    if not math.isfinite(total) or total <= 0 or any(w < 0 for w in weights.values()):
+        raise ValueError("가중치는 유한한 음이 아닌 값이고 합은 양수여야 합니다")
+    fractions = [weights[c] / total for c in experts]
     catalog = Catalog(target_catalog_version)
-    base_char, other_char = base_char.upper(), other_char.upper()
-    rows = [exclusive_ids(catalog, c) + [catalog.vocab.index(f"CHARACTER.{c}")] for c in (base_char, other_char)]
-    if set(rows[0]).intersection(rows[1]):
+    rows = {c: exclusive_ids(catalog, c) + [catalog.vocab.index(f"CHARACTER.{c}")] for c in chars + zero}
+    if len(set().union(*rows.values())) != sum(map(len, rows.values())):
         raise ValueError("전문가 전용 행 중복")
 
     def read(source):
         return source if isinstance(source, dict) else torch.load(source, map_location="cpu", weights_only=True)
 
-    base = read(base_ckpt)
-    cfg = dict(base["config"], character=base_char, game_version=target_catalog_version,
+    base = read(next(iter(experts.values())))
+    cfg = dict(base["config"], character=chars[0], game_version=target_catalog_version,
                model=dict(base["config"]["model"], tactical_calc=target_tactical_calc))
     for key in ("init_weights_from", "init_zero_char_emb", "anchor_ckpts", "combat_anchor_ckpt", "slot_mix"):
         cfg.pop(key, None)
+    if target_obs_format is not None:
+        cfg["obs_format"] = target_obs_format
     net = with_catalog(PolicyValueNet(ModelConfig(**cfg["model"])), target_catalog_version)
     target = net.state_dict()
 
@@ -133,21 +158,29 @@ def build_merged_init_checkpoint(base_ckpt, other_ckpt, base_char, other_char, a
         net.load_state_dict(state, strict=True)
         return state
 
-    left = aligned(base, base_weights)
-    right = aligned(read(other_ckpt), other_weights)
+    sources = [aligned(base if i == 0 else read(path), weight_keys.get(c, "auto"))
+               for i, (c, path) in enumerate(experts.items())]
     merged = {}
-    for name, a in left.items():
-        b = right[name]
-        if torch.is_floating_point(a):
-            merged[name] = a + alpha * (b - a)
-        elif torch.equal(a, b):
+    for name, a in sources[0].items():
+        if not torch.is_floating_point(a):
+            if any(not torch.equal(a, source[name]) for source in sources[1:]):
+                raise ValueError(f"비실수 버퍼 불일치 {name}")
             merged[name] = a.clone()
+        elif len(sources) == 2:
+            # Gate 1 보간의 부동소수점 연산 순서를 보존한다.
+            merged[name] = a + fractions[1] * (sources[1][name] - a)
         else:
-            raise ValueError(f"비실수 버퍼 불일치 {name}")
-    for name in ("sid_emb.weight", "fut_emb.weight"):
-        for ids, source in zip(rows, (left, right)):
+            merged[name] = sum(w * source[name] for w, source in zip(fractions, sources))
+
+    for name in _VOCAB_TABLES:
+        if name not in merged:
+            continue
+        for char, source in zip(chars, sources):
+            ids = rows[char]
             merged[name][ids] = source[name][ids]
+        for char in zero:
+            merged[name][rows[char]] = 0
     if not all(torch.isfinite(t).all() for t in merged.values()):
         raise ValueError("병합 결과에 비유한 가중치")
     return dict(state=merged, config=cfg, catalog_version=target_catalog_version, content_names=list(net.content_names),
-                vocab_n=catalog.vocab_size, obs_format=base.get("obs_format") or cfg.get("obs_format") or 27, version=0)
+                vocab_n=catalog.vocab_size, obs_format=target_obs_format or base.get("obs_format") or cfg.get("obs_format") or 27, version=0)
