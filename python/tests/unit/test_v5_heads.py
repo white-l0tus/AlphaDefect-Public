@@ -166,3 +166,32 @@ def test_hazard_calibration_mixed_clear_floors():
     _, clear = decode_surv_hazard_expected_floor(logits, 49)
     torch.testing.assert_close(clear, torch.tensor([49., 51.]), atol=.05, rtol=0)
     print("cal", cal.tolist(), "clear", clear.tolist())
+
+
+@pytest.mark.parametrize("room_detach", [True, False])
+def test_combat_aux_v5_detach_gradients(room_detach):
+    net = net_of(**A1, combat_aux_v5=True, cand_room_head=True, cand_room_detach=room_detach).train()
+    b = batch([rich_combat_frame(i) for i in range(3)], [1] * 3)
+    for detach in (True, False):
+        net.cfg.combat_aux_v5_detach = detach
+        net.zero_grad(set_to_none=True)
+        pred = net.forward_all(b, ppo=True)[3]["aux_v5"]
+        risk_loss(pred, torch.ones(3, 3)).backward()
+        assert net.value_aux_v5[-1].weight.grad.abs().sum() > 0
+        if detach:
+            assert all(p.grad is None for n, p in net.named_parameters() if not n.startswith("value_aux_v5."))
+        else:
+            assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in net.encoder.parameters())
+
+
+@pytest.mark.parametrize("flag", ["--combat-aux-v5-detach", "--model-combat-aux-v5-detach"])
+def test_combat_aux_v5_detach_config(flag, tmp_path):
+    import json
+
+    cfg = TrainConfig.from_args(["--combat-aux-v5", flag, "false"])
+    assert cfg.to_dict()["model"]["combat_aux_v5_detach"] is False
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(cfg.to_dict()))
+    assert not TrainConfig.from_args(["--config", str(path)]).model.combat_aux_v5_detach
+    restored = TrainConfig.from_args(["--config", str(path), "--combat-aux-v5-detach"])
+    assert "combat_aux_v5_detach" not in restored.to_dict()["model"]

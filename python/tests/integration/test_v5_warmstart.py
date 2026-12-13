@@ -175,7 +175,8 @@ def test_onnx_public_only(tmp_path):
 
 @pytest.mark.skipif(not os.getenv("V5_HAZARD_FULL"), reason="V5_HAZARD_FULL에 기존 hazard 풀 체크포인트 경로 지정")
 @pytest.mark.parametrize("detach", [True, False])
-def test_real_hazard_resume(detach):
+@pytest.mark.parametrize("combat_detach", [True, False])
+def test_real_hazard_resume(detach, combat_detach):
     from sts2rl.content import with_catalog
 
     path = Path(os.environ["V5_HAZARD_FULL"])
@@ -184,6 +185,7 @@ def test_real_hazard_resume(detach):
     cfg = TrainConfig(model=ModelConfig(**raw.pop("model")), **raw)
     assert cfg.model.survival_mode == "hazard" and cfg.model.cand_room_head
     cfg.model.cand_room_detach = detach
+    cfg.model.combat_aux_v5_detach = combat_detach
     net = with_catalog(PolicyValueNet(cfg.model), cfg.game_version)
     net.load_state_dict(blob["state"], strict=True)
     _, main, muon, surv, rs = build(net, cfg, path)
@@ -195,13 +197,15 @@ def test_real_hazard_resume(detach):
     assert_identical(blob["opt_surv"], surv.state_dict())
 
 
-def test_cand_room_joint_three_ppo_steps(tmp_path, monkeypatch):
+@pytest.mark.parametrize("combat_detach,room_detach", [(True, False), (False, True), (False, False)])
+def test_v5_joint_three_ppo_steps(tmp_path, monkeypatch, combat_detach, room_detach):
     import json
     from sts2rl import train
     from tests.support import synthetic_train as synth
 
     def replay(*args, **kwargs):
         prepared = synth.replay_batch(*args, **kwargs)
+        prepared.per_step["risk_y"][:] = [1., 1., .3]
         prepared.per_step["room_y"][:] = [1., 1., .3, 0.]
         return prepared
 
@@ -209,7 +213,8 @@ def test_cand_room_joint_three_ppo_steps(tmp_path, monkeypatch):
     cfg = dict(actors=0, eval_runs=0, learner_threads=1, batch_steps=32, total_steps=96,
                minibatch=32, epochs=1, phi_coef=0, survival_coef=.1,
                model=dict(d=32, heads=2, layers=1, unified_cand=True, survival_head=True,
-                          survival_mode="hazard", cand_room_head=True, cand_room_detach=False))
+                          survival_mode="hazard", cand_room_head=True, cand_room_detach=room_detach,
+                          combat_aux_v5=True, combat_aux_v5_detach=combat_detach))
     path = tmp_path / "config.json"
     path.write_text(json.dumps(cfg))
     run = tmp_path / "run"
@@ -217,8 +222,11 @@ def test_cand_room_joint_three_ppo_steps(tmp_path, monkeypatch):
         train.main(["--config", str(path), "--learner-device", "cpu", "--run-dir", str(run)])
     logs = [json.loads(line) for line in (run / "log.jsonl").read_text().splitlines()]
     assert len(logs) == 3
-    assert all(not row["nan_skipped"] and row["cand_room_n"] == 32 for row in logs)
+    assert all(not row["nan_skipped"] and row["cand_room_n"] == row["aux_v5_n"] == 32 for row in logs)
     blob = torch.load(run / "latest.pt", map_location=CPU, weights_only=False)
-    assert blob["config"]["model"]["cand_room_detach"] is False
+    model = blob["config"]["model"]
+    assert model.get("cand_room_detach", True) is room_detach
+    assert model.get("combat_aux_v5_detach", True) is combat_detach
+    assert blob["state"]["value_aux_v5.2.weight"].count_nonzero()
     assert blob["state"]["cand_room.2.weight"].count_nonzero()
     assert all(t.isfinite().all() for t in blob["state"].values())

@@ -110,7 +110,8 @@ def test_hazard_chunks_optimizer_and_convergence(monkeypatch):
     assert all(final[k] < cur[k] for k in ("loss_surv_floor", "loss_surv_ms"))
 
 
-def test_v5_full_and_ema_resume(tmp_path, monkeypatch):
+@pytest.mark.parametrize("combat_detach,room_detach", [(True, True), (False, True), (False, False)])
+def test_v5_full_and_ema_resume(tmp_path, monkeypatch, combat_detach, room_detach):
     old = previous(monkeypatch, "model")
     mc = ModelConfig(**SMALL, **RUN9, **V5)
     cfg = TrainConfig(model=mc, survival_coef=.1)
@@ -127,7 +128,10 @@ def test_v5_full_and_ema_resume(tmp_path, monkeypatch):
     ema = {k: v.clone() for k, v in net.state_dict().items()}
     ckpt_io.save_checkpoint(path, net, main, cfg, 10400, .1, 10000,
                             extra=dict(opt_surv=opt.state_dict(), ema_state=ema))
+    mc.combat_aux_v5_detach = combat_detach
+    mc.cand_room_detach = room_detach
     new = PolicyValueNet(mc)
+    new.load_state_dict(net.state_dict(), strict=True)
     plan = optim_setup.plan_ownership(new, cfg)
     adam, _ = optim_setup.build_adam(new, cfg, plan, CPU)
     surv = optim_setup.build_opt_surv(new, plan)
@@ -141,9 +145,11 @@ def test_v5_full_and_ema_resume(tmp_path, monkeypatch):
 
 @pytest.mark.slow
 @pytest.mark.parametrize("detach", [True, False])
-def test_compile_graph_breaks(monkeypatch, detach):
+@pytest.mark.parametrize("combat_detach", [True, False])
+def test_compile_graph_breaks(monkeypatch, detach, combat_detach):
     v4 = previous(monkeypatch, "model", "40f3e7b")
-    nets = [v4.PolicyValueNet(v4.ModelConfig(**SMALL, **RUN9, **A1)), net_of(**V5, cand_room_detach=detach).train()]
+    nets = [v4.PolicyValueNet(v4.ModelConfig(**SMALL, **RUN9, **A1)),
+            net_of(**V5, cand_room_detach=detach, combat_aux_v5_detach=combat_detach).train()]
     b = batch([rich_combat_frame(i) for i in range(3)], [1] * 3)
     b["dense_width_ref"] = torch.empty(b["ca_dense_W"], 0)
     b["cand_feats"][:, :4] = .25
@@ -158,6 +164,13 @@ def test_compile_graph_breaks(monkeypatch, detach):
     run = torch.compile(nets[1].forward_all, dynamic=True, fullgraph=True, backend="eager")
     result = run(b, ppo=True, room_rows=rows)[3]
     torch.testing.assert_close(result["cand_room"], nets[1].forward_all(b)[3]["cand_room"][rows])
+    result["aux_v5"].sum().backward(retain_graph=True)
+    grads = [p.grad for p in nets[1].encoder.parameters()]
+    if combat_detach:
+        assert all(g is None for g in grads)
+    else:
+        assert any(g is not None and g.abs().sum() > 0 for g in grads)
+    nets[1].zero_grad(set_to_none=True)
     result["cand_room"].sum().backward()
     grad = nets[1].cand_feat.weight.grad
     if detach:
@@ -361,3 +374,29 @@ def test_cand_room_detach_gradients(monkeypatch):
     assert_identical(out, joint)
     for prefix in ("encoder.", "cand_feat.", "cand_room."):
         assert any(g is not None and g.abs().sum() > 0 for n, g in grads.items() if n.startswith(prefix))
+
+
+@pytest.mark.parametrize("room_detach", [True, False])
+def test_combat_aux_v5_detach_parity(monkeypatch, room_detach):
+    import json
+    from tests.support.value import assert_identical
+
+    old = previous(monkeypatch, "model", "425bbad")
+    old_cfg = previous(monkeypatch, "config", "425bbad")
+    for kw in ({}, dict(**V5, cand_room_detach=room_detach)):
+        cfg = TrainConfig(model=ModelConfig(**kw))
+        before = old_cfg.TrainConfig(model=old.ModelConfig(**kw))
+        assert cfg.model.combat_aux_v5_detach
+        assert json.dumps(cfg.to_dict()) == json.dumps(before.to_dict())
+
+    net = net_of(**V5, cand_room_detach=room_detach).train()
+    ref = old.PolicyValueNet(old.ModelConfig(**TrainConfig(model=net.cfg).to_dict()["model"]))
+    ref.load_state_dict(net.state_dict(), strict=True)
+    b = batch([rich_combat_frame(i) for i in range(3)], [1] * 3)
+
+    def step(model):
+        outputs = model.forward_all(b, ppo=True)
+        outputs[3]["aux_v5"].sum().backward()
+        return outputs, {n: p.grad for n, p in model.named_parameters()}
+
+    assert_identical(step(ref), step(net))

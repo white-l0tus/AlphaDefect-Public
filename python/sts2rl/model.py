@@ -168,6 +168,7 @@ class ModelConfig:
     combat_aux_v5: bool = False
     cand_room_head: bool = False
     cand_room_detach: bool = True
+    combat_aux_v5_detach: bool = True
 # ---------------------------------------------------------------- 동결 구역 부속 끝: ModelConfig
 
 
@@ -1422,7 +1423,7 @@ class PolicyValueNet(nn.Module):
         extra = {}
         if not skip_aux:
             if self.cfg.combat_aux_v5:
-                extra["aux_v5"] = self.value_aux_v5(g.detach())
+                extra["aux_v5"] = self.value_aux_v5(g.detach() if self.cfg.combat_aux_v5_detach else g)
             if self.cfg.cand_room_head:
                 # zc 끝 두 블록은 [후보 문맥, 전역 표현]이다.
                 # PPO는 행마다 한 후보만 읽는다. 불리언 필터 없이 출력 크기를 B로 고정한다.

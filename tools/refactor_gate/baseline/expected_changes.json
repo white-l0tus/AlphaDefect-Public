@@ -295,7 +295,7 @@
   }
  },
  "sts2rl.config:TrainConfig.from_args": {
-  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다. + Hard-case Slice B: hard_case_frac 범위, 은행 경로, rust 백엔드 검사 + 사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장 + R2 후보 방 예측 기울기 전달 선택, 기본 직렬화 보존",
+  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다. + Hard-case Slice B: hard_case_frac 범위, 은행 경로, rust 백엔드 검사 + 사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장 + R2 후보 방 예측 기울기 전달 선택, 기본 직렬화 보존 + R3 전투 보조 손실 기울기 전달 선택, 기본 직렬화 보존",
   "inventoried": true,
   "fields": [
    "code",
@@ -303,8 +303,8 @@
   ],
   "globals_diff": {},
   "record": {
-   "code": "f5f68f1899c00c2bbc0aa71484fbcfb0494906649d7d4563f998125332c702df",
-   "ast": "c2dc1846a3cbbbe72d8499c94afe7c55492233feaffcb71a43d1e9f3c9776960",
+   "code": "91040d526d39ea04129e6efb512aaf541197b47a35a523c5b0c829fd5414fbec",
+   "ast": "a0531bf2264cf78c627af27d332f2c44d4d758148fb2d7c7f532fb0fa003247c",
    "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
    "globals": {
     "ModelConfig": "class:ModelConfig",
@@ -332,7 +332,7 @@
   }
  },
  "sts2rl.config:TrainConfig.to_dict": {
-  "reason": "사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장 + R2 후보 방 예측 기울기 전달 선택, 기본 직렬화 보존",
+  "reason": "사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장 + R2 후보 방 예측 기울기 전달 선택, 기본 직렬화 보존 + R3 전투 보조 손실 기울기 전달 선택, 기본 직렬화 보존",
   "inventoried": true,
   "fields": [
    "code",
@@ -350,8 +350,8 @@
    ]
   },
   "record": {
-   "code": "7c849c2ca5e9c178255ab802f5521311ba5e158840754b96471e080806c4c9a7",
-   "ast": "03b23483f77089556a760684de4b47e06b1e5baa92e9dcff74384a3a7ff2a33a",
+   "code": "94d52a08c7e4f85c7127b4abbf8704d7e7b9f8ad5feeefa6e99764c3120fceba",
+   "ast": "e1a45c8bd0d5951f9a600e6b962e0f03361b2c242ace885c34b0961b351f6a27",
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {
     "TrainConfig": "class:TrainConfig",
@@ -513,14 +513,14 @@
   }
  },
  "sts2rl.model:ModelConfig.__eq__": {
-  "reason": "R2 후보 방 예측 기울기 전달 선택, 기본 직렬화 보존",
+  "reason": "R2 후보 방 예측 기울기 전달 선택, 기본 직렬화 보존 + R3 전투 보조 손실 기울기 전달 선택, 기본 직렬화 보존",
   "inventoried": true,
   "fields": [
    "code"
   ],
   "globals_diff": {},
   "record": {
-   "code": "dd5569a8ac33200e65c6267813af4ebbef740392fdd696dccaaa8a127c4b3c03",
+   "code": "ff5adef6490e823e7197873f9944d96f95f3d7f2885c3945309b01c2913d21a0",
    "ast": null,
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {
@@ -529,7 +529,7 @@
   }
  },
  "sts2rl.model:ModelConfig.__init__": {
-  "reason": "R2 후보 방 예측 기울기 전달 선택, 기본 직렬화 보존",
+  "reason": "R2 후보 방 예측 기울기 전달 선택, 기본 직렬화 보존 + R3 전투 보조 손실 기울기 전달 선택, 기본 직렬화 보존",
   "inventoried": true,
   "fields": [
    "code",
@@ -537,28 +537,28 @@
   ],
   "globals_diff": {},
   "record": {
-   "code": "8f76435db9c48aaa0c69f6842017aeed6c937a3886fde0abb85705459096defa",
+   "code": "91cfd830c2f6c9e49e6037e83f9b3371adfb76246eb537e02a686afc348533a9",
    "ast": null,
-   "defaults": "b30e3742a1a3c32688c95569f66e1cccce2f96352da400660e29dddc80427c89",
+   "defaults": "9f72244edc3bd89152da918dc60decbb8af569cf1c6da8114d51047279695de5",
    "globals": {}
   }
  },
  "sts2rl.model:ModelConfig.__repr__": {
-  "reason": "R2 후보 방 예측 기울기 전달 선택, 기본 직렬화 보존",
+  "reason": "R2 후보 방 예측 기울기 전달 선택, 기본 직렬화 보존 + R3 전투 보조 손실 기울기 전달 선택, 기본 직렬화 보존",
   "inventoried": true,
   "fields": [
    "code"
   ],
   "globals_diff": {},
   "record": {
-   "code": "3b233a846f0328472c8001b08a175463631b1b34bd5069c3dc823224df261db2",
+   "code": "9863658f894d22104e3a7ef161ca8c262e2b3fb3c4b31522a182f02da878c70f",
    "ast": null,
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {}
   }
  },
  "sts2rl.model:PolicyValueNet.forward_all": {
-  "reason": "v5 PPO 선택 후보 계산·전역 레이블 수 집계 및 생존 표본의 공유 메모리 전송·분산 인코딩 + R2 후보 방 예측 기울기 전달 선택, 기본 직렬화 보존",
+  "reason": "v5 PPO 선택 후보 계산·전역 레이블 수 집계 및 생존 표본의 공유 메모리 전송·분산 인코딩 + R2 후보 방 예측 기울기 전달 선택, 기본 직렬화 보존 + R3 전투 보조 손실 기울기 전달 선택, 기본 직렬화 보존",
   "inventoried": true,
   "fields": [
    "code",
@@ -567,8 +567,8 @@
   ],
   "globals_diff": {},
   "record": {
-   "code": "b422b96d491c4982ea89c129b119c1ebc43751d46f9f067ccdea332e34c4a189",
-   "ast": "c23d4fd895eb5b51f9c7906d11e1b48abc81d440e6a8a11448db12df5517f3f3",
+   "code": "4855f4b958a6b0b4994a74cbc98c0ba5654f71471375cbb382ecac0b94b4c7b2",
+   "ast": "dd7344585c3150991b6fb9a5a49def7d053e30a33de0428aed63c906e10dbb48",
    "defaults": "20213fb50f48b85d27239a10d23551c776fca45996521829bc6db5e06d661b37",
    "globals": {
     "F": "module:torch.nn.functional",

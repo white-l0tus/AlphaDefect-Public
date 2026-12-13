@@ -512,8 +512,8 @@
    "PolicyValueNet.forward_all": {
     "qualname": "PolicyValueNet.forward_all",
     "module": "sts2rl.model",
-    "code": "b422b96d491c4982ea89c129b119c1ebc43751d46f9f067ccdea332e34c4a189",
-    "ast": "c23d4fd895eb5b51f9c7906d11e1b48abc81d440e6a8a11448db12df5517f3f3",
+    "code": "4855f4b958a6b0b4994a74cbc98c0ba5654f71471375cbb382ecac0b94b4c7b2",
+    "ast": "dd7344585c3150991b6fb9a5a49def7d053e30a33de0428aed63c906e10dbb48",
     "defaults": "20213fb50f48b85d27239a10d23551c776fca45996521829bc6db5e06d661b37",
     "globals": {
      "F": "module:torch.nn.functional",
@@ -3266,6 +3266,7 @@
     "combat_aux_v5": false,
     "cand_room_head": false,
     "cand_room_detach": false,
+    "combat_aux_v5_detach": false,
     "vocab_size": 4096,
     "d": 256,
     "layers": 8,
@@ -4067,7 +4068,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "default": {
@@ -4856,7 +4858,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:content_upgrade": {
@@ -4903,7 +4906,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:obs_v16": {
@@ -4950,7 +4954,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:obs_v17": {
@@ -4997,7 +5002,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:obs_v18": {
@@ -5044,7 +5050,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:obs_v19": {
@@ -5091,7 +5098,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:obs_v26": {
@@ -5138,7 +5146,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:obs_v27": {
@@ -5185,7 +5194,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:future_content": {
@@ -5232,7 +5242,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:value_hl": {
@@ -5279,7 +5290,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:hl_detach": {
@@ -5326,7 +5338,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:combat_aux": {
@@ -5373,7 +5386,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:macro_attend": {
@@ -5420,7 +5434,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:oracle": {
@@ -5467,7 +5482,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:future_head": {
@@ -5514,7 +5530,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:recycle": {
@@ -5561,7 +5578,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:obs_v29": {
@@ -5608,7 +5626,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:fh_detach": {
@@ -5655,7 +5674,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:cand_attn": {
@@ -5702,7 +5722,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:cand_attn_cross": {
@@ -5749,7 +5770,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:unified_cand": {
@@ -5796,7 +5818,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:cand_edge_bias": {
@@ -5843,7 +5866,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:cand_zero_sum": {
@@ -5890,7 +5914,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:public_value_head": {
@@ -5937,7 +5962,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:pub_val_stop_grad": {
@@ -5984,7 +6010,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:public_value_hl": {
@@ -6031,7 +6058,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:xmem_attn": {
@@ -6079,6 +6107,7 @@
     "combat_aux_v5": false,
     "cand_room_head": false,
     "cand_room_detach": false,
+    "combat_aux_v5_detach": false,
     "xmem_layers": [
      1
     ]
@@ -6128,7 +6157,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:shared_id_emb": {
@@ -6175,7 +6205,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:survival_head": {
@@ -6222,7 +6253,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:domain_calc": {
@@ -6269,7 +6301,8 @@
     "domain_calc": true,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:combat_aux_v5": {
@@ -6316,7 +6349,8 @@
     "domain_calc": false,
     "combat_aux_v5": true,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:cand_room_head": {
@@ -6363,7 +6397,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": true,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   },
   "on:cand_room_detach": {
@@ -6410,7 +6445,56 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": true
+    "cand_room_detach": true,
+    "combat_aux_v5_detach": false
+   }
+  },
+  "on:combat_aux_v5_detach": {
+   "params": "5fc46c24cfa6054fd9c8d0541077eab33f588f0eec5676bf09fac806e79e7639",
+   "buffers": "60bcc50ac924a8a7cd12424ec4d3a33523d11d7d8515f7c19c14ddae13e63057",
+   "state_keys_digest": "8957e18e6efea0af9c5c31b08561e05e89ffcb54b3cb3b922c9f474566e03772",
+   "n_state": 95,
+   "init_digest": "501912f2d3c16e647fdd89782ab1970f28e28427ae12c4b17625ac4f381fdf73",
+   "param_order_digest": "8957e18e6efea0af9c5c31b08561e05e89ffcb54b3cb3b922c9f474566e03772",
+   "co_heads_init_digest": "5f0da51c6801897665be339ee10c6b37b68a3560efb58feaf5c7700e8b51625c",
+   "n_params": 95,
+   "n_buffers": 1,
+   "overrides": {
+    "content_enchant": false,
+    "content_upgrade": false,
+    "obs_v16": false,
+    "obs_v17": false,
+    "obs_v18": false,
+    "obs_v19": false,
+    "obs_v26": false,
+    "obs_v27": false,
+    "future_content": false,
+    "value_hl": false,
+    "hl_detach": false,
+    "combat_aux": false,
+    "macro_attend": false,
+    "oracle": false,
+    "future_head": false,
+    "recycle": false,
+    "obs_v29": false,
+    "fh_detach": false,
+    "cand_attn": false,
+    "cand_attn_cross": false,
+    "unified_cand": false,
+    "cand_edge_bias": false,
+    "cand_zero_sum": false,
+    "public_value_head": false,
+    "pub_val_stop_grad": false,
+    "public_value_hl": false,
+    "xmem_attn": false,
+    "typed_stem": false,
+    "shared_id_emb": false,
+    "survival_head": false,
+    "domain_calc": false,
+    "combat_aux_v5": false,
+    "cand_room_head": false,
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": true
    }
   },
   "group:pub_hl": {
@@ -6457,7 +6541,8 @@
     "domain_calc": false,
     "combat_aux_v5": false,
     "cand_room_head": false,
-    "cand_room_detach": false
+    "cand_room_detach": false,
+    "combat_aux_v5_detach": false
    }
   }
  },
@@ -7968,7 +8053,7 @@
     [
      "model",
      "ModelConfig",
-     "factory:ModelConfig:c5bc71666caa908e"
+     "factory:ModelConfig:c6a1dd68178b825c"
     ],
     [
      "actor_compile",
@@ -8394,6 +8479,11 @@
      "cand_room_detach",
      "bool",
      "True"
+    ],
+    [
+     "combat_aux_v5_detach",
+     "bool",
+     "True"
     ]
    ]
   },
@@ -8409,7 +8499,7 @@
    "sha256": "a9b36c68d5fc8d1c8503bf0df9f669bae54b7e25500529504ec7d7ef2647b96a"
   },
   "ModelConfig.asdict": {
-   "sha256": "eb6003ffdb958caadd313240b857a6983dfe8ea892479e77ad4a4bc57c3551ff"
+   "sha256": "92d68ca1ecf6965906e1fdaab9c54d9d4008ee0e2da131a304e1acee4a5fd56f"
   },
   "TrainConfig.from_args(run10_v4a).to_dict": {
    "sha256": "50589cf729b5c60380b88da4f214559b6517499160c7d09a3aa64ace6bb95920",
@@ -8418,7 +8508,7 @@
   },
   "counts": {
    "TrainConfig": 329,
-   "ModelConfig": 56
+   "ModelConfig": 57
   }
  },
  "F0-d": {
