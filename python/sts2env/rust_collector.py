@@ -40,7 +40,8 @@ def read_tac_section(body, offset, n_slots, n_cands):
 
 
 def supports_obs_format(character, obs_format):
-    return obs_format in (0, p.FORMAT_FOOL4) or (character in ("NECROBINDER", "IRONCLAD") and obs_format == p.FORMAT_IRON2)
+    """Rust 수집기가 받는 obs_format. 27과 28은 6개 캐릭터 모두 명시해서 고를 수 있다(0은 지정하지 않음)."""
+    return obs_format in (0, p.FORMAT_FOOL4, p.FORMAT_IRON2)
 
 
 def decode_batch(body, expected, tactical_calc=False, obs_format=p.FORMAT_FOOL4):

@@ -43,8 +43,9 @@ def test_stage1():
     assert cfg.deck_over_coef == 0 and len(deck_size_ref(cfg.character)) == 50
     assert cfg.run_dir == "/root/runs/v115_defect_v5_std" and cfg.model.layers == 8
     assert (protocol.tok_feats_n(cfg.obs_format), protocol.CAND_FEATS_V28) == (22, 14)
+    assert config("--obs-format", "28").mode_flags() == {"obs_format": 28}
     with pytest.raises(SystemExit):
-        config("--obs-format", "28")
+        config("--obs-format", "22")
 
 
 @pytest.mark.parametrize("version", ["v0.114.0", "v0.115.0"])

@@ -765,7 +765,7 @@ class TrainConfig:
             p.error("engine and env_backend disagree")
         from sts2env.rust_collector import supports_obs_format
         if cfg.obs_format < 0 or (cfg.env_backend == "rust" and not supports_obs_format(cfg.character, cfg.obs_format)):
-            p.error("--obs-format must be nonnegative (Rust supports 0, 27 and 28 for NECROBINDER or IRONCLAD)")
+            p.error("--obs-format must be nonnegative (Rust supports 0, 27 and 28)")
         if cfg.game_mode == "":
             cfg.game_mode = "standard"
         if cfg.game_mode not in ("standard", "dread"):

@@ -50,8 +50,9 @@ def test_format_28():
     assert protocol.FORMAT_BY_CHARACTER[cfg.character] == protocol.FORMAT_IRON2 == cfg.obs_format == 28
     assert protocol.tok_feats_n(27) == protocol.tok_feats_n(28) == 22
     assert protocol.CAND_FEATS_V28 == 14
+    assert config("--character", "FOOL").mode_flags() == {"obs_format": 28}
     with pytest.raises(SystemExit):
-        config("--character", "FOOL")
+        config("--obs-format", "22")
     obs = attach_tc([combat_frame(3, fmt=28)])[0]
     body = make_body([obs], [0], section=(obs.tac_glob, obs.tac_cand), fmt=28)
     with pytest.raises(rust.EngineError, match="format 27"):

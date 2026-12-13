@@ -62,9 +62,22 @@ def test_slots():
     cfg.anchor_ckpts[cfg.slot_mix[0]["name"]] = "override"
     assert cfg.teacher_paths()[0] == "override"
     assert not {"anchor_ckpts", "slot_mix"}.intersection(TrainConfig().to_dict())
-    cfg.slot_mix[0]["obs_format"] = 28
-    with pytest.raises(ValueError):
+    for slot in cfg.slot_mix:
+        slot["obs_format"] = 28
+    cfg.check_slots()
+    assert [cfg.for_slot(i).mode_flags()["obs_format"] for i in range(len(cfg.slot_mix))] == [28] * len(cfg.slot_mix)
+    for character in ("FOOL", "SILENT", "DEFECT", "REGENT"):
+        cfg.slot_mix[0].update(character=character, obs_format=28)
         cfg.check_slots()
+        assert cfg.for_slot(0).character == character and cfg.for_slot(0).obs_format == 28
+        single = TrainConfig.from_args(["--config", str(CONFIG), "--character", character, "--obs-format", "28",
+                                        "--env-backend", "rust"])
+        assert (single.character, single.env_backend, single.obs_format) == (character, "rust", 28)
+    for fmt in (22, 29):
+        cfg.slot_mix[0]["obs_format"] = fmt
+        with pytest.raises(ValueError):
+            cfg.check_slots()
+    cfg.slot_mix[0].update(character="FOOL", obs_format=27)
     stats = slot_statistics(cfg.slot_mix, [dict(slot_id=0, mode=1, win=True, floor=55, bosses=[("2:a", True)])],
                             {"ppo_slot": np.arange(4)}, np.ones(4, bool))
     assert stats["fool_dread"] == dict(episodes=1, steps=1, run_win_rate=1., run_floor_mean=55., boss3_win_rate=1.)
