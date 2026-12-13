@@ -152,7 +152,7 @@ def _export(policy, out_dir, buckets, precision, skip_aux, fixture, device):
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     contract = {"tactical_calc": False} | policy.contract.collate_kwargs()
-    manifest = dict(schema_version=1, tactical_calc=policy.contract.tactical_calc, checkpoint_sha256=policy.provenance["sha256"], device=device.type,
+    manifest = dict(schema_version=1, obs_format=int(policy.contract.obs_format), tactical_calc=policy.contract.tactical_calc, checkpoint_sha256=policy.provenance["sha256"], device=device.type,
                     precision=precision, skip_aux=skip_aux, contract=contract, buckets=[])
     for i, dims in enumerate(buckets):
         frames, batch, stage = example(policy.contract, dims, device)
