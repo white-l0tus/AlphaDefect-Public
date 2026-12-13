@@ -140,7 +140,8 @@ def unpack_batch(meta: dict, *, keep_manifest=False) -> PreparedBatch:
         raise
     if h is not None:
         if keep_manifest:
-            B._manifest = {**meta, "fields": {k: meta["fields"][k] for k in ("data", "per_step", "use")}}
+            keys = ("data", "per_step", "use") + (("new_surv",) if isinstance(B.new_surv, dict) else ())
+            B._manifest = {**meta, "fields": {k: meta["fields"][k] for k in keys}}
         B._shm = h
     return B
 

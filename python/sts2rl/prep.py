@@ -169,7 +169,7 @@ class PreparedBatch:
     cur: dict
     phi_fresh: list
     new_wp: list
-    new_surv: list
+    new_surv: list | dict
     group_c: float
     n_macro_pending: int
     n_group_pending: int
@@ -245,6 +245,14 @@ def dedup_fix_actions(trajs: list[dict], data: Ragged, actions: np.ndarray, dd: 
     return rep_actions(data, actions, on)
 
 
+def pack_hazard(buf):
+    """리스트는 준비 프로세스에서 통째로 직렬화된다. 연속 배열로 합쳐 기존 공유 메모리에 둔다."""
+    return dict(rag=Ragged.concat([x[0] for x in buf]),
+                sizes=np.array([len(x[0]) for x in buf], np.int64),
+                targets=np.array([x[1] if x[1] is not None else [-1.] * 4 for x in buf], np.float32),
+                ends=np.array([[x[2], int(x[3])] for x in buf], np.int64))
+
+
 def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "off", run_dir: Path | None = None, want_wp: bool = False,
                      want_fh: bool = False, want_co: bool = False, stop: threading.Event | None = None,
                      arena=None, profile=None) -> PreparedBatch:
@@ -312,7 +320,7 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
                 surv_rag = item["ragged"].select(np.linspace(0, n - 1, min(n, 4), dtype=np.int64))
             last = int(item.get("floor", item["ragged"].header[-1, 7]))
             new_surv.append((surv_rag, None if label is None else label[0], last, label is not None and not item.get("win")))
-        elif surv_rag is not None and cfg.model.survival_head and cfg.survival_coef > 0:
+        elif cfg.model.survival_mode != "hazard" and surv_rag is not None and cfg.model.survival_head and cfg.survival_coef > 0:
             lb_s = survival_label(item)
             if lb_s is not None:
                 new_surv.append((surv_rag, lb_s[0], lb_s[1]))
@@ -505,6 +513,8 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
                        macro_gae_center=gae_done-step_gae_done, ragged_wait=joined-gae_done,
                        ragged_copy=arena.copy_seconds if arena else 0.0, actions=dedup_done-joined,
                        normalize_stats=assembled-dedup_done, per_step_ev=time.perf_counter()-assembled)
+    if new_surv and cfg.model.survival_mode == "hazard":
+        new_surv = pack_hazard(new_surv)
     t_prep = time.time() - t_prep
     return PreparedBatch(
         version_ref=version_ref, trajs=trajs, ended=ended, run_items=run_items, n_steps=n_steps, dropped=dropped, stale=stale,

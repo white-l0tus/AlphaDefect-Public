@@ -14,6 +14,7 @@ from .ddp_learner import public_hl_loss
 from .features import Ragged, collate_ragged
 from .model import SURV_MILESTONES
 from .ppo_step import hl_target
+from .prep import pack_hazard
 from .minibatch import batch_needs, minibatches
 # guarded_step 은 함수 속성 last_bad_host 를 읽으므로 갱신하는 쪽(optim_step)과 같은 객체여야 한다
 from .optim_step import guarded_step
@@ -105,12 +106,12 @@ def phi_update(net, opt, items: list[dict], cfg, device):
     return z, y, l_phi, skip
 
 
-def surv_update(net, opt_surv, buf: deque | list, cfg, device, steps: int = 2, runs_per_step: int = 32) -> dict:
+def surv_update(net, opt_surv, buf: deque | list | dict, cfg, device, steps: int = 2, runs_per_step: int = 32) -> dict:
     """V4-E 생존 곡선 보조 헤드 전용 업데이트(rank 0, g.detach() + 전용 AdamW).
     softmax는 최근 완료 런을 추출하고 hazard는 현재 배치 전체와 중도절단 구간을 사용한다."""
     if cfg.model.survival_mode == "hazard":
         was_fast = net.fast
-        net.fast = False
+        net.fast = cfg.learner_fast and device.type == "cuda"
         try:
             return hazard_update(net, opt_surv, buf, cfg, device)
         finally:
@@ -251,37 +252,77 @@ def hazard_loss(logits, floor, last, died):
     return (loss * mask).sum() / mask.sum().clamp_min(1)
 
 
-def hazard_update(net, opt, buf, cfg, device):
-    """현재 배치의 모든 런·구간을 한 번씩 처리한다. 32개씩 묶어 중간 활성화 크기를 제한한다."""
-    from itertools import islice
-    it = iter(buf)
-    total = count = 0
-    sums = torch.zeros(2, device=device)
-    while items := list(islice(it, 32)):
-        rag = Ragged.concat([x[0] for x in items])
-        vb = collate_ragged(rag).to(device)
-        sizes = [len(x[0]) for x in items]
-        y = np.array([x[1] if x[1] is not None else [-1.] * 4 for x in items], np.float32)
-        y = torch.as_tensor(y.repeat(sizes, axis=0), device=device)
-        last, died = torch.as_tensor(np.repeat([[x[2], int(x[3])] for x in items], sizes, axis=0), device=device).T
-        floor = torch.as_tensor(rag.header[:, 7], device=device)
-        with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=cfg.learner_bf16 and device.type == "cuda"):
+@torch.no_grad()
+def _hazard_features(net, rag, cfg, device, max_frames, indices):
+    """PPO 갱신 후의 가중치로 이전 구간·비활성 행까지 인코딩한다. 헤드만 갱신하므로 g는 고정된다."""
+    # CPU 밀집 어텐션은 큰 패딩 텐서가 캐시를 넘고 256행부터 추가 그룹 분할이 발생한다.
+    if device.type == "cpu":
+        max_frames = min(max_frames, 192)
+    encoded = []
+    for _, vb in minibatches(rag, indices, max_frames, device, packed=net.fast,
+                             workers=min(2, cfg.collate_workers), cand_attn=net.cfg.recycle and net.cfg.cand_attn,
+                             **batch_needs(net.cfg)):
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=cfg.learner_bf16 and device.type == "cuda"):
             rec = net._recycle(vb) if net.cfg.recycle else None
             act = net._cand_act(vb, None if rec is None else rec["cand"]) if net.cfg.unified_cand else None
-            g = net._encode(vb, rec, act)[2]
-        z = net.surv_head(g.detach().float())
+            encoded.append(net._encode(vb, rec, act)[2])
+    return torch.cat(encoded).float()
+
+
+@torch.no_grad()
+def distributed_hazard_features(net, buf, cfg, device, rank, world_size, max_frames=2048):
+    """모든 랭크가 PPO를 마친 뒤 원래 프레임 순서로 수집한다. 중간에 인코더가 바뀔 수 있으면 로컬로 처리한다."""
+    if not isinstance(buf, dict) or cfg.ppg_every > 0 or cfg.phi_coef > 0:
+        return None
+    rag = buf["rag"]
+    n = len(rag)
+    if n < world_size:
+        return None
+    # 연속 구간을 배분하고 마지막 조각만 패딩한다. 패딩은 인코더와 손실에 들어가지 않는다.
+    width = (n + world_size - 1) // world_size
+    start = rank * width
+    local = torch.zeros((width, net.cfg.d), device=device, dtype=torch.float32)
+    if start < n:
+        idx = np.arange(start, min(start + width, n))
+        local[:len(idx)] = _hazard_features(net, rag, cfg, device, max_frames, idx)
+    gathered = local.new_empty(world_size * width, net.cfg.d)
+    torch.distributed.all_gather_into_tensor(gathered, local)
+    return gathered[:n] if rank == 0 else None
+
+
+def hazard_update(net, opt, buf, cfg, device, *, max_frames=2048):
+    """인코더만 큰 묶음으로 실행하고 AdamW 단계·정규화·건너뛰기는 기존 32구간 단위를 유지한다."""
+    if not buf:
+        return {}
+    if not isinstance(buf, dict):
+        buf = pack_hazard(buf)
+    rag, sizes = buf["rag"], buf["sizes"]
+    targets = torch.as_tensor(buf["targets"].repeat(sizes, axis=0), device=device)
+    ends = np.repeat(buf["ends"], sizes, axis=0)
+    lasts, deaths = torch.as_tensor(ends, device=device).T
+    floors = torch.as_tensor(rag.header[:, 7], device=device)
+    features = buf.get("features")
+    if features is None:
+        features = _hazard_features(net, rag, cfg, device, max_frames, np.arange(len(rag)))
+    total = count = start = 0
+    sums = torch.zeros(2, device=device)
+    for n in np.add.reduceat(sizes, np.arange(0, len(sizes), 32)).tolist():
+        sl = slice(start, start + n)
+        start += n
+        y = targets[sl]
+        z = net.surv_head(features[sl])
         valid = y >= 0
         ms = F.binary_cross_entropy_with_logits(z[:, :4], y.clamp_min(0), reduction="none")
         ms = (ms * valid).sum() / valid.sum().clamp_min(1)
-        fl = hazard_loss(z, floor, last, died)
+        fl = hazard_loss(z, floors[sl], lasts[sl], deaths[sl])
         opt.zero_grad(set_to_none=True)
         (ms + fl).backward()
         bad = guarded_step(net.surv_head, opt, cfg.max_grad_norm)
         if not int(guarded_step.last_bad_host if guarded_step.last_bad_host is not None else bad.item()):
             sums += torch.stack((ms.detach(), fl.detach()))
             count += 1
-            total += len(rag)
+            total += n
     if not count:
         return {}
     ms, fl = (sums / count).tolist()
-    return {"loss_surv_ms": ms, "loss_surv_floor": fl, "surv_n": total, "surv_buf": len(buf)}
+    return {"loss_surv_ms": ms, "loss_surv_floor": fl, "surv_n": total, "surv_buf": len(sizes)}

@@ -1363,7 +1363,8 @@ class PolicyValueNet(nn.Module):
     # 2026-11-16（愚者决策记录第 26 条）：forward_all 保持换引擎前的写法，不调下面的 _encode_checked / _cand_logits / _value_in。
     # 局面复制分支把它拆成这几个函数后，学习端 torch.compile（dynamic=True、打包注意力）编出的反向在主干最后一层 norm 上
     # 给出非有限梯度（同一批数据 12 个小批里 9 个；不编译时全部有限），训练每版六七成的梯度步被跳过。拆分只留给推理专用的 forward_infer。
-    def forward_all(self, b: dict, *, private_value: bool = False, skip_aux: bool = False, export_public: bool = False) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, dict]:
+    def forward_all(self, b: dict, *, private_value: bool = False, skip_aux: bool = False, export_public: bool = False,
+                    ppo: bool = False, room_rows: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, dict]:
         """forward_phi 再加学习端要的附加输出（决策记录 261）：v_scalar 数值价值头、hl_logits 分类价值头、aux 战斗短程辅助头（没打开的不给）。"""
         if bool(b.get("attend", False)) != self.cfg.macro_attend:
             raise RuntimeError(f"组批的局外注意力扩展（attend={b.get('attend', False)}）与网络配置 macro_attend={self.cfg.macro_attend} 不一致（决策记录 262）")
@@ -1423,7 +1424,14 @@ class PolicyValueNet(nn.Module):
                 extra["aux_v5"] = self.value_aux_v5(g.detach())
             if self.cfg.cand_room_head:
                 # zc 끝 두 블록은 [후보 문맥, 전역 표현]이다.
-                extra["cand_room"] = self.cand_room(torch.cat((zc[:, 3 * d:], zc[:, 2 * d:3 * d]), -1).detach())
+                # PPO는 행마다 한 후보만 읽는다. 불리언 필터 없이 출력 크기를 B로 고정한다.
+                feat = zc.detach()[:, 2 * d:]
+                if room_rows is not None and feat.shape[0]:
+                    feat = feat.index_select(0, room_rows.clamp_min(0))
+                room = self.cand_room(torch.cat((feat[:, d:], feat[:, :d]), -1))
+                if room_rows is not None and not feat.shape[0]:
+                    room = room.sum(0).expand(B, -1)
+                extra["cand_room"] = room
         if export_public:
             if self.cfg.survival_head and not skip_aux:
                 extra["surv"] = self.surv_head(g.detach())
@@ -1462,7 +1470,7 @@ class PolicyValueNet(nn.Module):
             extra["aux"] = self.value_aux(x)
         if fh is not None:
             extra["fh"] = fh        # [候选行, fh_dims]，行序同 cand_step / cand_slot
-        if self.cfg.survival_head:      # [B, 4 + SURV_BINS] 앞 4개 마일스톤, 뒤는 사망 층 또는 조건부 위험률
+        if self.cfg.survival_head and not (ppo and self.cfg.survival_mode == "hazard"):  # [B, 4 + SURV_BINS] 앞 4개 마일스톤, 뒤는 사망 층 또는 조건부 위험률
             extra["surv"] = self.surv_head(g.detach() if self.cfg.survival_mode == "hazard" else g)
         extra["g"] = g      # 主干的全局表示（跳过稳赢战斗的结果头读它的 detach 副本，见 CombatOutcomeHeads）
         if rec is not None:

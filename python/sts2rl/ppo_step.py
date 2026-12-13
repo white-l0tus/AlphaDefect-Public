@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 
 
 def hl_consts(edges: torch.Tensor) -> tuple[float, float, float]:
@@ -74,7 +75,6 @@ def update_future_scale(fh_sd, labels, mask, distributed):
 
 def risk_loss(pred, labels, normalizer=None):
     """선택한 행만 사용한다. 빈 샤드에서도 그래디언트 연결은 유지한다."""
-    import torch.nn.functional as F
     mask = (labels[:, 0] > 0).float()
     hp = labels[:, 2]
     delta = hp - pred[:, 1 if pred.size(1) == 2 else 2]
@@ -86,7 +86,10 @@ def risk_loss(pred, labels, normalizer=None):
     return (loss * mask).sum() / (mask.sum().clamp_min(1) if normalizer is None else normalizer)
 
 
-def room_predictions(pred, b, actions):
-    rows = chosen_cand_rows(b["cand_step"], actions, len(actions), b["cand_slot"], b["width"])
-    chosen = pred[rows.clamp_min(0)] if len(pred) else pred.sum(0).expand(len(rows), -1)
-    return chosen, b["room_y"] * (rows >= 0)[:, None]
+def room_predictions(pred, b, actions, *, selected_rows=None):
+    """PPO에서는 모델이 이미 선택한 B행을 받고, 전체 후보 출력도 계속 지원한다."""
+    rows = selected_rows
+    if rows is None:
+        rows = chosen_cand_rows(b["cand_step"], actions, len(actions), b["cand_slot"], b["width"])
+        pred = pred[rows.clamp_min(0)] if len(pred) else pred.sum(0).expand(len(rows), -1)
+    return pred, b["room_y"] * (rows >= 0)[:, None]

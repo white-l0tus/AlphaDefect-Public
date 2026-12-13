@@ -67,14 +67,14 @@ from .prep_worker import (  # noqa: F401
     TRAJ_FLAG_KEYS, TRAJ_STEP_KEYS, PrepProcessPipeline, TrajSummaries, _encode_trajs, _prep_proc_main, pack_batch, slim_summary, slim_traj,
     unpack_batch,
 )
-from .ppo_step import chosen_cand_rows, future_label_stats, hl_consts, hl_target, update_future_scale  # noqa: F401
+from .ppo_step import chosen_cand_rows, future_label_stats, hl_consts, hl_target, risk_loss, room_predictions, update_future_scale  # noqa: F401
 from .train_stats import _HEAD_PREFIX, _health_groups, grad_decomp_report, grad_decomp_step, macro_diag  # noqa: F401
 from .train_stats import build_record
 from .aux_phases import PHI_BINS, phi_holdout, phi_update, ppg_aux_phase, surv_update  # noqa: F401
-from .aux_phases import AuxResult, aux_steps  # noqa: F401
+from .aux_phases import AuxResult, aux_steps, distributed_hazard_features  # noqa: F401
 from .optim_setup import SWITCH_GROUPS, align_opt_groups, switch_groups_of  # noqa: F401
 from .optim_setup import (
-    FH, audit_first_version, build_adam, build_fh_opt, build_muon, build_opt_surv, build_sf_adam, finish_optimizers, plan_ownership, restore_fh_opt,
+    FH, audit_first_version, build_adam, build_fh_opt, build_muon, build_opt_surv, build_sf_adam, finish_optimizers, plan_ownership, restore_fh_opt, warmup_v5,
     snapshot_steps, value_side_params, verify_ownership,
 )
 from .ckpt_io import (  # noqa: F401
@@ -515,7 +515,10 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
     if distributed:
         grad_dtype = {"auto": None if world_size == 2 else torch.float32,
                       "fp32": torch.float32, "bf16": torch.bfloat16}[cfg.ddp_grad_dtype]
-        sync = ddp.FlatGradSync(net.parameters(), grad_dtype)
+        # hazard는 PPO 손실과 무관하다. None 기울기 때문에 매번 flags.tolist()로 동기화하지 않는다.
+        params = (p for name, p in net.named_parameters()
+                  if not (cfg.model.survival_mode == "hazard" and name.startswith("surv_head.")))
+        sync = ddp.FlatGradSync(params, grad_dtype)
     if rank == 0:
         publish(net, weights_path, version, progress, shaping(), pub_extra())
         (stop, actors, feeder, bridge, sampler_stop, value_probe, started_at, log, recent, label_stats, distill, phi_buf, surv_buf,
@@ -626,7 +629,6 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                 if muon is not None:
                     muon.lr = (cfg.muon_lr or cfg.lr) * lr_now / cfg.lr
             if cfg.model.combat_aux_v5 or cfg.model.cand_room_head:
-                from .optim_setup import warmup_v5
                 warmup_v5(opt, cfg, version, lr_now)
             t_learn = time.time()
             if prep_pipe is not None and total_steps + N < cfg.total_steps:      # 还有下一轮：下一批在这一批的 PPO 期间组好，按它实际入训的版本判过旧
@@ -675,6 +677,9 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
             # 这一版小批的读者：学生，锚定系数 > 0 时还有冻结的老师（内部 version ≥ combat_anchor_until 后老师不再前向，旧架构老师要的 pk_* 也就不附）
             mb_needs = batch_needs(cfg.model, teacher.cfg if teacher_on else None)
             # L1-e：batch_counts 的计数在主机上按全局下标求和（各进程用同一份数据，判定一致：要么都走主机、要么都 all_reduce）
+            v5_counts = cfg.model.combat_aux_v5 or cfg.model.cand_room_head
+            if distributed:
+                count_layout = ddp.V5BatchCounts if v5_counts else ddp.BatchCounts
             host_cols = ddp.host_count_columns(data, per_step) if distributed else None
             # L1-d：只训价值、搜索 KL（另一批也过 gain_gate）时不用主机判定，照原来读 flags；梯度累积时按微批按位 OR 合并掩码
             gain_any = (per_step.get("gain_any") if distributed and gain_gate is not None and not value_only and skl is None
@@ -734,9 +739,9 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                         sample_count = world_size / min(world_size, len(global_idx))
                         row_scale = world_size * len(idx) / len(global_idx)
                         if host_cols is not None:       # L1-e：主机算好、随批拷上来的计数（空分片不需要：下面直接跳过）
-                            counts = ddp.BatchCounts(*b.pop("_counts").unbind()) if b is not None else None
+                            counts = count_layout(*b.pop("_counts").unbind()) if b is not None else None
                         else:
-                            counts = ddp.batch_counts(b, device)
+                            counts = ddp.batch_counts(b, device, v5=v5_counts)
                         if gain_any is not None:
                             gm_mb = b.pop("_gain_mask", None) if b is not None else ddp.gain_rank_mask(gain_any, global_idx, world_size)
                             mb_host["gain"] = (mb_host["gain"] | gm_mb) if (mb_host["gain"] is not None and gm_mb is not None) else None
@@ -755,7 +760,11 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                     klp, keep = b["ppo_klp"], b["ppo_klw"]
                     t0 = time.perf_counter()
                     with torch.autocast(device.type, dtype=torch.bfloat16, enabled=cfg.learner_bf16 and device.type == "cuda"):
-                        logits, v, _phi, ex = fwd(b)
+                        rows = None
+                        if cfg.model.cand_room_head or fh_opt is not None:
+                            rows = (chosen_cand_rows(b["cand_step"], a, len(a)) if b.get("dedup", "off") == "off"
+                                    else chosen_cand_rows(b["cand_step"], a, len(a), b["cand_slot"], b["width"]))
+                        logits, v, _phi, ex = fwd(b, ppo=True, room_rows=rows if cfg.model.cand_room_head else None)
                     t1 = time.perf_counter(); prof["fwd"] += t1 - t0
                     logits, v = logits.float(), v.float()
                     dist = torch.distributions.Categorical(logits=logits, validate_args=False)     # 参数校验会同步
@@ -795,7 +804,6 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                     if cfg.model.public_value_head:
                         public = ex["v_pub"].float()
                         loss = loss + cfg.pub_val_coef * (F.mse_loss(public, R) if ipw is None else vmean((public - R).square())) * vrs
-                    prof["loss_head"] += time.perf_counter() - t1
                     if "v_pub_hl_logits" in ex:
                         pub_ce = public_hl_loss(ex["v_pub_hl_logits"], target_hl)
                         loss = loss + cfg.pub_val_hl_coef * (pub_ce.mean() if ipw is None else vmean(pub_ce)) * vrs
@@ -807,19 +815,15 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                         l_aw = (F.binary_cross_entropy_with_logits(ao[:, 0], b["aux_win"], reduction="none") * am).sum() / na
                         l_ah = (((ao[:, 1] - b["aux_hp"]) ** 2) * am).sum() / na
                         loss = loss + cfg.aux_coef * (l_aw + cfg.aux_hp_w * l_ah)
-                    if cfg.model.combat_aux_v5 or cfg.model.cand_room_head:
-                        from .ppo_step import risk_loss, room_predictions
-                        if cfg.model.combat_aux_v5:
-                            den = max(1, np.count_nonzero(per_step["risk_y"][global_idx, 0] > 0)) * inv if distributed else None
-                            loss = loss + cfg.combat_aux_v5_coef * risk_loss(ex["aux_v5"].float(), b["risk_y"], den)
-                        if cfg.model.cand_room_head:
-                            pred, labels = room_predictions(ex["cand_room"].float(), b, a)
-                            den = max(1, np.count_nonzero(per_step["room_y"][global_idx, 0] > 0)) * inv if distributed else None
-                            loss = loss + cfg.cand_room_coef * risk_loss(pred, labels, den)
-                    if fh_opt is not None:      # 候选未来读数头：真实所选候选的读数，均方误差按各维滑动标准差归一（愚者决策记录第 25 条）
+                    if cfg.model.combat_aux_v5:
+                        den = counts.risk.clamp_min(1) / world_size if distributed else None
+                        loss = loss + cfg.combat_aux_v5_coef * risk_loss(ex["aux_v5"].float(), b["risk_y"], den)
+                    if cfg.model.cand_room_head:
+                        pred, labels = room_predictions(ex["cand_room"].float(), b, a, selected_rows=rows)
+                        den = counts.room.clamp_min(1) / world_size if distributed else None
+                        loss = loss + cfg.cand_room_coef * risk_loss(pred, labels, den)
+                    if fh_opt is not None:
                         fm_ = b["fh_m"]
-                        rows = (chosen_cand_rows(b["cand_step"], a, logits.shape[0]) if b.get("dedup", "off") == "off"
-                                else chosen_cand_rows(b["cand_step"], a, logits.shape[0], b["cand_slot"], b["width"]))
                         fm_ = fm_ * (rows >= 0).float()
                         yf = b["fh_y"]
                         nf_actual = update_future_scale(fh_sd, yf, fm_, distributed)
@@ -900,6 +904,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                         k_mb += 1; nb += 1
                         continue
                     t0 = time.perf_counter()
+                    prof["loss_head"] += t0 - t1
                     (loss / g_size).backward()
                     prof["backward"] += time.perf_counter() - t0
                     k_mb += 1
@@ -974,6 +979,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                 ddp.dist.all_reduce(diag)
                 ddp.dist.barrier()
                 if rank:
+                    distributed_hazard_features(net, fields.get("new_surv"), cfg, device, rank, world_size)
                     ddp.side_updates(pipe, rank, net, opt, muon, device)
                     if ema is not None:
                         for key, val in net.state_dict().items():
@@ -1080,12 +1086,19 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
             del h_before
             t_ppo = time.time() - t_learn
             post_t0 = time.perf_counter()
+            if distributed:
+                cached = distributed_hazard_features(net, mapped.get("new_surv"), cfg, device, rank, world_size)
+                if cached is not None:
+                    surv_buf = dict(surv_buf, features=cached)
+                del cached
             (ppg_stats, ppg_buf, phi_stats, phi_steps, wp_steps, wp_loss, wp_rounds, surv_stats, distill_stats) = aux_steps(   # M12(aux_phases.py)
                 cfg,
                 net=net, fwd=fwd, opt=opt, opt_phi=opt_phi, opt_surv=opt_surv, own_clip=own_clip, device=device, version=version, data=data, ret=ret,
                 per_step=per_step, use=use, ppg_buf=ppg_buf, hl_coef_cur=hl_coef_cur, w_scalar=w_scalar, phi_fresh=phi_fresh, phi_buf=phi_buf,
                 phi_steps=phi_steps, wp_net=wp_net, wp_opt=wp_opt, wp_buf=wp_buf, wp_steps=wp_steps, wp_loss=wp_loss, wp_rounds=wp_rounds,
                 surv_buf=surv_buf, stats=stats, distill=distill)
+            if cfg.model.survival_mode == "hazard":
+                surv_buf = []
             net.eval()
             t_learn = time.time() - t_learn
             if not params_finite(net):

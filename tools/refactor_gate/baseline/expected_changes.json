@@ -360,6 +360,95 @@
    }
   }
  },
+ "sts2rl.ddp:batch_counts": {
+  "reason": "v5 PPO 선택 후보 계산·전역 레이블 수 집계 및 생존 표본의 공유 메모리 전송·분산 인코딩",
+  "inventoried": true,
+  "fields": [
+   "code",
+   "ast",
+   "defaults",
+   "globals"
+  ],
+  "globals_diff": {
+   "V5BatchCounts": [
+    null,
+    "class:V5BatchCounts"
+   ],
+   "tuple": [
+    null,
+    "class:builtins.tuple"
+   ]
+  },
+  "record": {
+   "code": "11a95748a10a12dad183c8d3fe65423d0ece16dc3b5125ea9e557ace83faf4b2",
+   "ast": "e41d390fee0119f0b39f361a7bb31ef76cf6b8f417e771120cadf960a85ed9b1",
+   "defaults": "1b5b5e3734daf5f319f4408196c8422f70ae3cc706c372f72952208edc93983a",
+   "globals": {
+    "BatchCounts": "class:BatchCounts",
+    "DecisionKind": "class:DecisionKind",
+    "V5BatchCounts": "class:V5BatchCounts",
+    "dist": "module:torch.distributed",
+    "float": "class:builtins.float",
+    "int": "class:builtins.int",
+    "len": "builtin:builtins.len",
+    "torch": "module:torch",
+    "tuple": "class:builtins.tuple"
+   }
+  }
+ },
+ "sts2rl.ddp:host_batch_counts": {
+  "reason": "v5 PPO 선택 후보 계산·전역 레이블 수 집계 및 생존 표본의 공유 메모리 전송·분산 인코딩",
+  "inventoried": true,
+  "fields": [
+   "code",
+   "ast",
+   "globals"
+  ],
+  "globals_diff": {
+   "BatchCounts": [
+    "class:BatchCounts",
+    null
+   ]
+  },
+  "record": {
+   "code": "36ab07da6fe4da60f06037e3ad3e42d92481443b06884189e25ae5540d228965",
+   "ast": "430b09f2e610fac6fde70a74786921466e2b167c56f20e3c851060400ea56bfd",
+   "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
+   "globals": {
+    "len": "builtin:builtins.len",
+    "np": "module:numpy"
+   }
+  }
+ },
+ "sts2rl.ddp:host_count_columns": {
+  "reason": "v5 PPO 선택 후보 계산·전역 레이블 수 집계 및 생존 표본의 공유 메모리 전송·분산 인코딩",
+  "inventoried": true,
+  "fields": [
+   "code",
+   "ast",
+   "globals"
+  ],
+  "globals_diff": {
+   "bool": [
+    null,
+    "class:builtins.bool"
+   ]
+  },
+  "record": {
+   "code": "cbce6dd75073878e695244597e1788d6e821b2f2754a0b2368a28fbe6a050399",
+   "ast": "128fea13328a5567f93ef63dce18f69f2c8303efe6c3f89134c3c09227ff3d54",
+   "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
+   "globals": {
+    "DecisionKind": "class:DecisionKind",
+    "bool": "class:builtins.bool",
+    "enumerate": "class:builtins.enumerate",
+    "float": "class:builtins.float",
+    "int": "class:builtins.int",
+    "len": "builtin:builtins.len",
+    "np": "module:numpy"
+   }
+  }
+ },
  "sts2rl.ddp:read_fields": {
   "reason": "설계서 4.1·5.2·7절: ddp.py 의 공유 메모리 도우미 임포트 위치만 바뀐다. 함수 안의 'from .train import _shm_restore / pack_fields' 를 모듈 맨 위 'from .shm_batch import _shm_restore, pack_fields' 로 옮겼다(같은 함수 객체, 본문의 나머지 불변).",
   "fields": [
@@ -388,27 +477,65 @@
   }
  },
  "sts2rl.ddp:share_batch": {
-  "reason": "설계서 4.1·5.2·7절: ddp.py 의 공유 메모리 도우미 임포트 위치만 바뀐다. 함수 안의 'from .train import _shm_restore / pack_fields' 를 모듈 맨 위 'from .shm_batch import _shm_restore, pack_fields' 로 옮겼다(같은 함수 객체, 본문의 나머지 불변).",
+  "reason": "설계서 4.1·5.2·7절: ddp.py 의 공유 메모리 도우미 임포트 위치만 바뀐다. 함수 안의 'from .train import _shm_restore / pack_fields' 를 모듈 맨 위 'from .shm_batch import _shm_restore, pack_fields' 로 옮겼다(같은 함수 객체, 본문의 나머지 불변). + v5 PPO 선택 후보 계산·전역 레이블 수 집계 및 생존 표본의 공유 메모리 전송·분산 인코딩",
+  "inventoried": true,
   "fields": [
    "code",
    "ast",
    "globals"
   ],
   "globals_diff": {
+   "dict": [
+    null,
+    "class:builtins.dict"
+   ],
+   "isinstance": [
+    null,
+    "builtin:builtins.isinstance"
+   ],
    "pack_fields": [
     null,
     "func:pack_fields:1b3484162f7b436b"
    ]
   },
   "record": {
-   "code": "c733a664447e3cdd13a8929da8ffb9e2adc653b9c4772b75700769feb1e0a6d6",
-   "ast": "bde1d43d01dfcebe9d9030f9d5c97616db675936b0f422abd5c8fe287708d4b5",
+   "code": "8e3e09a9dfcfe7589df6d4f51a0bdadcb22ad1dab9a4c920f247b38215f5ab6f",
+   "ast": "2a6484f191c3fc28b02298d8108036fdeb9c3406a841fc81fbd1ae88434c6dab",
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {
+    "dict": "class:builtins.dict",
     "getattr": "builtin:builtins.getattr",
     "hasattr": "builtin:builtins.hasattr",
+    "isinstance": "builtin:builtins.isinstance",
     "os": "module:os",
     "pack_fields": "func:pack_fields:1b3484162f7b436b"
+   }
+  }
+ },
+ "sts2rl.model:PolicyValueNet.forward_all": {
+  "reason": "v5 PPO 선택 후보 계산·전역 레이블 수 집계 및 생존 표본의 공유 메모리 전송·분산 인코딩",
+  "inventoried": true,
+  "fields": [
+   "code",
+   "ast",
+   "defaults"
+  ],
+  "globals_diff": {},
+  "record": {
+   "code": "e017e26892ed4cb09dc436f38590eac92cb9ff3065b71814fc792c40c6addd3b",
+   "ast": "520ccd4b0e275d6359adee3dc1bbf56d1b225a5976d6af279b65484cea0ff3c5",
+   "defaults": "20213fb50f48b85d27239a10d23551c776fca45996521829bc6db5e06d661b37",
+   "globals": {
+    "F": "module:torch.nn.functional",
+    "FUT_CODES": "val:int:8e9a85ddb3acd334",
+    "ORC_SLOTS": "val:int:9f5ce5988a92d739",
+    "ORC_SUBS": "val:int:91c2a5652b88665d",
+    "RuntimeError": "class:builtins.RuntimeError",
+    "_split": "func:_split:f28319af74d637d2",
+    "_zero_sum": "func:_zero_sum:3b07f43652717cda",
+    "bool": "class:builtins.bool",
+    "float": "class:builtins.float",
+    "torch": "module:torch"
    }
   }
  },
@@ -451,8 +578,136 @@
    }
   }
  },
+ "sts2rl.train:PrepProcessPipeline.result": {
+  "reason": "v5 PPO 선택 후보 계산·전역 레이블 수 집계 및 생존 표본의 공유 메모리 전송·분산 인코딩",
+  "inventoried": true,
+  "at": "sts2rl.prep_worker:PrepProcessPipeline.result",
+  "fields": [
+   "globals"
+  ],
+  "globals_diff": {
+   "unpack_batch": [
+    "func:unpack_batch:b6bac1203159f7c9",
+    "func:unpack_batch:1ce1d8d74d7de677"
+   ]
+  },
+  "record": {
+   "code": "6ba46cc4e63594d08c6fa3de0a9ad2b1ba5bc1039ca908d1696514da1db4f7c2",
+   "ast": "0ad7380039064c4fa83f8e3361f8ca2ab6d116904f87c3351e6c827d2c827fb0",
+   "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
+   "globals": {
+    "RuntimeError": "class:builtins.RuntimeError",
+    "time": "module:time",
+    "unpack_batch": "func:unpack_batch:1ce1d8d74d7de677"
+   }
+  }
+ },
+ "sts2rl.train:_prep_proc_main": {
+  "reason": "v5 PPO 선택 후보 계산·전역 레이블 수 집계 및 생존 표본의 공유 메모리 전송·분산 인코딩",
+  "inventoried": true,
+  "at": "sts2rl.prep_worker:_prep_proc_main",
+  "fields": [
+   "globals"
+  ],
+  "globals_diff": {
+   "collect_and_prep": [
+    "func:collect_and_prep:8b60663d90a0feef",
+    "func:collect_and_prep:14671a0aca87fc94"
+   ]
+  },
+  "record": {
+   "code": "8396357cd7e104dfa4a7835c2535eac9c0995f1503e548c625ee848b320bec8e",
+   "ast": "da163b0beedd97088ae957fbf5c38d5ed968575ed62f1d97ae5eafd6d49aef21",
+   "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
+   "globals": {
+    "BaseException": "class:builtins.BaseException",
+    "Exception": "class:builtins.Exception",
+    "Feeder": "class:Feeder",
+    "PrepCancelled": "class:PrepCancelled",
+    "PrepState": "class:PrepState",
+    "PreparedBatch": "class:PreparedBatch",
+    "SHM_MIN_BYTES": "val:int:35b3d32e9c36d57a",
+    "ThreadPoolExecutor": "class:concurrent.futures.thread.ThreadPoolExecutor",
+    "_BatchArena": "class:_BatchArena",
+    "_shm_unlink_name": "func:_shm_unlink_name:24f1ca918f5e8b27",
+    "collect_and_prep": "func:collect_and_prep:14671a0aca87fc94",
+    "cpu_thread_budget": "func:cpu_thread_budget:3f88f5be5b13b8e9",
+    "dict": "class:builtins.dict",
+    "isinstance": "builtin:builtins.isinstance",
+    "os": "module:os",
+    "pack_batch": "func:pack_batch:e020a313cdf525f4",
+    "queue": "module:queue",
+    "set_dedup": "func:set_dedup:54c4701d3ac2da0c",
+    "signal": "module:signal",
+    "time": "module:time",
+    "zip": "class:builtins.zip"
+   }
+  }
+ },
+ "sts2rl.train:collect_and_prep": {
+  "reason": "v5 PPO 선택 후보 계산·전역 레이블 수 집계 및 생존 표본의 공유 메모리 전송·분산 인코딩",
+  "inventoried": true,
+  "at": "sts2rl.prep:collect_and_prep",
+  "fields": [
+   "code",
+   "ast",
+   "globals"
+  ],
+  "globals_diff": {
+   "pack_hazard": [
+    null,
+    "func:pack_hazard:dbe957495235366a"
+   ]
+  },
+  "record": {
+   "code": "14671a0aca87fc94451e152f0dcbfb1dafaa083046cbab57bcb08289de8aed4d",
+   "ast": "823441461a5a63e4ae06904ca958bf1157e3f00fa6f66d3f4516b198b69dca9e",
+   "defaults": "c80d4d0af2f94c5f85728b43e8114bccf7eb9723003d00313b59557101c38423",
+   "globals": {
+    "CO_POT_SLOTS": "val:int:166f829e016f2315",
+    "DIAG_ANCIENT": "val:int:905f9edf9d8384dd",
+    "DIAG_COMBAT": "val:int:91c2a5652b88665d",
+    "DIAG_COMBAT_F": "val:int:b848ff4cd2a985f6",
+    "DIAG_SINGLE": "val:int:674bc9d1ad91b2d8",
+    "DecisionKind": "class:DecisionKind",
+    "LAG_BINS": "val:int:e4dda54e86921e36",
+    "MODE_COMBAT": "val:int:e4f60d0aa6d7f3d3",
+    "MODE_RUN": "val:int:e79e418e48623569",
+    "PreparedBatch": "class:PreparedBatch",
+    "REMOTE_RANK0": "val:int:041e5704fe90f2f8",
+    "Ragged": "class:Ragged",
+    "RuntimeError": "class:builtins.RuntimeError",
+    "_get_item": "func:_get_item:fef28888382f08c8",
+    "any": "builtin:builtins.any",
+    "bool": "class:builtins.bool",
+    "cur_key": "func:cur_key:8bf9ec6dfbafe5fe",
+    "dedup_fix_actions": "func:dedup_fix_actions:9be71ea1b87f2766",
+    "explained_variance": "func:explained_variance:705620d5e4aa38c7",
+    "fight_cuts": "func:fight_cuts:90e28fb7c720e7ac",
+    "fight_end_center": "func:fight_end_center:b43d0d4482e19b65",
+    "float": "class:builtins.float",
+    "gae": "func:gae:ae184e1be386b25e",
+    "gae_macro": "func:gae_macro:b4e2faefb3852da0",
+    "getattr": "builtin:builtins.getattr",
+    "group_release": "func:group_release:4b1e52a4cfadf865",
+    "int": "class:builtins.int",
+    "len": "builtin:builtins.len",
+    "macro_defer": "func:macro_defer:ad4405a94df5fcee",
+    "min": "builtin:builtins.min",
+    "np": "module:numpy",
+    "open": "builtin:_io.open",
+    "pack_hazard": "func:pack_hazard:dbe957495235366a",
+    "print": "builtin:builtins.print",
+    "queue": "module:queue",
+    "round": "builtin:builtins.round",
+    "survival_label": "func:survival_label:7dbc5204fffd0203",
+    "time": "module:time",
+    "zip": "class:builtins.zip"
+   }
+  }
+ },
  "sts2rl.train:main": {
-  "reason": "설계서 4.2절·5.3절 Wave 2A: main() 의 준비 구간 M1–M7 을 함수로 뺐다(parse_entry·check_entry·build_net·load_teacher·build_search_kl·build_side_models·start_runtime 은 train.py, load_resume 은 ckpt_io.py, finish_optimizers·restore_fh_opt·value_side_params 는 optim_setup.py). 본문·문장 순서 불변(난수 소비·DDP 집합 연산·옵티마이저 생성 순서, 부록 D). ckpt.exists() 재검사는 load_resume 의 blob is not None 으로. 학습 루프(M8–M15)와 클로저(shaping·wp_coef·wp_state·pub_extra·ck_extra·terminate)는 그대로. Wave 1Z 의 M3 교체·시작 단언·첫 버전 감사를 포함한다. (Wave 2Z) rank 0 의 opt_surv 는 start_runtime 안의 옛 자리(생존 버퍼 뒤, t_last·조립 파이프라인 앞)에서 만들어 Runtime 으로 받는다. (Wave 2C) M14 기록 조립(sps 계산 다음 줄부터 rec 식 끝까지)을 train_stats.build_record 로 뺐다(본문 AST 동일, 지역 이름 → 같은 이름의 키워드 인자, (rec, flush_cards) 반환). ppo_profile·parent_profile 덧붙임과 기록·상태 파일 쓰기는 main() 에 남는다. (Wave 2C) M12 보조 단계 호출부(PPG 보관·보조 단계, 덱 점수, 승률 망, 생존 헤드, 탐색 증류)를 aux_phases.aux_steps 로 뺐다(본문 AST 동일, 전역 np.random 소비 순서 불변, 다시 대입하는 지역은 AuxResult 로 받는다). + Hard-case Slice B: 본문 불변. 전역 build_record(hc_n/hc_win/hc_fallback)의 변경 + 사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장",
+  "reason": "설계서 4.2절·5.3절 Wave 2A: main() 의 준비 구간 M1–M7 을 함수로 뺐다(parse_entry·check_entry·build_net·load_teacher·build_search_kl·build_side_models·start_runtime 은 train.py, load_resume 은 ckpt_io.py, finish_optimizers·restore_fh_opt·value_side_params 는 optim_setup.py). 본문·문장 순서 불변(난수 소비·DDP 집합 연산·옵티마이저 생성 순서, 부록 D). ckpt.exists() 재검사는 load_resume 의 blob is not None 으로. 학습 루프(M8–M15)와 클로저(shaping·wp_coef·wp_state·pub_extra·ck_extra·terminate)는 그대로. Wave 1Z 의 M3 교체·시작 단언·첫 버전 감사를 포함한다. (Wave 2Z) rank 0 의 opt_surv 는 start_runtime 안의 옛 자리(생존 버퍼 뒤, t_last·조립 파이프라인 앞)에서 만들어 Runtime 으로 받는다. (Wave 2C) M14 기록 조립(sps 계산 다음 줄부터 rec 식 끝까지)을 train_stats.build_record 로 뺐다(본문 AST 동일, 지역 이름 → 같은 이름의 키워드 인자, (rec, flush_cards) 반환). ppo_profile·parent_profile 덧붙임과 기록·상태 파일 쓰기는 main() 에 남는다. (Wave 2C) M12 보조 단계 호출부(PPG 보관·보조 단계, 덱 점수, 승률 망, 생존 헤드, 탐색 증류)를 aux_phases.aux_steps 로 뺐다(본문 AST 동일, 전역 np.random 소비 순서 불변, 다시 대입하는 지역은 AuxResult 로 받는다). + Hard-case Slice B: 본문 불변. 전역 build_record(hc_n/hc_win/hc_fallback)의 변경 + 사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장 + v5 PPO 선택 후보 계산·전역 레이블 수 집계 및 생존 표본의 공유 메모리 전송·분산 인코딩",
   "inventoried": true,
   "fields": [
    "code",
@@ -468,18 +723,34 @@
     "func:check_entry:97ab1e7596df1ce0",
     "func:check_entry:605a699d225eb34b"
    ],
+   "distributed_hazard_features": [
+    null,
+    "func:distributed_hazard_features:e0c0f8bafda8e781"
+   ],
    "load_resume": [
     "func:load_resume:d0faf636319b21f6",
     "func:load_resume:23fe928d26080c29"
    ],
+   "risk_loss": [
+    null,
+    "func:risk_loss:81bdb8dfe4fd6902"
+   ],
+   "room_predictions": [
+    null,
+    "func:room_predictions:bf787f913b188eea"
+   ],
    "save_checkpoint": [
     "func:save_checkpoint:b6b944173e20c3b0",
     "func:save_checkpoint:6807eaf963ace4fb"
+   ],
+   "warmup_v5": [
+    null,
+    "func:warmup_v5:4f5a33b8d79287dd"
    ]
   },
   "record": {
-   "code": "3551bce921c23ca6d237f2cc27cf91068f4e654d2ccbed046f632beafd89af3c",
-   "ast": "33b1d1ec9044c57215cbb22818a912fede8e15e3f85edc23ec7960af4042c2c9",
+   "code": "a7b0d4e0e6343251322d8625fbc4ed67a6fb77c5e5ac86cf729ec9a4027449aa",
+   "ast": "286d0ccc2a0a4320082ea6ca72d56ab80aa78354017f617c96c06d35296ff8f4",
    "defaults": "3cbaf243ebed722c9a0a3edcedd12877561820fc9b18f95eb81bcb95b6affd6d",
    "globals": {
     "BrokenPipeError": "class:builtins.BrokenPipeError",
@@ -516,6 +787,7 @@
     "confident_keep": "module:sts2rl.confident_keep",
     "contextlib": "module:contextlib",
     "dict": "class:builtins.dict",
+    "distributed_hazard_features": "func:distributed_hazard_features:e0c0f8bafda8e781",
     "enumerate": "class:builtins.enumerate",
     "finish_optimizers": "func:finish_optimizers:d10e46b7350d4697",
     "float": "class:builtins.float",
@@ -549,6 +821,8 @@
     "publish": "func:publish:5c958aa25ae7b205",
     "range": "class:builtins.range",
     "restore_fh_opt": "func:restore_fh_opt:caf6b2e45d4d4724",
+    "risk_loss": "func:risk_loss:81bdb8dfe4fd6902",
+    "room_predictions": "func:room_predictions:bf787f913b188eea",
     "round": "builtin:builtins.round",
     "save_checkpoint": "func:save_checkpoint:6807eaf963ace4fb",
     "search_kl_loss": "func:kl_loss:a51ff5166ec001ae",
@@ -566,6 +840,7 @@
     "value_side_params": "func:value_side_params:7fba810516f74bdf",
     "verify_ownership": "func:verify_ownership:e53fa6b435a18403",
     "vocab_target_size": "func:vocab_target_size:989b0643e5dad26c",
+    "warmup_v5": "func:warmup_v5:4f5a33b8d79287dd",
     "zip": "class:builtins.zip"
    }
   }
@@ -629,5 +904,76 @@
    }
   },
   "at": "sts2rl.ckpt_io:save_checkpoint"
+ },
+ "sts2rl.train:surv_update": {
+  "reason": "v5 PPO 선택 후보 계산·전역 레이블 수 집계 및 생존 표본의 공유 메모리 전송·분산 인코딩",
+  "inventoried": true,
+  "at": "sts2rl.aux_phases:surv_update",
+  "fields": [
+   "code",
+   "ast",
+   "globals"
+  ],
+  "globals_diff": {
+   "hazard_update": [
+    "func:hazard_update:9c69ab5dde63b819",
+    "func:hazard_update:c1ee6b8281c2a853"
+   ]
+  },
+  "record": {
+   "code": "9a0115c5ed5ebff2b1f6aa812f97bd10e8a5047ad3c09943797ce8465f1a3af1",
+   "ast": "9761ec94b71ba2d270c4eff36800ec83ce3ea395ac113a145cde58e7eb96dc1b",
+   "defaults": "4ff60f3889aafa17503f0fc63199414c5af6ae31d425a77baae14ee2924361e3",
+   "globals": {
+    "F": "module:torch.nn.functional",
+    "Ragged": "class:Ragged",
+    "SURV_MILESTONES": "val:int:3089c464221340fe",
+    "collate_ragged": "func:collate_ragged:ac22c0590b13a8d5",
+    "float": "class:builtins.float",
+    "guarded_step": "func:guarded_step:b21e145f404bb453",
+    "hazard_update": "func:hazard_update:c1ee6b8281c2a853",
+    "int": "class:builtins.int",
+    "len": "builtin:builtins.len",
+    "max": "builtin:builtins.max",
+    "min": "builtin:builtins.min",
+    "np": "module:numpy",
+    "range": "class:builtins.range",
+    "torch": "module:torch"
+   }
+  }
+ },
+ "sts2rl.train:unpack_batch": {
+  "reason": "v5 PPO 선택 후보 계산·전역 레이블 수 집계 및 생존 표본의 공유 메모리 전송·분산 인코딩",
+  "inventoried": true,
+  "at": "sts2rl.prep_worker:unpack_batch",
+  "fields": [
+   "code",
+   "ast",
+   "globals"
+  ],
+  "globals_diff": {
+   "dict": [
+    null,
+    "class:builtins.dict"
+   ],
+   "isinstance": [
+    null,
+    "builtin:builtins.isinstance"
+   ]
+  },
+  "record": {
+   "code": "1ce1d8d74d7de677c6b36a22e6731746910cb4eb70110d600f44a51d3f7a6bd2",
+   "ast": "743be534507b3966e67d058fc109ba017c1c71c672c2062711a0b0309c0912f5",
+   "defaults": "00344844c2e015e0f4fd7a720f0d07dddbe671f2e4b329943bb9ef04322777f9",
+   "globals": {
+    "BaseException": "class:builtins.BaseException",
+    "PreparedBatch": "class:PreparedBatch",
+    "TrajSummaries": "class:TrajSummaries",
+    "_shm_release": "func:_shm_release:420814f5da06f312",
+    "_shm_restore": "func:_shm_restore:e82f86fef5eff8bb",
+    "dict": "class:builtins.dict",
+    "isinstance": "builtin:builtins.isinstance"
+   }
+  }
  }
 }
