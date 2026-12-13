@@ -115,12 +115,16 @@ def select_weights(blob: dict, weights: str) -> tuple[str, dict]:
 def load_policy(path, *, weights: str = "auto", device: str = "cpu") -> LoadedPolicy:
     """체크포인트 → LoadedPolicy(net, contract, provenance). net에는 `action_dedup`(계약의 조립 모드)이 붙는다(W1-7 가드)."""
     from sts2rl.catalog import Catalog
+    from sts2rl.content import with_catalog
     from sts2rl.model import ModelConfig, PolicyValueNet, load_state, zero_new_vocab
     path = Path(path)
     blob = torch.load(path, map_location="cpu", weights_only=False)
     kind, state = select_weights(blob, weights)
     contract = EvalContract.from_checkpoint(blob)
     net = PolicyValueNet(ModelConfig(**blob["config"]["model"])).eval()
+    cat_ver = blob.get("catalog_version") or blob.get("config", {}).get("game_version")
+    if cat_ver:
+        with_catalog(net, cat_ver)
     load_state(net, state, blob.get("content_names"))
     old_n, vocab_n = contract.vocab_n, Catalog().vocab_size
     n_unk = 0
@@ -132,7 +136,8 @@ def load_policy(path, *, weights: str = "auto", device: str = "cpu") -> LoadedPo
     net.action_dedup = contract.dedup
     prov = {"path": str(path), "sha256": _file_sha256(path), "file_kind": kind, "weights": "state" if weights == "auto" else weights,
             "tensor_digest": tensor_digest(state), "version": blob.get("version"), "vocab_n_ckpt": old_n, "vocab_n_catalog": vocab_n,
-            "vocab_unk_rows": n_unk, "torch": torch.__version__, "contract": contract.fingerprint()}
+            "vocab_unk_rows": n_unk, "catalog_version": cat_ver, "content_cols": len(net.content_names),
+            "torch": torch.__version__, "contract": contract.fingerprint()}
     return LoadedPolicy(net.to(device), contract, prov)
 
 

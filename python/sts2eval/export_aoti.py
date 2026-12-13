@@ -184,7 +184,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint")
     parser.add_argument("out_dir")
-    parser.add_argument("--weights", choices=("auto", "ema", "state"), default="auto")
+    parser.add_argument("--weights", choices=("auto", "ema", "sf_x", "state"), default="auto")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--precision", choices=[x.value for x in Precision], default="fp32_strict")
     parser.add_argument("--skip-aux", action=argparse.BooleanOptionalAction, default=True)
