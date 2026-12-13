@@ -109,7 +109,7 @@ def _watch_parent(parent: int) -> None:
 
 
 def _worker_init(model_cfg, tasks, counters, stop_event, caps, loop_log, device: str = "cpu", all_dir: str | None = None, merge: bool = False,
-                 dedup: str = "off") -> None:
+                 dedup: str = "off", game_version=None) -> None:
     torch.set_num_threads(1)
     set_dedup(dedup)
     threading.Thread(target=_watch_parent, args=(os.getppid(),), daemon=True).start()
@@ -118,7 +118,8 @@ def _worker_init(model_cfg, tasks, counters, stop_event, caps, loop_log, device:
         # 评测用显卡推理时关掉 TF32，与 CPU 推理的结果尽量一致（贪心取最大，接近平手的决策才可能翻转）
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
-    _W.update(net=PolicyValueNet(model_cfg).eval().to(dev), device=dev, version=None, tasks=tasks, counters=counters,
+    from .content import with_catalog
+    _W.update(net=with_catalog(PolicyValueNet(model_cfg), game_version).eval().to(dev), device=dev, version=None, tasks=tasks, counters=counters,
               stop=_Alive(stop_event, os.getppid()), caps=caps, loop_log=loop_log, all_dir=all_dir, merge=merge, dedup=dedup)
 
 
@@ -162,7 +163,8 @@ def _loop(cfg, weights_path: str, run_dir: Path, stop_event) -> None:
     torch.set_num_threads(1)
     set_dedup(dedup_mode(cfg.action_dedup, cfg.action_dedup_scope))     # 动作去重：与训练同一个设置（评测进程各自在 _worker_init 里再设）
     alive = _Alive(stop_event, os.getppid())
-    net = PolicyValueNet(cfg.model).eval()
+    from .content import with_catalog
+    net = with_catalog(PolicyValueNet(cfg.model), cfg.game_version).eval()
     snapshot = str((Path("/dev/shm") if Path("/dev/shm").exists() else run_dir) / f"sts2rl_eval_{os.getpid()}.pt")
     ctx = mp.get_context("spawn")
     tasks = ctx.Queue()
@@ -173,7 +175,7 @@ def _loop(cfg, weights_path: str, run_dir: Path, stop_event) -> None:
     pool = ProcessPoolExecutor(cfg.eval_workers, mp_context=ctx, initializer=_worker_init,
                                initargs=(cfg.model, tasks, counters, stop_event, caps, str(run_dir / "eval_loops.txt"), cfg.eval_device,
                                          str(run_dir / "eval_replays") if cfg.eval_replay_all else None, cfg.eval_merge_equiv,
-                                         dedup_mode(cfg.action_dedup, cfg.action_dedup_scope)))
+                                         dedup_mode(cfg.action_dedup, cfg.action_dedup_scope), cfg.game_version))
     try:
         _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, counters)
     finally:
@@ -187,7 +189,7 @@ def _loop(cfg, weights_path: str, run_dir: Path, stop_event) -> None:
 def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, counters) -> None:
     version = -1
     last = 0.0
-    cur = CombatCurriculum(Catalog(), CurriculumConfig.for_character(cfg.character, game_mode=cfg.game_mode), seed=4242)        # 只建一次：每次新建会让 128 场都是同一场
+    cur = CombatCurriculum(Catalog(cfg.game_version), CurriculumConfig.for_character(cfg.character, game_mode=cfg.game_mode), seed=4242)        # 只建一次：每次新建会让 128 场都是同一场
     combat_specs = [cur.sample(0.5) for _ in range(cfg.eval_combats)]
     eval_seeds = list(cfg.eval_seeds) if cfg.eval_seeds else [f"EVAL{k:03d}" for k in range(cfg.eval_runs)]
     done_versions = {r.get("version") for r in _read_jsonl(run_dir / "eval.jsonl")}   # 续训后不重复评测同一版本
@@ -218,7 +220,7 @@ def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, co
         # 金币由策略自己领（决策记录 160）：过渡期内评测照旧自动领，曲线前后可比；过渡结束（版本 ≥ start + span）后改为由策略领
         manual_gold = cfg.manual_gold_start is not None and v >= cfg.manual_gold_start + cfg.manual_gold_span
         lc = cfg.cut_flags(evaluating=True)     # 局面重复截断、跨回合无进展判输（判输线用 eval_stall_turns）
-        gm = cfg.mode_flags()                   # 게임 모드(표준이면 비어 있다)
+        gm = cfg.mode_flags()                   # 게임 모드와 관측 형식
         for k, seed in enumerate(eval_seeds):
             tasks.put(({"mode": "run", "character": cfg.character, "ascension": 10, "seed": seed, "snapshots": True, "tag": k,
                        "route_summary": cfg.route_summary, **({"auto_gold": False} if manual_gold else {}), **lc, **gm}, MODE_RUN, "run"))

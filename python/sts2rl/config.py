@@ -670,6 +670,10 @@ class TrainConfig:
     acting_weights: str = "y"
     combat_aux_v5_coef: float = 0.05
     cand_room_coef: float = 0.1
+    obs_format: int = 0
+    game_version: str = "v0.114.0"
+    init_weights_from: str = ""
+    init_zero_char_emb: bool = False
 
     @staticmethod
     def from_args(argv: list[str] | None = None) -> "TrainConfig":
@@ -677,6 +681,9 @@ class TrainConfig:
         p = argparse.ArgumentParser(description="战斗课程 + 整局 PPO（角色见 --character）")
         p.add_argument("--config", help="JSON 配置文件（命令行参数优先）")
         for f in dataclasses.fields(TrainConfig):
+            if f.name == "init_zero_char_emb":
+                p.add_argument("--init-zero-char-emb", type=_parse_bool, nargs="?", const=True)
+                continue
             if f.name == "model":
                 continue
             arg_type = int if f.name in ("lr_decay_until", "combat_temp_from") else _parse_bool if f.name in ("action_dedup", "async_prep", "async_prep_proc", "actor_bf16", "actor_compile", "actor_cudagraph", "actor_fast", "actor_infer_server", "actor_profile", "learner_compile", "stage0_telemetry") else type(getattr(cfg, f.name))
@@ -712,6 +719,10 @@ class TrainConfig:
         legacy = a.engine if a.engine is not None else raw.get("engine")
         if canonical is not None and legacy is not None and canonical != legacy:
             p.error("engine and env_backend disagree")
+        if cfg.obs_format < 0 or (cfg.env_backend == "rust" and cfg.obs_format not in (0, 27)):
+            p.error("--obs-format must be nonnegative (Rust supports only 27 or 0 for default)")
+        if cfg.game_mode == "":
+            cfg.game_mode = "standard"
         if cfg.game_mode not in ("standard", "dread"):
             p.error("--game-mode must be standard or dread")
         if cfg.game_mode == "dread" and cfg.env_backend not in ("csharp", "rust"):
@@ -791,6 +802,10 @@ class TrainConfig:
 
     def to_dict(self) -> dict:
         out = dataclasses.asdict(self)
+        # 기존 설정과 configure 요청은 바이트 단위로 유지한다.
+        for key in ("obs_format", "game_version", "init_weights_from", "init_zero_char_emb"):
+            if out[key] == getattr(TrainConfig, key):
+                del out[key]
         # v4 설정·체크포인트의 직렬화도 보존한다.
         if (self.model.survival_mode == "softmax" and not self.model.combat_aux_v5 and not self.model.cand_room_head
                 and self.combat_aux_v5_coef == 0.05 and self.cand_room_coef == 0.1):
@@ -800,8 +815,11 @@ class TrainConfig:
         return out
 
     def mode_flags(self) -> dict:
-        """reset 요청의 게임 모드. 표준 모드는 비어 있어 요청이 예전과 같다."""
-        return {} if self.game_mode == "standard" else {"game_mode": self.game_mode}
+        """reset 요청의 게임 모드와 관측 형식. 기본 설정이면 빈 사전이다."""
+        flags = {} if self.game_mode in ("", "standard") else {"game_mode": self.game_mode}
+        if self.obs_format:
+            flags["obs_format"] = self.obs_format
+        return flags
 
     def cut_flags(self, evaluating: bool = False) -> dict:
         """reset 请求里的两个截断开关（局面重复截断、跨回合无进展判输）；evaluating 时判输线用 eval_stall_turns（没给时同 stall_turns）。

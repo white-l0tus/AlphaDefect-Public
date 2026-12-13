@@ -108,6 +108,9 @@ def decode_batch(body, expected, tactical_calc=False):
 
 class RustCollector:
     def __init__(self, cfg, log):
+        self.obs_format = getattr(cfg, "obs_format", 0)
+        if self.obs_format not in (0, 27):
+            raise EngineError("Rust collector supports only format 27")
         binary = find_rust_envd(cfg.rust_bin or None)
         self.process = subprocess.Popen([binary, "multi"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log)
         self.pending = {}
@@ -118,7 +121,8 @@ class RustCollector:
         self.tac_rng = np.random.default_rng([int(getattr(cfg, "seed", 0)), 0x7AC, os.getpid()]) if self.tac_drop_p > 0 else None
         try:
             config = cfg.to_dict()
-            config["expected"] = {"protocol": 2, "format": 27, "game_version": os.environ.get("FOOL_GAME_VERSION", "v0.114.0")}
+            version = config.get("game_version") or os.environ.get("FOOL_GAME_VERSION", "v0.114.0")
+            config["expected"] = {"protocol": 2, "format": self.obs_format or 27, "game_version": version}
             if self.tactical_calc:      # 켰을 때만 요구한다: 옛 바이너리는 기동 단계에서 멈춘다(support::validate), 꺼진 요청은 예전과 바이트 동일
                 config["expected"]["tactical_calc_ver"] = p.TAC_VER
             req = dict(op="configure", envs=len(self.seq), threads=cfg.rust_env_threads, config=config)
@@ -151,6 +155,8 @@ class RustCollector:
         if i in self.pending or req["op"] != "reset":
             raise EngineError(f"unexpected request for Rust slot {i}: {req['op']}")
         self.pending[i] = dict(req, env=i)
+        if self.obs_format:
+            self.pending[i]["obs_format"] = self.obs_format
         if self.tactical_calc:      # 모든 reset(런·전투·하드케이스)에 같은 스위치를 건다. 꺼짐이면 요청이 예전과 같다
             self.pending[i]["tactical_calc"] = True
         self.seq[i] = 0

@@ -169,3 +169,18 @@ def remap_columns(t, old: tuple[str, ...], new: tuple[str, ...]):
         dst, src = zip(*pairs)
         out[:, list(dst)] = t[:, list(src)]
     return out, len(pairs)
+
+
+def with_catalog(net, version):
+    """동결된 생성자 직후, 장치 이동·옵티마이저 생성 전에 대상 버전의 정적 표와 0 사영을 설치한다."""
+    if not version or version == CATALOG_VERSION:
+        return net
+    import torch
+    cfg = net.cfg
+    names, table = content_table(cfg.vocab_size, version, cfg.content_enchant, cfg.content_upgrade)
+    net.content_names = names
+    net.content_table = torch.from_numpy(table)
+    proj = net.content_proj
+    proj.in_features = len(names)
+    proj.weight = torch.nn.Parameter(proj.weight.new_zeros(proj.out_features, len(names)))
+    return net

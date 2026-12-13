@@ -403,7 +403,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
         from .buildvalue_model import Estimator, obs_row as bv_row
         bv_est = Estimator(cfg.bv_model)
     rng = np.random.default_rng(cfg.seed * 1000 + rank)
-    cat = Catalog()
+    cat = Catalog(cfg.game_version)
     vocab = cat.vocab
     free_pots = {i for i, k in enumerate(vocab) if k.startswith("POTION.") and k[len("POTION."):] in set(cfg.potion_free)}
     explore = {k: float(v) for k, v in (cfg.explore_probs or {}).items() if float(v) > 0}
@@ -426,7 +426,8 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
     tape_rng = np.random.default_rng(cfg.seed * 1000 + rank + 9999)     # 整局回放的抽样，同样单独用一份随机数
     tape_dir = os.path.join(cfg.run_dir, "run_replays")
     value_probe = ActorProbe(cfg, rank) if cfg.value_probe else None
-    net = PolicyValueNet(cfg.model).eval() if infer_sock is None else None
+    from .content import with_catalog
+    net = with_catalog(PolicyValueNet(cfg.model), cfg.game_version).eval() if infer_sock is None else None
     # 动作去重（config.action_dedup）：本进程的组批默认值与学习端同一个设置；采集推理的组批另外显式传
     dd = set_dedup(dedup_mode(cfg.action_dedup, cfg.action_dedup_scope))
     _DEDUP_MODE[0] = dd     # 本进程所有动作（采样、取最大、强制探索、搜索出手）都只落在 dd 下的代表候选上，随轨迹标注
@@ -501,7 +502,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
     grp = {"seed": None, "left": 0}     # 同种子成组采集（决策记录 267）：当前在发的种子与还要发几局
     # 训练加血（config.train_bonus_hp，铁甲战士决策记录第 24 条）：只加在训练采集的 reset 上（整局与战斗练习），评测等别处不带
     bonus_flags = {"bonus_hp": int(cfg.train_bonus_hp)} if cfg.train_bonus_hp else {}
-    mode_flags = cfg.mode_flags()      # 게임 모드(공포 모드일 때만 값이 있다): 전체 런과 전투 연습의 모든 reset에 싣는다
+    mode_flags = cfg.mode_flags()      # 게임 모드와 관측 형식: 전체 런과 전투 연습의 모든 reset에 싣는다
     # 어려운 사례 재시작(config.hard_case_frac): 전용 난수를 쓴다. 0이면 임포트도 난수 소비도 없다
     hc_bank = hc_rng = None
     hc_fallbacks = Counter()

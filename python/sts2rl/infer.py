@@ -75,7 +75,8 @@ def load_net(ckpt: str, device: str = "cpu", ema: bool = False, vocab_size: int 
     old_size = checkpoint_vocab_size(blob, mcfg.vocab_size)
     mcfg.vocab_size = vocab_target_size(old_size, vocab_n) if vocab_size is None else vocab_size
     blob = expand_checkpoint(blob, mcfg.vocab_size, old_size)
-    net = PolicyValueNet(mcfg).eval()
+    from .content import with_catalog
+    net = with_catalog(PolicyValueNet(mcfg), blob["config"].get("game_version")).eval()
     state = blob.get("ema_state") if ema and blob.get("ema_state") else blob["state"]
     load_state(net, state, blob.get("content_names"))     # 확장하면 새 ID 의 내용 특징이 늘 수 있어 이름으로 맞춘다
     old_n = blob.get("vocab_n")

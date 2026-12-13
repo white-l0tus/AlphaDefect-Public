@@ -31,7 +31,7 @@ import torch
 from sts2env.protocol import TokenKind, Zone, format_for
 
 from . import features as _features
-from .content import CATALOG_VERSION, remap_columns
+from .content import remap_columns
 from .model import ModelConfig, PolicyValueNet
 from .model_state import checkpoint_content_names, load_state, zero_new_vocab, zero_new_vocab_state
 from .optim_setup import align_opt_groups, switch_groups_of
@@ -57,8 +57,8 @@ def save_checkpoint(path: Path, net, opt, cfg, version: int, progress: float, to
         print(f"第 {version} 版参数里有非有限值，不保存检查点（保留上一份）", flush=True)
         return
     tmp = path.with_suffix(".tmp")
-    torch.save({"version": version, "progress": progress, "total_steps": total_steps, "phi_steps": phi_steps, "vocab_n": vocab_n, "obs_format": format_for(cfg.character), "state": net.state_dict(),
-                "content_names": list(getattr(net, "content_names", ())), "catalog_version": CATALOG_VERSION,
+    torch.save({"version": version, "progress": progress, "total_steps": total_steps, "phi_steps": phi_steps, "vocab_n": vocab_n, "obs_format": cfg.obs_format or format_for(cfg.character), "state": net.state_dict(),
+                "content_names": list(getattr(net, "content_names", ())), "catalog_version": cfg.game_version,
                 "opt": opt.adam_state_dict() if hasattr(opt, "adam_state_dict") else opt.state_dict(),     # 免调度时存成普通 Adam 也能载入的样子
                 "config": cfg.to_dict(), **(extra or {})}, tmp)
     os.replace(tmp, path)
@@ -170,6 +170,11 @@ def load_resume(net, opt, groups: list, cfg, ckpt: Path, device, vocab_n: int) -
     opt 는 1단계 주 Adam(build_adam), groups 는 plan.param_groups(net). 본문은 옛 train.main() 그대로다."""
     rs = ResumeState(progress=cfg.progress_init)
     if not ckpt.exists():
+        if cfg.init_weights_from:
+            from .transfer import init_weights
+            init_weights(net, cfg)
+            rs.warmup_left = cfg.opt_warmup
+            # blob=None 유지. M5는 새 옵티마이저를 만들고 M6은 이 망에서 EMA를 복제한다.
         return rs
     blob = torch.load(ckpt, map_location=device, weights_only=False)
     # 어휘 표를 늘려 이어 학습(웜스타트): 가중치·EMA 는 여기서, 옵티마이저 모멘트는 적재 뒤에 늘린다. 줄이면 ValueError
@@ -260,6 +265,8 @@ def load_resume(net, opt, groups: list, cfg, ckpt: Path, device, vocab_n: int) -
             print(f"学习率 {g['lr']} → {cfg.lr}（按配置）", flush=True)
         g["lr"] = cfg.lr
     rs.version, rs.progress, rs.total_steps = blob["version"], blob["progress"], blob["total_steps"]
+    if "transfer_warmup_left" in blob:
+        rs.warmup_left = min(cfg.opt_warmup, blob["transfer_warmup_left"])
     rs.phi_steps = blob.get("phi_steps", 0)
     print(f"从检查点继续：版本 {rs.version}，进度 {rs.progress:.2f}，已用 {rs.total_steps} 步，打分头已训练 {rs.phi_steps} 步", flush=True)
     rs.blob, rs.cn_remap, rs.ema_loaded = blob, cn_remap, ema_loaded

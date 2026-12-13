@@ -288,7 +288,8 @@ class ActorInferServer:
                 torch._inductor.config.triton.mix_order_reduction = False
         # 组批的动作去重与采集进程相同（采集进程按同一个配置算 dd，抽样只落在 dd 的代表候选上）
         self.dd = set_dedup(dedup_mode(cfg.action_dedup, cfg.action_dedup_scope))
-        self.net = PolicyValueNet(cfg.model).eval()     # 建网顺带设好 features 的组批开关（ATTEND、XMEM 等），同采集进程
+        from .content import with_catalog
+        self.net = with_catalog(PolicyValueNet(cfg.model), cfg.game_version).eval()     # 建网顺带设好 features 的组批开关（ATTEND、XMEM 等），同采集进程
         self.use_ema = getattr(cfg, "acting_weights", "y") == "sf_x"
         self.version, self.progress, self.shaping, self.combat_temp = -1, float(cfg.progress_init), 0.0, float("nan")
         self.extra: dict = {}

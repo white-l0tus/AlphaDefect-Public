@@ -8006,6 +8006,26 @@
      "cand_room_coef",
      "float",
      "0.1"
+    ],
+    [
+     "obs_format",
+     "int",
+     "0"
+    ],
+    [
+     "game_version",
+     "str",
+     "'v0.114.0'"
+    ],
+    [
+     "init_weights_from",
+     "str",
+     "''"
+    ],
+    [
+     "init_zero_char_emb",
+     "bool",
+     "False"
     ]
    ]
   },
@@ -8309,7 +8329,7 @@
    "top_keys_in_field_order": false
   },
   "counts": {
-   "TrainConfig": 325,
+   "TrainConfig": 329,
    "ModelConfig": 55
   }
  },

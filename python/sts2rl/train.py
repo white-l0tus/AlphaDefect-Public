@@ -168,8 +168,8 @@ def check_entry(cfg) -> str:
         raise SystemExit("价值诊断的频率、样本数、空间上限须为正，整局抽样比例须在 [0,1]")
     if any(any(float(x) > 0 for x in (v or {}).values()) for v in (cfg.combat_explore or {}).values()) and not cfg.explore_offpolicy:
         raise SystemExit("combat_explore 要求 explore_offpolicy 为开（改选的步要按行为分布 μ 算比率，决策记录 238）")
-    if format_for(cfg.character) >= 20 and cfg.model.n_zones < 19:
-        raise SystemExit(f"{cfg.character} 的帧是观测格式 {format_for(cfg.character)}，已知牌堆顶在区域 16–18：model.n_zones 要不小于 19（现在 {cfg.model.n_zones}）")
+    if (cfg.obs_format or format_for(cfg.character)) >= 20 and cfg.model.n_zones < 19:
+        raise SystemExit(f"{cfg.character} 的帧是观测格式 {(cfg.obs_format or format_for(cfg.character))}，已知牌堆顶在区域 16–18：model.n_zones 要不小于 19（现在 {cfg.model.n_zones}）")
     # 动作去重（config.action_dedup）：本进程（PPO、PPG、搜索 KL、蒸馏、价值诊断）的组批都按这个模式；采集进程、评测进程各自按同一份配置设
     dd = set_dedup(dedup_mode(cfg.action_dedup, cfg.action_dedup_scope))
     if dd != "off":
@@ -179,7 +179,8 @@ def check_entry(cfg) -> str:
 
 def build_net(cfg, device):
     """M2 학생 망(torch 난수 ①: 호출 전에 main 이 manual_seed 를 건다)과 미니배치 전방(fwd). (net, fwd)."""
-    net = PolicyValueNet(cfg.model).to(device)
+    from .content import with_catalog
+    net = with_catalog(PolicyValueNet(cfg.model), cfg.game_version).to(device)
     net.fast = cfg.learner_fast and device.type == "cuda"
     # PPO 小批循环里的前向（learner_compile 时编译；参数与 net 共用，存检查点、牌组打分仍走 net）
     # forward_all 多给分类价值头、辅助头的输出（决策记录 261）
@@ -433,7 +434,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
     else:
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     run_dir = Path(cfg.run_dir); run_dir.mkdir(parents=True, exist_ok=True)
-    vocab_n = Catalog().vocab_size
+    vocab_n = Catalog(cfg.game_version).vocab_size
     if vocab_n > cfg.model.vocab_size:      # 어휘가 표보다 커졌다: config.json·망·액터를 만들기 전에 늘린다(가중치는 load_resume 이 맞춘다)
         old_size, cfg.model.vocab_size = cfg.model.vocab_size, vocab_target_size(cfg.model.vocab_size, vocab_n)
         print(f"어휘 {vocab_n} 항목이 vocab_size {old_size} 를 넘어 {cfg.model.vocab_size} 로 늘립니다", flush=True)
@@ -458,6 +459,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
     rs = load_resume(net, opt, groups, cfg, ckpt, device, vocab_n)             # M4 재개 수술(체크포인트가 없으면 기본값)
     blob, cn_remap, ema_loaded = rs.blob, rs.cn_remap, rs.ema_loaded
     version, progress, total_steps, phi_steps, warmup_left = rs.version, rs.progress, rs.total_steps, rs.phi_steps, rs.warmup_left
+    transfer_warmup = bool(cfg.init_weights_from) if blob is None else "transfer_warmup_left" in blob
     del rs
     if distributed:                                                             # M5 (집합 연산 순서 고정: 부록 D.2)
         ddp.check_layout(net, own_clip)
@@ -496,6 +498,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
     pub_extra = lambda: {**wp_extra(), **({"ema_state": sf_x_state()} if cfg.sf_adam or cfg.sf_muon else {"ema_state": ema_state()} if ema is not None else {}),
                          **co_extra(), **temp_extra()}
     ck_extra = lambda: {**({"winprob": wp_state()} if wp_net is not None else {}), **({"ema": {k: v.detach().cpu() for k, v in ema.items()}} if ema is not None else {}),
+                        **({"transfer_warmup_left": warmup_left} if transfer_warmup and warmup_left else {}),
                         **({"opt_surv": opt_surv.state_dict()} if cfg.model.survival_mode == "hazard" and opt_surv is not None else {}),
                         **({"muon": muon.state_dict()} if muon is not None else {}),
                         **({"opt_sf": opt.state_dict()} if cfg.sf_adam else {}),     # 免调度 Adam 自己的状态（Muon 的在 muon 里）

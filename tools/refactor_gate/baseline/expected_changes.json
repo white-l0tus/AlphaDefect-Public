@@ -20,61 +20,25 @@
   }
  },
  "sts2rl.actor:_actor_loop": {
-  "reason": "설계서 4.4·5.3절 Wave 2B: receive() 의 보상 블록 넷을 actor_rewards 호출로 바꿨다(순서·누적 불변). + Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). _actor_loop 는 reset 요청에 mode_flags 를 싣고 커리큘럼에 game_mode 를 넘긴다. + Hard-case Slice B: hard_case_frac > 0일 때만 전용 난수로 은행 항목을 reset에 싣고, 그 런을 전투 연습 풀에서 뺀다. 0이면 F6 비트 동일",
+  "reason": "설계서 4.4·5.3절 Wave 2B: receive() 의 보상 블록 넷을 actor_rewards 호출로 바꿨다(순서·누적 불변). + Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). _actor_loop 는 reset 요청에 mode_flags 를 싣고 커리큘럼에 game_mode 를 넘긴다. + Hard-case Slice B: hard_case_frac > 0일 때만 전용 난수로 은행 항목을 reset에 싣고, 그 런을 전투 연습 풀에서 뺀다. 0이면 F6 비트 동일 + 사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장",
   "inventoried": true,
   "fields": [
    "code",
-   "ast",
-   "globals"
+   "ast"
   ],
-  "globals_diff": {
-   "_finish": [
-    "func:_finish:1714fb4749a5fc26",
-    "func:_finish:bdcfefd0fbf29c5a"
-   ],
-   "boss3_first_reward": [
-    null,
-    "func:boss3_first_reward:ee755f28688b9405"
-   ],
-   "deck_potential": [
-    "func:deck_potential:779ab6d396db3f3e",
-    null
-   ],
-   "milestone_rewards": [
-    null,
-    "func:milestone_rewards:37ab18fc4baa70d3"
-   ],
-   "milestone_scale": [
-    "func:milestone_scale:543d0dc6da6d97e5",
-    null
-   ],
-   "send_segment": [
-    "func:send_segment:5fdfd73707e434af",
-    "func:send_segment:a311aa3212153249"
-   ],
-   "shape_deck": [
-    null,
-    "func:shape_deck:bbd521b2e4091123"
-   ],
-   "shape_hp_relic": [
-    null,
-    "func:shape_hp_relic:b0ff7a3257dee766"
-   ],
-   "sum": [
-    "builtin:builtins.sum",
-    null
-   ]
-  },
+  "globals_diff": {},
   "record": {
-   "code": "9389131575e1428f57206ff09162f00fb8f4ba3e0b51e429131b091aa5336b33",
-   "ast": "09e9e27f415e71443ecfcf61763781e89559a3e734a961c57baea8c3aa21f598",
-   "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
+   "code": "d7a75661deb0cd1e9dd387a016a8bf99987fd019f015ce47f1e7cb006a1487b2",
+   "ast": "571668dbcc62127bf4553eda8432e3e8f01a0a228917693b5d91ebb533653827",
+   "defaults": "7689cd8172f7b2e15617384320c2aa122d026bc62cb766d04e4032aa5fee0c5e",
    "globals": {
     "ActionKind": "class:ActionKind",
     "ActorProbe": "class:ActorProbe",
+    "ActorProf": "class:ActorProf",
     "Catalog": "class:Catalog",
     "CombatCurriculum": "class:CombatCurriculum",
     "CombatOutcomeHeads": "class:CombatOutcomeHeads",
+    "ConnectionError": "class:builtins.ConnectionError",
     "Counter": "class:collections.Counter",
     "CurriculumConfig": "class:CurriculumConfig",
     "DecisionKind": "class:DecisionKind",
@@ -95,8 +59,9 @@
     "_CO_LABELS": "state:list",
     "_DEDUP_MODE": "state:list",
     "_FH_LABELS": "state:list",
+    "_PROF": "val:list:f414cefa19988189",
     "_cur_version": "state:list",
-    "_finish": "func:_finish:bdcfefd0fbf29c5a",
+    "_finish": "func:_finish:41d8ea91bd981bba",
     "all": "builtin:builtins.all",
     "ancient_offer": "func:ancient_offer:5317475c37d3dce9",
     "ancient_rows": "func:ancient_rows:dbbbef8a9a7c598f",
@@ -106,12 +71,12 @@
     "cand_name": "func:cand_name:6a71c1065a68d60c",
     "card_offer": "func:card_offer:b30af00b462ef4de",
     "choice_key": "func:choice_key:170e3c22c0911b94",
-    "collate_ragged": "func:collate_ragged:883047a86b66a328",
+    "collate_ragged": "func:collate_ragged:ac22c0590b13a8d5",
     "combat_explore_choice": "func:combat_explore_choice:1d499382cc858e5d",
     "combat_explore_logmu": "func:combat_explore_logmu:343b0c973834005e",
     "combat_explore_spec": "func:combat_explore_spec:b4780382e777956a",
     "combat_explore_valid": "func:combat_explore_valid:bd6b90a0302d14d5",
-    "deck_view": "func:deck_view:951ec2eb97d6b72e",
+    "deck_view": "func:deck_view:e4feb2c27d9ca5ec",
     "dedup_mode": "func:dedup_mode:6b29249e88e5b562",
     "dedup_rep": "func:dedup_rep:30352a5521487c2d",
     "dedup_valid": "func:dedup_valid:19caeac5110609b4",
@@ -128,14 +93,14 @@
     "held_potion_ids": "func:held_potion_ids:7597853fe4c991fd",
     "hp_potential": "func:hp_potential:f50206ddf78a49cd",
     "infer_autocast": "func:infer_autocast:a160e921ff9d4f07",
-    "infer_phi": "func:infer_phi:0a0259da384006af",
+    "infer_phi": "func:infer_phi:9fdf2a6f153f7d24",
     "int": "class:builtins.int",
     "is_macro": "func:is_macro:4d614c885b23aa12",
     "isinstance": "builtin:builtins.isinstance",
     "json": "module:json",
     "len": "builtin:builtins.len",
     "list": "class:builtins.list",
-    "load_weights": "func:load_weights:ee75a77d57eec3f0",
+    "load_weights": "func:load_weights:9314453ab4f3704e",
     "luck_ended": "func:luck_ended:568aaff8d1692f61",
     "luck_room": "func:luck_room:b3e771f82490a474",
     "max": "builtin:builtins.max",
@@ -145,6 +110,7 @@
     "np": "module:numpy",
     "open": "builtin:_io.open",
     "os": "module:os",
+    "policy_pmax": "func:policy_pmax:f99b55797353c73d",
     "potions_held": "func:potions_held:92fdb0f8ee01ce54",
     "print": "builtin:builtins.print",
     "ramp": "func:ramp:cff619f5eb4a2ae3",
@@ -154,7 +120,7 @@
     "reward_event": "func:reward_event:16e30d4ec5b31fe4",
     "round": "builtin:builtins.round",
     "save_run_replay": "func:save_run_replay:170d6175f74f9cbe",
-    "send_segment": "func:send_segment:a311aa3212153249",
+    "send_segment": "func:send_segment:d53a6e38eba75d0e",
     "set": "class:builtins.set",
     "set_dedup": "func:set_dedup:54c4701d3ac2da0c",
     "settle_discards": "func:settle_discards:abe5b8a73990743e",
@@ -234,27 +200,27 @@
   }
  },
  "sts2rl.actor:run_actor": {
-  "reason": "설계서 4.4·5.3절 Wave 2B: 본문 불변. 읽는 전역 _actor_loop 의 지문만 바뀐다. + Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). + Hard-case Slice B: 본문 불변. 전역 _actor_loop의 변경",
+  "reason": "설계서 4.4·5.3절 Wave 2B: 본문 불변. 읽는 전역 _actor_loop 의 지문만 바뀐다. + Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). + Hard-case Slice B: 본문 불변. 전역 _actor_loop의 변경 + 사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장",
   "inventoried": true,
   "fields": [
    "globals"
   ],
   "globals_diff": {
    "_actor_loop": [
-    "func:_actor_loop:1ddc35b3d397150a",
-    "func:_actor_loop:9389131575e1428f"
+    "func:_actor_loop:26c6f5ca58893bb6",
+    "func:_actor_loop:d7a75661deb0cd1e"
    ]
   },
   "record": {
-   "code": "5e8972b703eb2e827c553f5c78c774a70728d004b8af12ece95bdcb6c6d515e8",
-   "ast": "c16d971b15c3c9c18c2847ed21f0ee02f32ee02599821962ababefe686242fad",
-   "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
+   "code": "20ef40911709e9573153c64d5f127a9ffbd38b053c89a89d5cf2d88877a2f453",
+   "ast": "f9f65bd2d7ba4c28a3e21be8367384d9e637f2932a67f28c83033b2ff5e4f046",
+   "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
    "globals": {
     "Exception": "class:builtins.Exception",
     "OSError": "class:builtins.OSError",
     "SystemExit": "class:builtins.SystemExit",
     "_STOP": "state:NoneType",
-    "_actor_loop": "func:_actor_loop:9389131575e1428f",
+    "_actor_loop": "func:_actor_loop:d7a75661deb0cd1e",
     "contextlib": "module:contextlib",
     "open": "builtin:_io.open",
     "os": "module:os",
@@ -284,14 +250,14 @@
   }
  },
  "sts2rl.config:TrainConfig.__eq__": {
-  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다. + Hard-case Slice B: TrainConfig.hard_case_frac, hard_case_bank 추가",
+  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다. + Hard-case Slice B: TrainConfig.hard_case_frac, hard_case_bank 추가 + 사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장",
   "inventoried": true,
   "fields": [
    "code"
   ],
   "globals_diff": {},
   "record": {
-   "code": "762ab1b642071b967cd28c01c229ed7eeffa41318c65c31a63cb38ddee496724",
+   "code": "1adf4815179f6a100bbdb820d56c8daab95e7dce74e73a84541a2f239cfc6352",
    "ast": null,
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {
@@ -300,7 +266,7 @@
   }
  },
  "sts2rl.config:TrainConfig.__init__": {
-  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다. + Hard-case Slice B: TrainConfig.hard_case_frac, hard_case_bank 추가",
+  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다. + Hard-case Slice B: TrainConfig.hard_case_frac, hard_case_bank 추가 + 사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장",
   "inventoried": true,
   "fields": [
    "code",
@@ -308,28 +274,28 @@
   ],
   "globals_diff": {},
   "record": {
-   "code": "5778ab5deddc7154a4e676b6d2b7c819ae0ea96341266f25031da49649d63745",
+   "code": "a552e0971d489135f86a9a766fc8d50c873b7d25f22dcd3617ed3e9e91b936de",
    "ast": null,
-   "defaults": "bb7338505a779d99f92e033f2decd12c0c3425995b062bbe3e316f96521649df",
+   "defaults": "339aeb193dadff67e969d2d5dad3e4125e9a4925c8e59bb96f9b26b74620f43f",
    "globals": {}
   }
  },
  "sts2rl.config:TrainConfig.__repr__": {
-  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다. + Hard-case Slice B: TrainConfig.hard_case_frac, hard_case_bank 추가",
+  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다. + Hard-case Slice B: TrainConfig.hard_case_frac, hard_case_bank 추가 + 사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장",
   "inventoried": true,
   "fields": [
    "code"
   ],
   "globals_diff": {},
   "record": {
-   "code": "6e716ff5d343544ce7507343353358aafdbbeee0ff7b29be0c472103a7cca8c2",
+   "code": "3364cc03e1999547170c2756e912fb18b9fc092fbb3b8be48146a71174e63e0b",
    "ast": null,
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {}
   }
  },
  "sts2rl.config:TrainConfig.from_args": {
-  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다. + Hard-case Slice B: hard_case_frac 범위, 은행 경로, rust 백엔드 검사",
+  "reason": "Dread Mode Slice 2: TrainConfig.game_mode 추가. 표준 모드의 reset 요청·커리큘럼은 불변(F6 비트 동일). from_args 는 game_mode 검증을 더하고, 나머지는 dataclass 생성 메서드에 필드가 하나 늘었다. + Hard-case Slice B: hard_case_frac 범위, 은행 경로, rust 백엔드 검사 + 사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장",
   "inventoried": true,
   "fields": [
    "code",
@@ -337,18 +303,20 @@
   ],
   "globals_diff": {},
   "record": {
-   "code": "157f90edfad2bf09566c39677f990dc7ede578585fa876e23014915efc41907a",
-   "ast": "6984019e0705e232d6f47978e1e0a10e4936f1960fd796a9650dcec95a35d90e",
+   "code": "bf0dc08e8daa24d5b60adab902f335ba29d928f45172a3a74256e0a41f9a0dfa",
+   "ast": "d9f70437a7f15ac6bd83831851a57089ee6c2f9a61b0357232457f02216074b0",
    "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
    "globals": {
     "ModelConfig": "class:ModelConfig",
     "TrainConfig": "class:TrainConfig",
     "ValueError": "class:builtins.ValueError",
     "_parse_bool": "func:_parse_bool:031e2ef329eba37d",
+    "any": "builtin:builtins.any",
     "argparse": "module:argparse",
     "bool": "class:builtins.bool",
     "dataclasses": "module:dataclasses",
     "dedup_mode": "func:dedup_mode:6b29249e88e5b562",
+    "float": "class:builtins.float",
     "getattr": "builtin:builtins.getattr",
     "int": "class:builtins.int",
     "isinstance": "builtin:builtins.isinstance",
@@ -360,6 +328,35 @@
     "tuple": "class:builtins.tuple",
     "type": "class:builtins.type",
     "vars": "builtin:builtins.vars"
+   }
+  }
+ },
+ "sts2rl.config:TrainConfig.to_dict": {
+  "reason": "사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장",
+  "inventoried": true,
+  "fields": [
+   "code",
+   "ast",
+   "globals"
+  ],
+  "globals_diff": {
+   "TrainConfig": [
+    null,
+    "class:TrainConfig"
+   ],
+   "getattr": [
+    null,
+    "builtin:builtins.getattr"
+   ]
+  },
+  "record": {
+   "code": "13a9620111e77eb699d499f9b9b49a256083f98170ce880addafb03cd9f937ec",
+   "ast": "5de643de9dde4b59a236663480b792352ad826135afbfc1c84d8ab2ecc8fa8a2",
+   "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
+   "globals": {
+    "TrainConfig": "class:TrainConfig",
+    "dataclasses": "module:dataclasses",
+    "getattr": "builtin:builtins.getattr"
    }
   }
  },
@@ -455,7 +452,7 @@
   }
  },
  "sts2rl.train:main": {
-  "reason": "설계서 4.2절·5.3절 Wave 2A: main() 의 준비 구간 M1–M7 을 함수로 뺐다(parse_entry·check_entry·build_net·load_teacher·build_search_kl·build_side_models·start_runtime 은 train.py, load_resume 은 ckpt_io.py, finish_optimizers·restore_fh_opt·value_side_params 는 optim_setup.py). 본문·문장 순서 불변(난수 소비·DDP 집합 연산·옵티마이저 생성 순서, 부록 D). ckpt.exists() 재검사는 load_resume 의 blob is not None 으로. 학습 루프(M8–M15)와 클로저(shaping·wp_coef·wp_state·pub_extra·ck_extra·terminate)는 그대로. Wave 1Z 의 M3 교체·시작 단언·첫 버전 감사를 포함한다. (Wave 2Z) rank 0 의 opt_surv 는 start_runtime 안의 옛 자리(생존 버퍼 뒤, t_last·조립 파이프라인 앞)에서 만들어 Runtime 으로 받는다. (Wave 2C) M14 기록 조립(sps 계산 다음 줄부터 rec 식 끝까지)을 train_stats.build_record 로 뺐다(본문 AST 동일, 지역 이름 → 같은 이름의 키워드 인자, (rec, flush_cards) 반환). ppo_profile·parent_profile 덧붙임과 기록·상태 파일 쓰기는 main() 에 남는다. (Wave 2C) M12 보조 단계 호출부(PPG 보관·보조 단계, 덱 점수, 승률 망, 생존 헤드, 탐색 증류)를 aux_phases.aux_steps 로 뺐다(본문 AST 동일, 전역 np.random 소비 순서 불변, 다시 대입하는 지역은 AuxResult 로 받는다). + Hard-case Slice B: 본문 불변. 전역 build_record(hc_n/hc_win/hc_fallback)의 변경",
+  "reason": "설계서 4.2절·5.3절 Wave 2A: main() 의 준비 구간 M1–M7 을 함수로 뺐다(parse_entry·check_entry·build_net·load_teacher·build_search_kl·build_side_models·start_runtime 은 train.py, load_resume 은 ckpt_io.py, finish_optimizers·restore_fh_opt·value_side_params 는 optim_setup.py). 본문·문장 순서 불변(난수 소비·DDP 집합 연산·옵티마이저 생성 순서, 부록 D). ckpt.exists() 재검사는 load_resume 의 blob is not None 으로. 학습 루프(M8–M15)와 클로저(shaping·wp_coef·wp_state·pub_extra·ck_extra·terminate)는 그대로. Wave 1Z 의 M3 교체·시작 단언·첫 버전 감사를 포함한다. (Wave 2Z) rank 0 의 opt_surv 는 start_runtime 안의 옛 자리(생존 버퍼 뒤, t_last·조립 파이프라인 앞)에서 만들어 Runtime 으로 받는다. (Wave 2C) M14 기록 조립(sps 계산 다음 줄부터 rec 식 끝까지)을 train_stats.build_record 로 뺐다(본문 AST 동일, 지역 이름 → 같은 이름의 키워드 인자, (rec, flush_cards) 반환). ppo_profile·parent_profile 덧붙임과 기록·상태 파일 쓰기는 main() 에 남는다. (Wave 2C) M12 보조 단계 호출부(PPG 보관·보조 단계, 덱 점수, 승률 망, 생존 헤드, 탐색 증류)를 aux_phases.aux_steps 로 뺐다(본문 AST 동일, 전역 np.random 소비 순서 불변, 다시 대입하는 지역은 AuxResult 로 받는다). + Hard-case Slice B: 본문 불변. 전역 build_record(hc_n/hc_win/hc_fallback)의 변경 + 사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장",
   "inventoried": true,
   "fields": [
    "code",
@@ -463,270 +460,26 @@
    "globals"
   ],
   "globals_diff": {
-   "AdamScheduleFree": [
-    "class:AdamScheduleFree",
-    null
-   ],
-   "CombatOutcomeHeads": [
-    "class:CombatOutcomeHeads",
-    null
-   ],
-   "DECK_BINS": [
-    "val:tuple:d78ae35c9ce8bdb6",
-    null
-   ],
-   "DistillBuffer": [
-    "class:DistillBuffer",
-    null
-   ],
-   "Feeder": [
-    "class:Feeder",
-    null
-   ],
-   "LabelStats": [
-    "class:LabelStats",
-    null
-   ],
-   "Muon": [
-    "class:Muon",
-    null
-   ],
-   "PolicyValueNet": [
-    "class:PolicyValueNet",
-    null
-   ],
-   "PrepPipeline": [
-    "class:PrepPipeline",
-    null
-   ],
-   "PrepProcessPipeline": [
-    "class:PrepProcessPipeline",
-    null
-   ],
-   "PrepState": [
-    "class:PrepState",
-    null
-   ],
-   "TokenKind": [
-    "class:TokenKind",
-    null
-   ],
-   "TrainConfig": [
-    "class:TrainConfig",
-    null
-   ],
-   "VOCAB_N_LEGACY": [
-    "val:int:55577ed6328ba8cb",
-    null
-   ],
-   "Zone": [
-    "class:Zone",
-    null
-   ],
-   "align_opt_groups": [
-    "func:align_opt_groups:18d00f2a41508f14",
-    null
-   ],
-   "audit_first_version": [
-    null,
-    "func:audit_first_version:30e946dc741d21c9"
-   ],
-   "aux_steps": [
-    null,
-    "func:aux_steps:fa295a88874e61f0"
-   ],
-   "build_adam": [
-    null,
-    "func:build_adam:bdd0444decd25bad"
-   ],
    "build_net": [
-    null,
-    "func:build_net:c0091c4ba6cebe67"
-   ],
-   "build_record": [
-    null,
-    "func:build_record:ddb99b1efa26e83a"
-   ],
-   "build_search_kl": [
-    null,
-    "func:build_search_kl:eb048f1b97e68bd7"
-   ],
-   "build_side_models": [
-    null,
-    "func:build_side_models:0eb9fd0c9a21aa53"
-   ],
-   "build_teacher": [
-    "func:build_teacher:4654cd2e5dc4361f",
-    null
+    "func:build_net:63b504dff752f5b0",
+    "func:build_net:080083aa5b8b96b9"
    ],
    "check_entry": [
-    null,
-    "func:check_entry:7056ca0bfcce6280"
-   ],
-   "checkpoint_content_names": [
-    "func:checkpoint_content_names:7b05ec6266fda7cb",
-    null
-   ],
-   "collect_and_prep": [
-    "func:collect_and_prep:1da033e50c1dcf49",
-    null
-   ],
-   "deck_bin": [
-    "func:deck_bin:bbcdbec31dd877de",
-    null
-   ],
-   "dedup_mode": [
-    "func:dedup_mode:6b29249e88e5b562",
-    null
-   ],
-   "deque": [
-    "class:collections.deque",
-    null
-   ],
-   "finish_optimizers": [
-    null,
-    "func:finish_optimizers:2fcac425a5607919"
-   ],
-   "format_for": [
-    "func:format_for:21bf13e174f6a0af",
-    null
-   ],
-   "id": [
-    "builtin:builtins.id",
-    null
-   ],
-   "intake_stats": [
-    "func:intake_stats:f283683f7413d2ce",
-    null
-   ],
-   "isinstance": [
-    "builtin:builtins.isinstance",
-    null
+    "func:check_entry:97ab1e7596df1ce0",
+    "func:check_entry:605a699d225eb34b"
    ],
    "load_resume": [
-    null,
-    "func:load_resume:4cab9179be7768a1"
+    "func:load_resume:d0faf636319b21f6",
+    "func:load_resume:23fe928d26080c29"
    ],
-   "load_resume_weights": [
-    "func:load_resume_weights:afd49ca86e239429",
-    null
-   ],
-   "load_teacher": [
-    null,
-    "func:load_teacher:82a5782bbd7b01c8"
-   ],
-   "map": [
-    "class:builtins.map",
-    null
-   ],
-   "merge_counts": [
-    "func:merge_counts:bcc390f140f7195e",
-    null
-   ],
-   "mp": [
-    "module:multiprocessing",
-    null
-   ],
-   "muon_select": [
-    "func:select:0b8d66b9bb4b79cf",
-    null
-   ],
-   "parse_entry": [
-    null,
-    "func:parse_entry:58d9a0232ad8378a"
-   ],
-   "phi_holdout": [
-    "func:phi_holdout:e0c0f8bafda8e781",
-    null
-   ],
-   "phi_update": [
-    "func:phi_update:03e5b31fa0d114ce",
-    null
-   ],
-   "plan_ownership": [
-    null,
-    "func:plan_ownership:466c309bcede9139"
-   ],
-   "ppg_aux_phase": [
-    "func:ppg_aux_phase:b342bca7d496855b",
-    null
-   ],
-   "remap_columns": [
-    "func:remap_columns:3f9b4ae8b63af272",
-    null
-   ],
-   "restore_fh_opt": [
-    null,
-    "func:restore_fh_opt:caf6b2e45d4d4724"
-   ],
-   "run_actor": [
-    "func:run_actor:5e8972b703eb2e82",
-    null
-   ],
-   "run_evaluator": [
-    "func:run_evaluator:36e6fe9b0d69c396",
-    null
-   ],
-   "set_dedup": [
-    "func:set_dedup:54c4701d3ac2da0c",
-    null
-   ],
-   "shutil": [
-    "module:shutil",
-    null
-   ],
-   "snapshot_steps": [
-    null,
-    "func:snapshot_steps:cc8d63b53c4c27ff"
-   ],
-   "sorted": [
-    "builtin:builtins.sorted",
-    null
-   ],
-   "start_runtime": [
-    null,
-    "func:start_runtime:a3bf7c0a91a50bac"
-   ],
-   "start_sampler": [
-    "func:start_sampler:c8d5b68c81d0ece4",
-    null
-   ],
-   "surv_update": [
-    "func:surv_update:936c326d570ca4fe",
-    null
-   ],
-   "switch_groups_of": [
-    "func:switch_groups_of:7b682c93b48ad983",
-    null
-   ],
-   "threading": [
-    "module:threading",
-    null
-   ],
-   "tuple": [
-    "class:builtins.tuple",
-    null
-   ],
-   "value_side_params": [
-    null,
-    "func:value_side_params:7fba810516f74bdf"
-   ],
-   "verify_ownership": [
-    null,
-    "func:verify_ownership:e53fa6b435a18403"
-   ],
-   "wpo": [
-    "module:sts2rl.winprob_online",
-    null
-   ],
-   "zero_new_vocab": [
-    "func:zero_new_vocab:e0c0f8bafda8e781",
-    null
+   "save_checkpoint": [
+    "func:save_checkpoint:b6b944173e20c3b0",
+    "func:save_checkpoint:6807eaf963ace4fb"
    ]
   },
   "record": {
-   "code": "1f60e5528498596d7ee35966efed6c6984fa02bb2c61b7b9cd3980d27d5a9bbc",
-   "ast": "674c7ef408ae9fb25b83a05e9e0d010da5e095c441fc92aaf47dff18107096b2",
+   "code": "3551bce921c23ca6d237f2cc27cf91068f4e654d2ccbed046f632beafd89af3c",
+   "ast": "33b1d1ec9044c57215cbb22818a912fede8e15e3f85edc23ec7960af4042c2c9",
    "defaults": "3cbaf243ebed722c9a0a3edcedd12877561820fc9b18f95eb81bcb95b6affd6d",
    "globals": {
     "BrokenPipeError": "class:builtins.BrokenPipeError",
@@ -749,21 +502,22 @@
     "_shm_release": "func:_shm_release:420814f5da06f312",
     "any": "builtin:builtins.any",
     "audit_first_version": "func:audit_first_version:30e946dc741d21c9",
-    "aux_steps": "func:aux_steps:fa295a88874e61f0",
+    "aux_steps": "func:aux_steps:76de5c427d02e215",
     "batch_needs": "func:batch_needs:d0b0085860834586",
     "bin": "builtin:builtins.bin",
     "bool": "class:builtins.bool",
     "build_adam": "func:build_adam:bdd0444decd25bad",
-    "build_net": "func:build_net:c0091c4ba6cebe67",
-    "build_record": "func:build_record:ddb99b1efa26e83a",
+    "build_net": "func:build_net:080083aa5b8b96b9",
+    "build_record": "func:build_record:ab8fb25ddee1ee4b",
     "build_search_kl": "func:build_search_kl:eb048f1b97e68bd7",
     "build_side_models": "func:build_side_models:0eb9fd0c9a21aa53",
-    "check_entry": "func:check_entry:7056ca0bfcce6280",
+    "check_entry": "func:check_entry:605a699d225eb34b",
     "chosen_cand_rows": "func:chosen_cand_rows:fc02d94ab043fb48",
+    "confident_keep": "module:sts2rl.confident_keep",
     "contextlib": "module:contextlib",
     "dict": "class:builtins.dict",
     "enumerate": "class:builtins.enumerate",
-    "finish_optimizers": "func:finish_optimizers:2fcac425a5607919",
+    "finish_optimizers": "func:finish_optimizers:d10e46b7350d4697",
     "float": "class:builtins.float",
     "getattr": "builtin:builtins.getattr",
     "grad_decomp_report": "func:grad_decomp_report:9a79db0256e581e8",
@@ -776,9 +530,10 @@
     "json": "module:json",
     "len": "builtin:builtins.len",
     "list": "class:builtins.list",
-    "load_resume": "func:load_resume:4cab9179be7768a1",
+    "load_resume": "func:load_resume:23fe928d26080c29",
     "load_teacher": "func:load_teacher:82a5782bbd7b01c8",
     "macro_diag": "func:macro_diag:d8463ff86a5e50fd",
+    "make_stats_fns": "func:make_stats_fns:f612af318b9b9632",
     "max": "builtin:builtins.max",
     "min": "builtin:builtins.min",
     "minibatches": "func:minibatches:b3cacfa62f42c438",
@@ -788,19 +543,19 @@
     "os": "module:os",
     "params_finite": "func:params_finite:62a7c93ced691015",
     "parse_entry": "func:parse_entry:58d9a0232ad8378a",
-    "plan_ownership": "func:plan_ownership:466c309bcede9139",
+    "plan_ownership": "func:plan_ownership:00d014a0bc161201",
     "print": "builtin:builtins.print",
     "public_hl_loss": "func:public_hl_loss:91987d7bfad5db15",
     "publish": "func:publish:5c958aa25ae7b205",
     "range": "class:builtins.range",
     "restore_fh_opt": "func:restore_fh_opt:caf6b2e45d4d4724",
     "round": "builtin:builtins.round",
-    "save_checkpoint": "func:save_checkpoint:b6b944173e20c3b0",
+    "save_checkpoint": "func:save_checkpoint:6807eaf963ace4fb",
     "search_kl_loss": "func:kl_loss:a51ff5166ec001ae",
     "signal": "module:signal",
     "skip_step": "func:skip_step:5ee3ca2a5765d652",
     "snapshot_steps": "func:snapshot_steps:cc8d63b53c4c27ff",
-    "start_runtime": "func:start_runtime:a3bf7c0a91a50bac",
+    "start_runtime": "func:start_runtime:e8c7c56c70b8a465",
     "str": "class:builtins.str",
     "sum": "builtin:builtins.sum",
     "sys": "module:sys",
@@ -810,8 +565,69 @@
     "use_tf32": "func:use_tf32:fe282f281d14e6a4",
     "value_side_params": "func:value_side_params:7fba810516f74bdf",
     "verify_ownership": "func:verify_ownership:e53fa6b435a18403",
+    "vocab_target_size": "func:vocab_target_size:989b0643e5dad26c",
     "zip": "class:builtins.zip"
    }
   }
+ },
+ "sts2rl.train:save_checkpoint": {
+  "reason": "사일런트 전이 설정과 관측 형식, 버전별 카탈로그 및 새 학습 워밍업 저장",
+  "inventoried": true,
+  "fields": [
+   "code",
+   "ast",
+   "defaults",
+   "globals"
+  ],
+  "globals_diff": {
+   "format_for": [
+    null,
+    "func:format_for:21bf13e174f6a0af"
+   ],
+   "getattr": [
+    null,
+    "builtin:builtins.getattr"
+   ],
+   "hasattr": [
+    null,
+    "builtin:builtins.hasattr"
+   ],
+   "list": [
+    null,
+    "class:builtins.list"
+   ],
+   "os": [
+    null,
+    "module:os"
+   ],
+   "params_finite": [
+    null,
+    "func:params_finite:62a7c93ced691015"
+   ],
+   "print": [
+    null,
+    "builtin:builtins.print"
+   ],
+   "torch": [
+    null,
+    "module:torch"
+   ]
+  },
+  "record": {
+   "code": "6807eaf963ace4fb3917ff6525318ea9928f1fe3b3c27c78b43ad52146bba9ec",
+   "ast": "df2d836cd364c73fd2297adbea8ec629a870d470c5fc9011a8f5430eaf3b878c",
+   "defaults": "d7ba5300187caa5e4657b35a4d006ef240344cabccde535d64279e7e607fb3ee",
+   "globals": {
+    "format_for": "func:format_for:21bf13e174f6a0af",
+    "getattr": "builtin:builtins.getattr",
+    "hasattr": "builtin:builtins.hasattr",
+    "list": "class:builtins.list",
+    "os": "module:os",
+    "params_finite": "func:params_finite:62a7c93ced691015",
+    "print": "builtin:builtins.print",
+    "torch": "module:torch"
+   }
+  },
+  "at": "sts2rl.ckpt_io:save_checkpoint"
  }
 }
