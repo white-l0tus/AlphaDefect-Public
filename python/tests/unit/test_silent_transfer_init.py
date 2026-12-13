@@ -13,11 +13,8 @@ from sts2rl import train
 from sts2rl.catalog import Catalog, REPO
 from sts2rl.config import TrainConfig, deck_size_ref
 from sts2rl.curriculum import CombatCurriculum, CurriculumConfig, STARTING_DECK
-from sts2rl.optim_setup import VALUE_SIDE
 from sts2rl.transfer import exclusive_ids, init_weights
-from tests.support import synthetic_train as synth
-from tests.support.models import varied_frame
-from tests.support.tactical_calc import attach_tc
+from tests.support.transfer_init import check_ppo, check_v10400
 
 pytestmark = pytest.mark.unit
 TEMPLATE = REPO / "configs/v115_silent_v5_std_from_v10400.json"
@@ -116,77 +113,10 @@ def test_precedence_strict_and_new_heads(tmp_path, source):
 @pytest.mark.skipif(not REAL.exists(), reason="STS2_SILENT_CKPT에 실물 v10400_ema.pt 지정")
 def test_v10400(tmp_path):
     cfg = config("--init-weights-from", str(REAL))
-    source = torch.load(REAL, map_location="cpu", weights_only=True)
-    assert source["version"] == 10400 and source["obs_format"] == 27
-    net, _ = train.build_net(cfg, CPU)
-    plan = train.plan_ownership(net, cfg, 0)
-    groups = plan.param_groups(net)
-    adam, _ = train.build_adam(net, cfg, plan, CPU)
-    cat = Catalog(cfg.game_version)
-    rs = train.load_resume(net, adam, groups, cfg, tmp_path / "latest.pt", CPU, cat.vocab_size)
-    assert rs.blob is None and rs.version == rs.total_steps == rs.phi_steps == 0
-    assert not adam.state and rs.warmup_left == 150
-    opt, muon, *_ = train.finish_optimizers(net, adam, cfg, plan, groups, plan.group(net, "ca"), rs.blob)
-    assert not opt.state and muon.sf_k == 0 and all(g["k"] == 0 for g in opt.param_groups)
-    assert not train.build_opt_surv(net, plan).state
-    assert not train.restore_fh_opt(net, cfg, plan, rs.blob, CPU)[0].state
-    ema = train.build_side_models(cfg, net, rs.blob, rs.ema_loaded, CPU, 0).ema
-    ids = exclusive_ids(cat, "SILENT")
-    for k, v in net.state_dict().items():
-        ref = source["state"][k]
-        if k in ("sid_emb.weight", "fut_emb.weight"):
-            ref = ref.clone()
-            ref[ids] = 0
-        if k == "content_proj.weight":
-            aligned = torch.zeros_like(v)
-            aligned[:, [net.content_names.index(n) for n in source["content_names"]]] = ref
-            ref = aligned
-        assert torch.equal(v, ref), k
-        if k != "hl_beta":
-            assert torch.equal(ema[k], v) and ema[k].data_ptr() != v.data_ptr()
+    check_v10400(cfg, tmp_path)
 
 
 @pytest.mark.parametrize("real", [False, pytest.param(True, marks=[pytest.mark.slow, pytest.mark.skipif(not REAL.exists(), reason="실물 검사점 없음")])])
 def test_ppo_warmup_and_resume(tmp_path, monkeypatch, real):
     cfg = config() if real else small()
-    cfg.run_dir = str(tmp_path)
-    cfg.init_weights_from = str(tmp_path / "source.pt")
-    cfg.actors = 0
-    cfg.learner_device = cfg.actor_device = "cpu"
-    cfg.learner_threads = cfg.epochs = cfg.grad_accum = 1
-    cfg.learner_compile = cfg.async_prep_proc = cfg.actor_infer_server = False
-    cfg.batch_steps = cfg.minibatch = 16
-    cfg.total_steps = 3 * cfg.batch_steps
-    net, _ = train.build_net(cfg, CPU)
-    if real:
-        Path(cfg.init_weights_from).symlink_to(REAL.resolve())
-    else:
-        torch.save({"ema": net.state_dict(), "version": 10400, "opt": {"invalid": True}}, cfg.init_weights_from)
-    init_weights(net, cfg)
-    initial = net.state_dict()
-    monkeypatch.setattr(synth, "varied_frame", lambda n, seed: attach_tc([varied_frame(n, seed)], seed)[0])
-    monkeypatch.setattr(train, "collect_and_prep", synth.replay_batch)
-    latest = tmp_path / "latest.pt"
-    with synth.training_session(monkeypatch):
-        train.main(cfg=cfg, device=CPU)
-        warm = torch.load(latest, map_location="cpu", weights_only=False)
-        assert warm["transfer_warmup_left"] == 147
-        assert warm["version"] == 3 and warm["obs_format"] == 27 and warm["catalog_version"] == "v0.115.0"
-        assert any(not torch.equal(v, initial[k]) for k, v in warm["state"].items() if k.startswith("value_"))
-        for k, v in warm["state"].items():
-            if k.split(".")[0] not in VALUE_SIDE and k != "hl_beta":
-                assert torch.equal(v, initial[k]), k
-        Path(cfg.init_weights_from).unlink()
-        warm["version"] = cfg.value_warmup_until
-        torch.save(warm, latest)
-        cfg.total_steps *= 2
-        train.main(cfg=cfg, device=CPU)
-    full = torch.load(latest, map_location="cpu", weights_only=False)
-    assert full["transfer_warmup_left"] == 144
-    assert full["version"] == 53 and full["total_steps"] == cfg.total_steps
-    for prefix in ("encoder.", "uc_"):
-        assert any(not torch.equal(v, warm["state"][k]) for k, v in full["state"].items() if k.startswith(prefix))
-    latest.unlink()
-    logs = [json.loads(line) for line in (tmp_path / "log.jsonl").read_text().splitlines()]
-    assert len(logs) == 6 and all(row["nan_skipped"] == 0 for row in logs)
-    assert [row.get("value_only", False) for row in logs] == [True] * 3 + [False] * 3
+    check_ppo(cfg, tmp_path, monkeypatch, REAL if real else None)
