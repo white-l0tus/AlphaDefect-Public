@@ -45,7 +45,7 @@ public sealed partial class Observation
             float d = h.Dmg;
             if (h.Blockable) { float b = Math.Min(block, d); block -= b; d -= b; }
             if (d <= 0) continue;
-            try { d = (float)MegaCrit.Sts2.Core.Hooks.Hook.ModifyHpLost(RunSession.State, f.CombatState, f, (decimal)d, h.Props, h.Dealer, h.Card, MegaCrit.Sts2.Core.Hooks.HpLossHookPhase.All, out _); } catch { }
+            try { d = (float)BuildCompat.ModifyHpLost(RunSession.State, f.CombatState, f, (decimal)d, h.Props, h.Dealer, h.Card); } catch { }
             loss += MathF.Floor(d);
         }
         return Math.Min(loss, ShellLeft(f));
@@ -85,7 +85,7 @@ public sealed partial class Observation
         {
             float unb = Math.Max(0, perHit - block); block = Math.Max(0, block - perHit);
             if (unb <= 0) continue;
-            try { unb = (float)MegaCrit.Sts2.Core.Hooks.Hook.ModifyHpLost(RunSession.State, f.CombatState, f, (decimal)unb, MegaCrit.Sts2.Core.ValueProps.ValueProp.Move, me, card, MegaCrit.Sts2.Core.Hooks.HpLossHookPhase.All, out _); } catch { }
+            try { unb = (float)BuildCompat.ModifyHpLost(RunSession.State, f.CombatState, f, (decimal)unb, MegaCrit.Sts2.Core.ValueProps.ValueProp.Move, me, card); } catch { }
             loss += V20 || F113 ? MathF.Floor(unb) : unb;      // 格式 20：每段掉血截掉小数（Creature.LoseHpInternal 的 (int)）；F113 第六轮：格式 19 也截
         }
         return Math.Min(loss, ShellLeft(f));

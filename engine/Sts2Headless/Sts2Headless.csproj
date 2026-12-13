@@ -13,6 +13,13 @@
     <Sts2GameDir Condition="'$(Sts2GameDir)' == ''">$(HOME)/.local/share/sls2/game/$(Sts2GameVersion)</Sts2GameDir>
   </PropertyGroup>
 
+  <PropertyGroup Condition="'$(Sts2GameVersion)' == 'v0.115.0'">
+    <OutputPath>bin/$(Configuration)/$(Sts2GameVersion)/</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <!-- 默认版本的生成文件在 obj/ 下、不在本版本的中间目录里，要一起排除 -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);obj/**;bin/**</DefaultItemExcludes>
+  </PropertyGroup>
+
   <ItemGroup>
     <!-- 只在编译时引用，运行时由 GameAssemblies 从 Sts2GameDir 加载，不复制到输出目录 -->
     <Reference Include="sts2"><HintPath>$(Sts2GameDir)/sts2.dll</HintPath><Private>false</Private></Reference>

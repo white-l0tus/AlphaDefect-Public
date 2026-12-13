@@ -11,4 +11,11 @@
     <Sts2GameVersion Condition="'$(Sts2GameVersion)' == ''">v0.111.0</Sts2GameVersion>
     <Sts2GameDir Condition="'$(Sts2GameDir)' == '' and '$(HOME)' != ''">$(HOME)/.local/share/sls2/game/$(Sts2GameVersion)</Sts2GameDir>
   </PropertyGroup>
+  <!--
+    v0.115.0 的 Sts2Headless 另用一套输出与中间目录（bin/<配置>/v0.115.0、obj/v0.115.0，见 Sts2Headless.csproj），
+    不会覆盖默认版本的 bin/<配置>/net9.0 与 obj/。中间目录必须在这里（SDK 读它之前）设。
+  -->
+  <PropertyGroup Condition="'$(Sts2GameVersion)' == 'v0.115.0' and '$(MSBuildProjectName)' == 'Sts2Headless'">
+    <BaseIntermediateOutputPath>obj/v0.115.0/</BaseIntermediateOutputPath>
+  </PropertyGroup>
 </Project>

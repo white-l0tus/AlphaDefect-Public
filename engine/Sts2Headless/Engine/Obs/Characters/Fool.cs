@@ -51,7 +51,7 @@ public sealed partial class Observation
             _f[7] = PlayedWah(me) ? 1 : 0;
             _f[8] = PlayedCho(me) ? 1 : 0;
             _f[9] = PlayedKi(me) ? 1 : 0;
-            _f[10] = MegaCrit.Sts2.Core.Commands.MelodyCmd.MelodiesThisTurn(me);
+            _f[10] = MelodyKinds(me);
             _f[11] = MelodyCardsPlayedThisTurn(me);
             Emit(null, TokenKind.CombatStat, 0, Zone.Ally, playerTok, 0);
         }
@@ -104,7 +104,7 @@ public sealed partial class Observation
             var cs = me.Creature.CombatState!;
             var props = MegaCrit.Sts2.Core.ValueProps.ValueProp.Unblockable | MegaCrit.Sts2.Core.ValueProps.ValueProp.Unpowered | MegaCrit.Sts2.Core.ValueProps.ValueProp.Move;
             decimal d = card.DynamicVars.HpLoss.BaseValue;
-            d = MegaCrit.Sts2.Core.Hooks.Hook.ModifyHpLost(cs.RunState, cs, me.Creature, d, props, me.Creature, card, MegaCrit.Sts2.Core.Hooks.HpLossHookPhase.All, out _);
+            d = BuildCompat.ModifyHpLost(cs.RunState, cs, me.Creature, d, props, me.Creature, card);
             return MathF.Floor((float)d);
         }
         catch { return 0; }
@@ -133,6 +133,10 @@ public sealed partial class Observation
             return c switch
             {
                 MegaCrit.Sts2.Core.Models.Cards.ChoLimbs => 2,
+#if STS2_V0115
+                // v0.115.0 和声护盾：1 + 旋律种类数次独立的格挡
+                MegaCrit.Sts2.Core.Models.Cards.HarmonicShield when c.Owner is { } hp => 1 + MelodyKinds(hp),
+#endif
                 MegaCrit.Sts2.Core.Models.Cards.ChoFirm => c.Owner is { } p && MegaCrit.Sts2.Core.Commands.ArrowCmd.PlayerHasAnyArrows(p) ? 2 : 1,
                 // 亡者之门（亡灵契约师）：本回合你施加过灾厄时多 Repeat（2）次（DeathsDoor.OnPlay，WasDoomAppliedThisTurn：本回合、施加者为你的 PowerReceivedEntry）
                 MegaCrit.Sts2.Core.Models.Cards.DeathsDoor when c.Owner?.Creature is { } oc && oc.CombatState is { } ocs
@@ -307,6 +311,12 @@ public sealed partial class Observation
                         }
                         Preview(card, null);
                     }
+#if STS2_V0115
+                    // v0.115.0 暴力和弦只打一个随机的可攻击敌人：有两个以上时按期望摊进 6，不算击杀、不进回合末掉血
+                    if (r == 0 && chord > 0 && hittable.Count > 1)
+                        foreach (var f in hittable) { if (extra.ContainsKey(f)) extra[f] += HitDmg(cs, f, me.Creature, chord, unpowered, null) / hittable.Count; }
+                    else
+#endif
                     if (r == 0 && chord > 0)
                         foreach (var f in hittable) Add(f, new Hit(HitDmg(cs, f, me.Creature, chord, unpowered, null), true, unpowered, me.Creature, null), false);
                 }

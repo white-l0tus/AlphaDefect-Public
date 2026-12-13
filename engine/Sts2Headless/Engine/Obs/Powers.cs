@@ -82,6 +82,9 @@ public sealed partial class Observation
 
     static bool PowerUsed(PowerModel pw)
     {
+#if STS2_V0115
+        if (pw is MegaCrit.Sts2.Core.Models.Powers.LullabyPower) return LullabyPaid(pw);
+#endif
         var t = pw.GetType();
         if (!PowerFlags.TryGetValue(t, out var ps))
             PowerFlags[t] = ps = t.GetProperties(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic)

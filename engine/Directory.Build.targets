@@ -1,4 +1,8 @@
 <Project>
+  <!-- 游戏 API 与观测口径的版本分支：#if STS2_V0115（链接同一份观测源码的 Sts2Bridge、Sts2LiveFrame 也要定义） -->
+  <PropertyGroup Condition="'$(Sts2GameVersion)' == 'v0.115.0'">
+    <DefineConstants>$(DefineConstants);STS2_V0115</DefineConstants>
+  </PropertyGroup>
   <!--
     实机桥接模组（Sts2Bridge）与无头引擎共用观测编码：Observation 是分部类，拆在 Sts2Headless/Engine/Obs/ 下（见 引擎模块与游戏更新适配.md）。
     Sts2Headless 自己按默认通配已经包含这些文件；桥接模组只在 csproj 里列了 Observation.cs 等少数文件，这里替它补上，免得每拆、每加一个文件都去改桥接的 csproj。

@@ -205,15 +205,76 @@ public sealed partial class Observation
     {
         static bool Ask(MegaCrit.Sts2.Core.Entities.Players.Player p, int k) => k switch
         {
+#if STS2_V0115
+            // v0.115.0：“本回合打出过”改成“最后一次失去全部旋律（安可步调）之后打出过”
+            0 => MegaCrit.Sts2.Core.Commands.MelodyCmd.HasWahMelody(p),
+            1 => MegaCrit.Sts2.Core.Commands.MelodyCmd.HasChoMelody(p),
+            _ => MegaCrit.Sts2.Core.Commands.MelodyCmd.HasKiMelody(p),
+#else
             0 => MegaCrit.Sts2.Core.Commands.MelodyCmd.PlayedWahThisTurn(p),
             1 => MegaCrit.Sts2.Core.Commands.MelodyCmd.PlayedChoThisTurn(p),
             _ => MegaCrit.Sts2.Core.Commands.MelodyCmd.PlayedKiThisTurn(p),
+#endif
         };
         var m = Memo;
         if (m == null) return Ask(p, k);
         if (!ReferenceEquals(m.MelodyOf, p)) { m.MelodyOf = p; m.Melody[0] = m.Melody[1] = m.Melody[2] = null; }
         return m.Melody[k] ??= Ask(p, k);
     }
+
+    /// <summary>现在持有的旋律种类数（0–3）。</summary>
+    static int MelodyKinds(MegaCrit.Sts2.Core.Entities.Players.Player p)
+    {
+#if STS2_V0115
+        return MegaCrit.Sts2.Core.Commands.MelodyCmd.MelodyCount(p);
+#else
+        return MegaCrit.Sts2.Core.Commands.MelodyCmd.MelodiesThisTurn(p);
+#endif
+    }
+
+    /// <summary>编译冲击、安可步调按 CalculatedCards 抽牌时算几次打出。v0.115.0 的安可步调抽完就失去全部旋律，重放的那几次抽 0。</summary>
+    static int CalculatedDrawPlays(CardModel c, int plays)
+    {
+#if STS2_V0115
+        if (c is MegaCrit.Sts2.Core.Models.Cards.SteadyCadence) return Math.Min(plays, 1);
+#endif
+        return plays;
+    }
+
+#if STS2_V0115
+    // v0.115.0：摇篮曲、指挥棒从“每回合一次”改成“每凑齐一次三种旋律一次”，按这一次凑齐之前失去过几次旋律记账
+    static readonly System.Reflection.FieldInfo? BatonCompletions = GameCompat.Field(typeof(MegaCrit.Sts2.Core.Models.Relics.ConductorsBaton),
+        "_triggeredCompletions", "指挥棒：本回合已经为第几次凑齐触发过");
+    static readonly System.Reflection.FieldInfo? LullabyCompletions = GameCompat.Field(
+        typeof(MegaCrit.Sts2.Core.Models.Powers.LullabyPower).GetNestedType("Data", System.Reflection.BindingFlags.NonPublic)!,
+        "paidCompletions", "摇篮曲：本回合已经为第几次凑齐给过格挡");
+
+    /// <summary>本回合失去过几次全部旋律（MelodyCmd 私有的 Resets，同一口径数战斗历史）。</summary>
+    static int MelodyResets(MegaCrit.Sts2.Core.Entities.Players.Player p)
+    {
+        var cs = p.Creature.CombatState!;
+        return MegaCrit.Sts2.Core.Combat.CombatManager.Instance.History.Entries
+            .Count(e => e is MegaCrit.Sts2.Core.Combat.History.Entries.MelodiesLostEntry && e.Actor == p.Creature && e.HappenedThisTurn(cs));
+    }
+
+    /// <summary>指挥棒是否已经为现在这一轮旋律触发过。读不到为假。</summary>
+    static bool BatonPaid(RelicModel baton)
+    {
+        try { return BatonCompletions?.GetValue(baton) is HashSet<int> paid && paid.Contains(MelodyResets(baton.Owner)); }
+        catch { return false; }
+    }
+
+    /// <summary>摇篮曲是否已经为现在这一轮旋律给过格挡。读不到为假。</summary>
+    static bool LullabyPaid(PowerModel lullaby)
+    {
+        try
+        {
+            var data = InternalDataField?.GetValue(lullaby);
+            return data != null && LullabyCompletions?.GetValue(data) is HashSet<int> paid && paid.Contains(MelodyResets(lullaby.Owner.Player!));
+        }
+        catch { return false; }
+    }
+#endif
 
     // CardModel 的私有属性 HasSingleTurnRetain / HasSingleTurnSly（本回合临时的保留、奇巧）：ShouldRetainThisTurn = Keywords 含保留 || HasSingleTurnRetain，
     // IsSlyThisTurn 同理。直接读它们，省掉 ShouldRetainThisTurn / IsSlyThisTurn 里各一遍关键字钩子。找不到时（游戏改名）为 null，调用处照原来的写法。

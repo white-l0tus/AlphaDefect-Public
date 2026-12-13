@@ -178,9 +178,15 @@ public sealed partial class Observation
             int kvN = Math.Clamp(me.Creature.GetPowerAmount<KiVersePower>(), 0, 3);
             int otp = Math.Clamp(me.Creature.GetPowerAmount<OneTwoPunchPower>(), 0, 3);
             bool aimOn = me.Creature.HasPower<AimPower>() || me.Creature.HasPower<QuietusPower>();
+#if STS2_V0115
+            aimOn |= f.HasPower<DislikeYouPower>();      // v0.115.0：只有第一张射击牌吃到（见 PdNoAim）
+#endif
             int voidLeft = VoidLeft(me);
             voidOn = voidLeft > 0;
             int chord = !PlayedWah(me) ? me.Creature.GetPowerAmount<ViolentChordPower>() : 0;
+#if STS2_V0115
+            if (hittable.Count > 1) chord = 0;      // v0.115.0 暴力和弦随机打一个敌人：打到谁不确定，不算
+#endif
             int explo = me.Creature.GetPowerAmount<ExplosiveArrowsPower>();
             var unp = MegaCrit.Sts2.Core.ValueProps.ValueProp.Unpowered;
             if (fHit && chord > 0) chordDmg = HitDmg(cs, f, me.Creature, chord, unp, null);

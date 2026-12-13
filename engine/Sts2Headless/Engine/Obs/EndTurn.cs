@@ -455,6 +455,9 @@ public sealed partial class Observation
             {
                 kvN = Math.Clamp(me.Creature.GetPowerAmount<MegaCrit.Sts2.Core.Models.Powers.KiVersePower>(), 0, 3);
                 aimOn = me.Creature.HasPower<MegaCrit.Sts2.Core.Models.Powers.AimPower>() || me.Creature.HasPower<MegaCrit.Sts2.Core.Models.Powers.QuietusPower>();
+#if STS2_V0115
+                aimOn |= foes.Any(x => x.HasPower<MegaCrit.Sts2.Core.Models.Powers.DislikeYouPower>());      // v0.115.0：只有第一张射击牌吃到
+#endif
                 foreach (var card in playable)
                 {
                     try

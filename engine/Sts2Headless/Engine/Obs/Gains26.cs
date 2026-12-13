@@ -46,8 +46,15 @@ public sealed partial class Observation
         try
         {
             var me = c.Owner.Creature;
+#if STS2_V0115
+            // v0.115.0 “我不喜欢你”只加在第一个以它为单一目标的箭攻击上（DislikeYouPower.BeforeAttack / AfterAttack），同瞄准处理
+            var dislike = t != null && IsShoot(c) && c.TargetType == TargetType.AnyEnemy ? t.GetPower<DislikeYouPower>() : null;
+            if (pd <= 0 || !(me.HasPower<AimPower>() || me.HasPower<QuietusPower>() || dislike != null)) return pd;
+            float all = DmgRecalc(c, t, _ => false), ex = DmgRecalc(c, t, l => IsAimLike(l) || ReferenceEquals(l, dislike));
+#else
             if (pd <= 0 || !(me.HasPower<AimPower>() || me.HasPower<QuietusPower>())) return pd;
             float all = DmgRecalc(c, t, _ => false), ex = DmgRecalc(c, t, IsAimLike);
+#endif
             if (all < 0 || ex < 0) return pd;
             return Math.Max(0, pd - (all - ex));
         }
@@ -130,9 +137,14 @@ public sealed partial class Observation
     {
         try
         {
+#if STS2_V0115
+            // v0.115.0（MelodyCmd.IsFirstPlayOfMelody）：现在没有持有的旋律，失去旋律之后再打算新的
+            return MelodyTags.Count(t => c.Tags.Contains(t) && !MegaCrit.Sts2.Core.Commands.MelodyCmd.HasMelody(me, t));
+#else
             var cs = me.Creature.CombatState!;
             var started = CombatManager.Instance.History.CardPlaysStarted.Where(e => e.Actor == me.Creature && e.HappenedThisTurn(cs)).ToList();
             return MelodyTags.Count(t => c.Tags.Contains(t) && !started.Any(e => e.CardPlay.Card.Tags.Contains(t)));
+#endif
         }
         catch { return 0; }
     }
@@ -350,14 +362,18 @@ public sealed partial class Observation
                                              .Any(e => e.HappenedThisTurn(me.Creature.CombatState!)):
                     en += Var("Energy"); break;
                 case CompileDriver or SteadyCadence:
-                    if (c.DynamicVars.TryGetValue("CalculatedCards", out var cc) && cc is CalculatedVar cv) cards += (float)cv.Calculate(tgt) * plays;
+                    if (c.DynamicVars.TryGetValue("CalculatedCards", out var cc) && cc is CalculatedVar cv) cards += (float)cv.Calculate(tgt) * CalculatedDrawPlays(c, plays);
                     break;
                 case DaggerThrow or EscapePlan: cards += plays; break;
                 case KiHop when arrowed: cards += Var("Cards") * plays; break;
                 case Wrest when mine: cards += Var("Cards"); break;
                 case KiChant when pcs.DrawPile.Cards.Count + pcs.DiscardPile.Cards.Count > 0: cards += 1; break;
                 case BlotOutTheSky: cards += 1; break;      // v0.114.0：怒放改成把手里一张牌变成那一箭（Transform），进手不变
+#if STS2_V0115
+                case Optimism: cards += pcs.Hand.Cards.Count(x => x is Sadness) * Var("Cards"); break;      // v0.115.0：每张悲伤抽 Cards 张
+#else
                 case Optimism: cards += pcs.Hand.Cards.Count(x => x is Sadness); break;      // v0.114.0 新牌：消耗手里的悲伤，抽同样张数
+#endif
                 case BrightenUp: cards += Var("Sadness") + Var("Joy"); break;
                 // 往手里塞悲伤（AddGeneratedCardsToCombat 到手牌）：说笑、哀伤打击 Cards 张，刻薄、翻找 1 张（翻找另抽 Cards 张，在 DrawCards 里）；
                 // 悲痛一击最后一次打出后整张变成悲伤回手（GetResultLocationForCardPlay 改成手牌）；凝神从抽牌堆选一张射击牌进手
@@ -370,7 +386,11 @@ public sealed partial class Observation
             // 拔箭与射箭
             var (rh, rd, shots) = c.Type == CardType.Attack || c is Recall or Uproot or Wrest ? ArrowsOut(c, tgt, me, tgtDead) : (0, 0, 0);
             if (c is EpicRetrieval) en += Var("Energy") * (rh + rd);      // 目标被打死时拔出的箭，来源也是这张牌（ImpaledPower.AfterDeath）
+#if STS2_V0115
+            if (rh + rd > 0 && me.Creature.GetPower<YahPower>() is { } yah) en += yah.Amount * (rh + rd);      // v0.115.0：每拔出一支都给
+#else
             if (rh + rd > 0 && me.Creature.GetPower<YahPower>() is { } yah && !InternalFlag(yah, "triggeredThisTurn")) en += yah.Amount;
+#endif
             int after = pcs.AvailableArrowCount - shots + rh + rd;
             if (shots > 0) cards += pcs.DiscardPile.Cards.Count(x => x is WhistlingArrows);
             if (c is TrickShot) cards += Var("Cards") * shots;      // v0.114.0：花样射击射出箭时抽 Cards 张（不再回手）；箭矢戳击改成给瞄准，不再拿射击牌

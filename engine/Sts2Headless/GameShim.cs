@@ -28,6 +28,10 @@ public static class GameShim
         // 存档：训练不写盘
         NoOp(typeof(SaveManager), "SaveRun", "SaveSettings", "SaveProfile", "SaveRunHistory", "SaveProgressFile", "SavePrefsFile");
         NoOp(typeof(RunManager), "WriteReplay");   // 战斗回放写盘
+#if STS2_V0115
+        // v0.115.0：ModManager.Initialize 开头用 Godot 的 ProjectSettings 记下日志路径（给模组读日志用），无头下没有原生接口
+        NoOp(typeof(MegaCrit.Sts2.Core.Modding.ModHelper), "RecordLogPath");
+#endif
         // 纯表现层命令（对白、思考气泡、特效、音效）：整类置空，返回默认值
         foreach (Type t in new[] { typeof(TalkCmd), typeof(ThinkCmd), typeof(VfxCmd), typeof(SfxCmd) }) SkipAll(t);
         // 本地化：原实现用 Godot 的 FileAccess/DirAccess 读 res://localization，改为读提取到磁盘的文件

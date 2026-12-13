@@ -348,7 +348,7 @@ public sealed partial class Observation
             switch (card)
             {
                 case CompileDriver or SteadyCadence:
-                    if (card.DynamicVars.TryGetValue("CalculatedCards", out var cc) && cc is MegaCrit.Sts2.Core.Localization.DynamicVars.CalculatedVar ccv) n += (float)ccv.Calculate(tgt) * plays;
+                    if (card.DynamicVars.TryGetValue("CalculatedCards", out var cc) && cc is MegaCrit.Sts2.Core.Localization.DynamicVars.CalculatedVar ccv) n += (float)ccv.Calculate(tgt) * CalculatedDrawPlays(card, plays);
                     break;
                 case DaggerThrow or EscapePlan: n += plays; break;
                 case CalculatedGamble: n += discarded; break;

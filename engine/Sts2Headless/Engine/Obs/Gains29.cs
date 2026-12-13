@@ -113,14 +113,18 @@ public sealed partial class Observation
                                              .Any(e => e.HappenedThisTurn(cs)):
                     en += Var("Energy"); break;
                 case CompileDriver or SteadyCadence:
-                    if (c.DynamicVars.TryGetValue("CalculatedCards", out var cc) && cc is MegaCrit.Sts2.Core.Localization.DynamicVars.CalculatedVar cv) draw += (float)cv.Calculate(tgt) * plays;
+                    if (c.DynamicVars.TryGetValue("CalculatedCards", out var cc) && cc is MegaCrit.Sts2.Core.Localization.DynamicVars.CalculatedVar cv) draw += (float)cv.Calculate(tgt) * CalculatedDrawPlays(c, plays);
                     break;
                 case DaggerThrow or EscapePlan: draw += plays; break;
                 case KiHop when arrowed: draw += Var("Cards") * plays; break;
                 case Wrest when mine: draw += Var("Cards"); break;
                 case KiChant when D + R > 0: gen += 1; break;
                 case BlotOutTheSky: gen += 1; break;      // v0.114.0：怒放改成 Transform，进手不变
+#if STS2_V0115
+                case Optimism: draw += pcs.Hand.Cards.Count(x => x is Sadness) * Var("Cards"); break;      // v0.115.0：每张悲伤抽 Cards 张
+#else
                 case Optimism: draw += pcs.Hand.Cards.Count(x => x is Sadness); break;      // v0.114.0 新牌
+#endif
                 case BrightenUp: gen += Var("Sadness") + Var("Joy"); break;
                 case Jest or SorrowfulStrike: gen += Var("Cards") * plays; break;
                 case Vitriol: gen += Var("Cards") * plays; break;      // v0.114.0：刻薄塞 Cards 张悲伤
@@ -199,7 +203,11 @@ public sealed partial class Observation
             // 拔箭与射箭（照 CardGains）
             var (rh, rd, shots) = c.Type == CardType.Attack || c is Recall or Uproot or Wrest ? ArrowsOut(c, tgt, me, tgtDead) : (0, 0, 0);
             if (c is EpicRetrieval) en += Var("Energy") * (rh + rd);
+#if STS2_V0115
+            if (rh + rd > 0 && me.Creature.GetPower<YahPower>() is { } yah) en += yah.Amount * (rh + rd);      // v0.115.0：每拔出一支都给
+#else
             if (rh + rd > 0 && me.Creature.GetPower<YahPower>() is { } yah && !InternalFlag(yah, "triggeredThisTurn")) en += yah.Amount;
+#endif
             int after = pcs.AvailableArrowCount - shots + rh + rd;
             if (shots > 0) gen += discards.Count(x => x is WhistlingArrows);
             if (c is TrickShot) draw += Var("Cards") * shots;      // v0.114.0：射出箭时抽 Cards 张；箭矢戳击不再拿射击牌
