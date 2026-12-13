@@ -67,7 +67,10 @@ from .prep_worker import (  # noqa: F401
     TRAJ_FLAG_KEYS, TRAJ_STEP_KEYS, PrepProcessPipeline, TrajSummaries, _encode_trajs, _prep_proc_main, pack_batch, slim_summary, slim_traj,
     unpack_batch,
 )
-from .ppo_step import chosen_cand_rows, future_label_stats, hl_consts, hl_target, risk_loss, room_predictions, update_future_scale  # noqa: F401
+from .ppo_step import (  # noqa: F401
+    TeacherLogitCache, anchor_loss, chosen_cand_rows, future_label_stats, hl_consts, hl_target,
+    risk_loss, room_predictions, update_future_scale,
+)
 from .train_stats import _HEAD_PREFIX, _health_groups, grad_decomp_report, grad_decomp_step, macro_diag  # noqa: F401
 from .train_stats import build_record
 from .aux_phases import PHI_BINS, phi_holdout, phi_update, ppg_aux_phase, surv_update  # noqa: F401
@@ -722,7 +725,14 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                     bad = torch.zeros((), device=device)
                 return bad
 
-            for _ in range(cfg.epochs):
+            anchor_cols = {}
+            cache = None
+            if teacher_on and cfg.anchor_ckpts and not all(teacher.covered):
+                anchor_cols["_anchor_mask"] = teacher.anchor_mask(data, per_step["ppo_slot"], cfg.combat_anchor_rows)
+            if teacher_on and cfg.epochs > 1 and cfg.anchor_cache_epochs:
+                cache = TeacherLogitCache(data.cand_off, use, device)
+                anchor_cols["_anchor_offset"] = cache.offsets
+            for epoch in range(cfg.epochs):
                 ep = torch.zeros(2, device=device)      # 本遍 KL 之和、小批数
                 k_mb = 0
                 if distributed:
@@ -731,7 +741,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                     ddp.dist.barrier()
                 else:
                     perm = np.random.permutation(use)
-                for idx, b in minibatches(data, perm, mb_size, device, timing, per_step, packed=net.fast,
+                for idx, b in minibatches(data, perm, mb_size, device, timing, per_step | anchor_cols, packed=net.fast,
                                 workers=cfg.collate_workers, cand_attn=cfg.model.cand_attn, unified_cand=cfg.model.unified_cand, shard_rank=rank if distributed else None, world_size=world_size,
                                 host_cols=host_cols, gain_any=gain_any, **mb_needs):
                     # 梯度累积（决策记录 225）：一组 acc_n 个小批的损失按组内小批数平均后累积，组末走一步；acc_n 为 1 时与原来逐小批更新相同
@@ -764,6 +774,9 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                         bad = finish_minibatch(k_mb)
                         mb_kl_buf.append(torch.where(bad > 0, torch.full((), -1.0, device=device), torch.zeros((), device=device)))
                         continue
+                    anchor_mask = b.pop("_anchor_mask", None)
+                    anchor_count = b.pop("_anchor_n", None)
+                    anchor_offset = b.pop("_anchor_offset", None)
                     a, olp, A, R, W = b["ppo_a"], b["ppo_olp"], b["ppo_adv"], b["ppo_ret"], b["ppo_w"]
                     klp, keep = b["ppo_klp"], b["ppo_klw"]
                     t0 = time.perf_counter()
@@ -867,13 +880,16 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                             co_acc += torch.stack([l_ch.detach(), l_cp.detach(), torch.ones((), device=device), pm_.sum().detach()])
                     if teacher_on:     # 战斗锚定（决策记录 267）：战斗步上 KL(老师 ‖ 当前)，按战斗步平均
                         with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=cfg.learner_bf16 and device.type == "cuda"):
-                            t_lg = teacher(b)[0]
-                        t_lp = torch.log_softmax(t_lg.float(), -1); s_lp = torch.log_softmax(logits, -1)
-                        cm = (torch.ones_like(b["macro"]) if cfg.combat_anchor_rows == "all" else b["macro"] if cfg.combat_anchor_rows == "macro" else ~b["macro"]).float()
-                        anchor_n = counts.anchor(cfg.combat_anchor_rows) if distributed else cm.sum()
-                        ncm = anchor_n.clamp_min(1) * inv     # 拴哪一类步（决策记录 270；all 为全部，决策记录 274）
-                        kl_row = torch.where(t_lp > -1e30, t_lp.exp() * (t_lp - s_lp), torch.zeros_like(t_lp)).nan_to_num(0.0).sum(-1)
-                        l_anc = (kl_row * cm).sum() / ncm
+                            t_lg = (teacher(b)[0] if cache is None else
+                                    cache.logits(teacher, b, anchor_offset, epoch, logits))
+                        if anchor_mask is None:
+                            scope = cfg.combat_anchor_rows
+                            anchor_mask = (torch.ones_like(b["macro"]) if scope == "all" else
+                                           b["macro"] if scope == "macro" else ~b["macro"])
+                            anchor_n = counts.anchor(scope) if distributed else None
+                        else:
+                            anchor_n = anchor_count[0] if distributed else None
+                        l_anc, agree, anchor_n = anchor_loss(logits, t_lg, anchor_mask, inv, anchor_n)
                         loss = loss + anc_coef * l_anc
                     skl_on = False
                     if skl is not None:     # 搜索 KL（试点）：另一批搜索过的局面上 KL(搜索改进后的分布 ‖ 当前策略)；这个小批没有现成的标签批就不加
@@ -957,7 +973,6 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                                 am if cfg.model.combat_aux else None,
                                 na if cfg.model.combat_aux else None)
                         if teacher_on:
-                            agree = ((t_lg.argmax(-1) == logits.argmax(-1)).float() * cm).sum() / ncm
                             acc3 += torch.where(bad > 0, 0.0, torch.stack([l_anc.detach(), agree, (anchor_n > 0).float() * sample_count]))
                         if skl_on:
                             acc_skl += torch.where(bad > 0, 0.0, torch.stack([l_skl.detach(), agree_s, torch.ones((), device=device),
@@ -972,6 +987,11 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                 epoch_kl, epoch_nb = ep.tolist()
                 if epoch_kl / max(epoch_nb, 1) > 1.5 * cfg.target_kl:
                     break
+                if epoch == 0 and cache is not None and distributed:
+                    # 다음 셔플에서 행 소유 랭크가 바뀐다. 각 후보는 한 랭크만 기록했다.
+                    ddp.dist.all_reduce(cache.values)
+            cache = None
+            anchor_cols.clear()
             mb_kls = torch.stack(mb_kl_buf) if mb_kl_buf else None
             if distributed:
                 for metric in (acc, acc2, acc3, fh_acc, rcy_acc):

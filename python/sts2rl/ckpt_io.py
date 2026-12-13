@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+import numpy as np
 import torch
 from sts2env.protocol import TokenKind, Zone, format_for
 
@@ -157,9 +158,19 @@ class SlotTeachers(torch.nn.Module):
 
     def __init__(self, teachers, indices, compile_each: bool = False):
         super().__init__()
+        # -1 슬롯은 첫 번째 교사의 출력을 자리표시자로 두고 손실에서 제외한다.
+        self.covered = tuple(i >= 0 for i in indices)
         self.teachers = torch.nn.ModuleList(teachers)
         self.register_buffer("indices", torch.tensor(indices, dtype=torch.long), persistent=False)
         self._fwds = [torch.compile(t.forward, dynamic=True) if compile_each else t.forward for t in self.teachers]
+
+    def anchor_mask(self, data, slots, scope):
+        """전역 행 순서에서 한 번 계산하고 분산 분할 전 분모와 분할 후 손실에 함께 쓴다."""
+        mask = np.asarray(self.covered)[slots]
+        if scope != "all":
+            macro = _features.macro_rows(_features._pad_header(data.header), data.modes())
+            mask &= macro if scope == "macro" else ~macro
+        return mask
 
     @torch.no_grad()
     def forward(self, batch):
@@ -173,11 +184,11 @@ class SlotTeachers(torch.nn.Module):
 
 
 def build_slot_teachers(cfg, fast, device):
-    paths = [Path(p).expanduser().resolve() for p in cfg.teacher_paths()]
+    paths = [Path(p).expanduser().resolve() if p else None for p in cfg.teacher_paths()]
     indices = {}
     teachers = []
     for path in paths:
-        if path in indices:
+        if path is None or path in indices:
             continue
         blob = torch.load(path, map_location="cpu", weights_only=True)
         teacher = build_teacher(blob, cfg.model, device)
@@ -187,7 +198,7 @@ def build_slot_teachers(cfg, fast, device):
         teachers.append(teacher)
         del blob
     compile_each = bool(getattr(cfg, "learner_compile", False) and torch.device(device).type == "cuda")
-    return SlotTeachers(teachers, [indices[p] for p in paths], compile_each=compile_each).to(device).eval().requires_grad_(False)
+    return SlotTeachers(teachers, [indices.get(p, -1) for p in paths], compile_each=compile_each).to(device).eval().requires_grad_(False)
 
 
 @dataclass

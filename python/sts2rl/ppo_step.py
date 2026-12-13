@@ -93,3 +93,42 @@ def room_predictions(pred, b, actions, *, selected_rows=None):
         rows = chosen_cand_rows(b["cand_step"], actions, len(actions), b["cand_slot"], b["width"])
         pred = pred[rows.clamp_min(0)] if len(pred) else pred.sum(0).expand(len(rows), -1)
     return pred, b["room_y"] * (rows >= 0)[:, None]
+
+
+class TeacherLogitCache:
+    """한 버전의 use 행만 원래 후보 수만큼 저장한다. 패딩·중복 후보는 복원 시 -inf다."""
+
+    def __init__(self, cand_off, use, device):
+        import numpy as np
+
+        lengths = cand_off[use + 1] - cand_off[use]
+        ends = lengths.cumsum(dtype=np.int64)
+        self.offsets = np.zeros(len(cand_off) - 1, dtype=np.int64)
+        self.offsets[use] = ends - lengths
+        self.values = torch.zeros(int(ends[-1]) if len(use) else 0, device=device, dtype=torch.float32)
+
+    @torch.no_grad()
+    def logits(self, teacher, batch, offsets, epoch, like):
+        step, slot = batch["cand_step"], batch["cand_slot"]
+        pos = offsets[step] + slot
+        if epoch == 0:
+            logits = teacher(batch)[0]
+            self.values[pos] = logits[step, slot].float()
+            return logits
+        logits = torch.full_like(like, -torch.inf, dtype=torch.float32)
+        logits[step, slot] = self.values[pos]
+        # PolicyValueNet은 후보가 없는 종료 행의 0번에 자리표시자를 둔다.
+        logits[:, 0].masked_fill_(~batch["has_cand"], 0)
+        return logits
+
+
+def anchor_loss(logits, teacher_logits, mask, inv=1.0, global_count=None):
+    """교사가 있는 대상 행만 전역 평균한다. 빈 미니배치의 손실과 통계 기여는 0이다."""
+    t_lp = torch.log_softmax(teacher_logits.float(), -1)
+    s_lp = torch.log_softmax(logits, -1)
+    cm = mask.float()
+    count = cm.sum() if global_count is None else global_count
+    denom = count.clamp_min(1) * inv
+    kl = torch.where(t_lp > -1e30, t_lp.exp() * (t_lp - s_lp), torch.zeros_like(t_lp)).nan_to_num(0.0).sum(-1)
+    agree = ((teacher_logits.argmax(-1) == logits.argmax(-1)).float() * cm).sum() / denom
+    return (kl * cm).sum() / denom, agree, count

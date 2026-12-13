@@ -78,6 +78,8 @@ def minibatches(data: Ragged, perm: np.ndarray, size: int, device, timing: dict 
                 extra = {}
                 if shard_rank is not None:
                     from .ddp import gain_rank_mask, host_batch_counts, shard_indices
+                    if per_step is not None and "_anchor_mask" in per_step:
+                        extra["_anchor_n"] = np.array([per_step["_anchor_mask"][idx].sum()], np.float32)
                     if host_cols is not None:
                         extra["_counts"] = host_batch_counts(host_cols, idx)
                     if gain_any is not None:

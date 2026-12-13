@@ -678,11 +678,14 @@ class TrainConfig:
     init_zero_char_emb: bool = False
     slot_mix: list[dict] = field(default_factory=list)
     anchor_ckpts: dict[str, str] = field(default_factory=dict)
+    anchor_cache_epochs: bool = True  # 두 에포크 이상에서만 버전별 동결 교사 로짓 재사용
 
     def check_slots(self) -> None:
         import math
         from sts2env.rust_collector import supports_obs_format
 
+        if not isinstance(self.anchor_cache_epochs, bool):
+            raise ValueError("anchor_cache_epochs는 bool이어야 합니다")
         if not isinstance(self.slot_mix, list) or not isinstance(self.anchor_ckpts, dict):
             raise ValueError("slot_mix는 목록, anchor_ckpts는 사전이어야 합니다")
         if self.slot_mix and self.init_zero_char_emb:
@@ -701,20 +704,25 @@ class TrainConfig:
         if self.anchor_ckpts:
             self.teacher_paths()
 
-    def teacher_paths(self) -> list[str]:
-        paths = []
-        for slot in self.slot_mix or [dict(character=self.character)]:
-            path = self.anchor_ckpts.get(slot.get("name"), self.anchor_ckpts.get(slot["character"].upper()))
-            if not isinstance(path, str) or not path:
-                raise ValueError(f"슬롯 교사 경로 누락 {slot}")
-            paths.append(path)
-        return paths
+    def teacher_paths(self) -> list[str | None]:
+        """슬롯별 지정이 캐릭터 기본값보다 우선한다. 미지정 슬롯은 PPO만 사용한다."""
+        slots = self.slot_mix or [dict(character=self.character)]
+        keys = {slot["character"].upper() for slot in slots} | {s["name"] for s in self.slot_mix}
+        for key, path in self.anchor_ckpts.items():
+            if key not in keys or not isinstance(path, str) or not path.strip():
+                raise ValueError(f"슬롯 교사 설정 오류 {key}")
+        return [self.anchor_ckpts.get(s.get("name"), self.anchor_ckpts.get(s["character"].upper()))
+                for s in slots]
 
     def for_slot(self, i: int) -> "TrainConfig":
         slot = self.slot_mix[i]
         cfg = dataclasses.replace(self, **{k: slot[k] for k in ("character", "game_mode", "obs_format")})
         cfg.slot_id = i  # 프로세스 내부 표지로만 사용하고 설정에는 직렬화하지 않는다.
         return cfg
+
+    @staticmethod
+    def from_json(path) -> "TrainConfig":
+        return TrainConfig.from_args(["--config", str(path)])
 
     @staticmethod
     def from_args(argv: list[str] | None = None) -> "TrainConfig":
@@ -730,7 +738,7 @@ class TrainConfig:
                 continue
             if f.name == "model":
                 continue
-            arg_type = int if f.name in ("lr_decay_until", "combat_temp_from") else _parse_bool if f.name in ("action_dedup", "async_prep", "async_prep_proc", "actor_bf16", "actor_compile", "actor_cudagraph", "actor_fast", "actor_infer_server", "actor_profile", "learner_compile", "stage0_telemetry") else type(getattr(cfg, f.name))
+            arg_type = int if f.name in ("lr_decay_until", "combat_temp_from") else _parse_bool if f.name in ("anchor_cache_epochs", "action_dedup", "async_prep", "async_prep_proc", "actor_bf16", "actor_compile", "actor_cudagraph", "actor_fast", "actor_infer_server", "actor_profile", "learner_compile", "stage0_telemetry") else type(getattr(cfg, f.name))
             p.add_argument("--" + f.name.replace("_", "-"), type=arg_type, default=None)
         for f in dataclasses.fields(ModelConfig):
             arg_type = (_parse_bool if f.name in ("public_value_head", "pub_val_stop_grad", "public_value_hl") or isinstance(getattr(cfg.model, f.name), bool)
@@ -856,7 +864,7 @@ class TrainConfig:
         if self.model.combat_aux_v5_detach:
             del out["model"]["combat_aux_v5_detach"]
         # 기존 설정과 configure 요청은 바이트 단위로 유지한다.
-        for key in ("obs_format", "game_version", "init_weights_from", "init_zero_char_emb"):
+        for key in ("obs_format", "game_version", "init_weights_from", "init_zero_char_emb", "anchor_cache_epochs"):
             if out[key] == getattr(TrainConfig, key):
                 del out[key]
         # v4 설정·체크포인트의 직렬화도 보존한다.
