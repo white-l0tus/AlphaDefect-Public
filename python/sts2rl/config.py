@@ -680,6 +680,10 @@ class TrainConfig:
     anchor_ckpts: dict[str, str] = field(default_factory=dict)
     anchor_cache_epochs: bool = True  # 두 에포크 이상에서만 버전별 동결 교사 로짓 재사용
 
+    cx_lr_mult: float = 0.4
+    cx_weight_decay: float = 0.0
+    cx_start: int = -1  # -1이면 U0에서 재개할 때만 자동으로 준비 구간 시작
+
     def check_slots(self) -> None:
         import math
         from sts2env.rust_collector import supports_obs_format
@@ -856,6 +860,11 @@ class TrainConfig:
 
     def to_dict(self) -> dict:
         out = dataclasses.asdict(self)
+        if not self.model.char_adapter:
+            del out["model"]["char_adapter"]
+        for key in ("cx_lr_mult", "cx_weight_decay", "cx_start"):
+            if out[key] == getattr(TrainConfig, key):
+                del out[key]
         for key in ("slot_mix", "anchor_ckpts"):
             if not out[key]:
                 del out[key]

@@ -23,7 +23,7 @@ import torch.nn.functional as F
 from . import domain_calc as _dc
 from . import tactical_calc as _tc
 from . import features as _features
-from .content import content_table, legacy_content_names, remap_columns
+from .content import CHARACTERS, character_lut, content_table, legacy_content_names, remap_columns
 from sts2env.protocol import TokenKind, Zone
 
 from .features import N_POOLS
@@ -169,6 +169,7 @@ class ModelConfig:
     cand_room_head: bool = False
     cand_room_detach: bool = True
     combat_aux_v5_detach: bool = True
+    char_adapter: int = 0  # 캐릭터별 병렬 어댑터 폭, 0이면 끔
 # ---------------------------------------------------------------- 동결 구역 부속 끝: ModelConfig
 
 
@@ -556,6 +557,36 @@ class XRead(nn.Module):
         return self.o(o) * self.gate.to(x.dtype)
 
 
+class CharacterAdapter(nn.Module):
+    """프레임별로 한 블록만 활성화하고 같은 마스크를 모든 층에서 재사용한다."""
+
+    def __init__(self, d, layers, width):
+        super().__init__()
+        n = len(CHARACTERS)
+        self.norm = nn.ModuleList(nn.LayerNorm(d) for _ in range(layers))
+        self.down = nn.ModuleList(nn.Linear(d, n * width) for _ in range(layers))
+        self.up = nn.ModuleList(nn.Linear(n * width, d, bias=False) for _ in range(layers))
+        for proj in self.up:
+            nn.init.zeros_(proj.weight)
+        mask = F.pad(torch.eye(n), (0, 0, 1, 0)).repeat_interleave(width, dim=1)
+        self.register_buffer("mask", mask, persistent=False)
+
+    def routing(self, b, lut, seg=None):
+        # 전역 기록은 프레임 순서다. StaticBatch는 glob_tok을 S까지 채우며
+        # 실제 프레임 뒤의 항목은 ID가 0인 더미 토큰 S를 가리킨다.
+        glob = b["glob_tok"][:b["core_idx"].shape[0]]
+        ids = b["tok_ints"][:, 1].index_select(0, glob)
+        cid = lut.index_select(0, torch.where((ids >= 0) & (ids < lut.shape[0]), ids, 0))
+        # 작은 표를 한 번만 변환해 각 층에서 큰 토큰 마스크를 복사하지 않는다.
+        device = lut.device.type
+        table = self.mask.to(torch.get_autocast_dtype(device)) if torch.is_autocast_enabled(device) else self.mask
+        return F.embedding(cid[:, None] if seg is None else cid.index_select(0, seg), table)
+
+    def forward(self, x, i, mask):
+        h = F.relu(self.down[i](self.norm[i](x)))
+        return x + self.up[i](h * mask)
+
+
 class PolicyValueNet(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
@@ -844,6 +875,12 @@ class PolicyValueNet(nn.Module):
         # （反向是 index_add，不走按下标排序的 indexing_backward）。与原实现数学等价（fp32 下输出差约 1e-5），只在显卡上生效。
         # 不是参数，不进检查点；学习进程按 cfg.learner_fast 打开，采集、评测仍用原实现
         self.fast = False
+        if type(cfg.char_adapter) is not int or cfg.char_adapter < 0:
+            raise ValueError("char_adapter must be a nonnegative integer")
+        if cfg.char_adapter:
+            with torch.random.fork_rng(devices=[]):
+                self.cx = CharacterAdapter(d, cfg.layers, cfg.char_adapter)
+                self.register_buffer("char_lut", character_lut(cfg.vocab_size), persistent=False)
 
     def _take(self, t: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
         """按下标取行：fast 时用 index_select，否则用下标取值（两者结果相同，反向的实现不同）。"""
@@ -935,17 +972,22 @@ class PolicyValueNet(nn.Module):
         v_nt = torch.nested.nested_tensor_from_jagged(v, off, min_seqlen=1, max_seqlen=wmax).transpose(1, 2)
         return k_nt, v_nt
 
-    def _run_encoder(self, x: torch.Tensor, pad: torch.Tensor, xm, idx=None) -> torch.Tensor:
-        """패딩 경로(그룹·단일)의 트렁크. 메모리가 없으면(xm None) 기존과 같은 self.encoder 한 번 호출.
+    def _run_encoder(self, x: torch.Tensor, pad: torch.Tensor, xm, idx=None, mask=None) -> torch.Tensor:
+        """패딩 경로(그룹·단일)의 트렁크. 메모리와 어댑터가 모두 없으면 self.encoder 한 번 호출.
         있으면 층을 하나씩 돌며 xmem_layers 층 뒤에서 메모리를 읽는다(idx: 이 그룹의 단계 번호, None이면 전체 B 순서)."""
-        if xm is None:
+        if xm is None and mask is None:
             return self.encoder(x, src_key_padding_mask=pad)
-        k, v, bias = xm
-        if idx is not None:
-            k, v, bias = k[idx], v[idx], bias[idx]
+        if xm is not None:
+            k, v, bias = xm
+            if idx is not None:
+                k, v, bias = k[idx], v[idx], bias[idx]
+        if mask is not None and idx is not None:
+            mask = mask[idx]
         for i, layer in enumerate(self.encoder.layers):
             x = layer(x, src_key_padding_mask=pad)
-            j = self._xm_slot.get(i)
+            if mask is not None:
+                x = self.cx(x, i, mask)
+            j = self._xm_slot.get(i) if xm is not None else None
             if j is not None:
                 x = x + self.xm_read[j](x, k, v, bias).to(x.dtype)
         return x
@@ -1066,11 +1108,12 @@ class PolicyValueNet(nn.Module):
         # 地图决策有八十多个核心记录，只占样本的 3%，却会把整批的填充张量撑大好几倍（实测学习慢一倍多）
         no_pad = torch.zeros(B, N_POOLS, dtype=torch.bool, device=e.device)
         g = e.new_zeros(B, d); pos, val = [], []
+        mask = self.cx.routing(b, self.char_lut) if self.cfg.char_adapter else None
         for idx, kg in b["groups"]:
             ci, cm = b["core_idx"][idx, :kg], b["core_mask"][idx, :kg]
             x = torch.cat([e[ci], pools[idx]], 1)
             pad = torch.cat([~cm, no_pad[idx]], 1)
-            h = self.norm(self._run_encoder(x, pad, xm, idx))
+            h = self.norm(self._run_encoder(x, pad, xm, idx, mask))
             valid = (~pad).to(h.dtype)[..., None]
             pos.append(ci[cm]); val.append(h[:, :kg][cm])
             # .to(g.dtype)：fp32 下是空操作；推理用 bf16 / fp16 自动混合精度时 h 是半精度、g 是 fp32，index_put 要求同类型
@@ -1141,6 +1184,7 @@ class PolicyValueNet(nn.Module):
         if xm is not None and not xm_jagged:      # 조밀 폴백(mem_off 없는 구 배치)
             Lq = max_len if max_len is not None else int(L.max())
             xm_flat = seg * Lq + (torch.arange(T, device=e.device) - offsets[seg])
+        mask = self.cx.routing(b, self.char_lut, seg) if self.cfg.char_adapter else None
         for li, layer in enumerate(self.encoder.layers):       # 与 nn.TransformerEncoderLayer(norm_first=True, 激活 relu, 无 dropout) 相同的计算
             h = layer.norm1(x)
             qkv = F.linear(h, layer.self_attn.in_proj_weight, layer.self_attn.in_proj_bias).view(T, 3, H, dh)
@@ -1149,6 +1193,8 @@ class PolicyValueNet(nn.Module):
             o = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).values().reshape(T, d)
             x = x + layer.self_attn.out_proj(o)
             x = x + layer.linear2(F.relu(layer.linear1(layer.norm2(x))))
+            if mask is not None:
+                x = self.cx(x, li, mask)
             j = self._xm_slot.get(li) if xm is not None else None
             if j is not None:
                 if xm_jagged:
@@ -1231,6 +1277,7 @@ class PolicyValueNet(nn.Module):
         no_pad = torch.zeros(B, N_POOLS, dtype=torch.bool, device=e.device)
         g = e.new_zeros(B, d); pos, val = [], []
         c_ctx = None
+        mask = self.cx.routing(b, self.char_lut) if self.cfg.char_adapter else None
         for idx, kg in b["groups"]:
             ci, cm = b["core_idx"][idx, :kg], b["core_mask"][idx, :kg]
             Bg = idx.shape[0]
@@ -1242,7 +1289,7 @@ class PolicyValueNet(nn.Module):
             cand_mask = torch.zeros(Bg * Mg, dtype=torch.bool, device=e.device).index_fill(0, flat, True).view(Bg, Mg)
             x = torch.cat([e[ci], pools[idx].to(e.dtype), cand_pad], 1)
             pad = torch.cat([~cm, no_pad[idx], ~cand_mask], 1)
-            h = self.norm(self._run_encoder(x, pad, xm, idx))
+            h = self.norm(self._run_encoder(x, pad, xm, idx, mask))
             valid = (~pad).to(h.dtype)[..., None]
             pos.append(ci[cm]); val.append(h[:, :kg][cm])
             g = g.index_put((idx,), ((h * valid).sum(1) / valid.sum(1).clamp(min=1)).to(g.dtype))
@@ -1290,7 +1337,8 @@ class PolicyValueNet(nn.Module):
             cand_mask = torch.zeros(B, 0, dtype=torch.bool, device=dev)
         x = torch.cat([e[ci], pools.to(e.dtype), cand_pad], 1)
         pad = torch.cat([~cm, torch.zeros(B, N_POOLS, dtype=torch.bool, device=dev), ~cand_mask], 1)
-        h = self.norm(self._run_encoder(x, pad, xm))
+        mask = self.cx.routing(b, self.char_lut) if self.cfg.char_adapter else None
+        h = self.norm(self._run_encoder(x, pad, xm, mask=mask))
         valid = (~pad).to(h.dtype)[..., None]
         g = ((h * valid).sum(1) / valid.sum(1).clamp(min=1)).to(e.dtype)
         hc = h[:, :k]

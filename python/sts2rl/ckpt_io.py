@@ -84,7 +84,7 @@ def load_resume_weights(net, blob):
         elif not hasattr(net, "tc") and any(k.startswith("tc.") for k in state):
             state = {k: v for k, v in state.items() if not k.startswith("tc.")}
             print("재개: 망에 전술 계산기(tactical_calc)가 없어 검사점의 tc. 층을 버린다", flush=True)
-        for name, flag in (("value_aux_v5", "combat_aux_v5"), ("cand_room", "cand_room_head")):
+        for name, flag in (("value_aux_v5", "combat_aux_v5"), ("cand_room", "cand_room_head"), ("cx", "char_adapter")):
             if hasattr(net, name) and not old.get(flag):
                 expected.update(name + "." + k for k in getattr(net, name).state_dict())
         missing, unexpected = net.load_state_dict(state, strict=False)

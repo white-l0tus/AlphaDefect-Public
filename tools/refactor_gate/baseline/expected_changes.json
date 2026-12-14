@@ -597,14 +597,14 @@
   }
  },
  "sts2rl.model:ModelConfig.__eq__": {
-  "reason": "R2 후보 방 예측 기울기 전달 선택, 기본 직렬화 보존 + R3 전투 보조 손실 기울기 전달 선택, 기본 직렬화 보존",
+  "reason": "R2 후보 방 예측 기울기 전달 선택, 기본 직렬화 보존 + R3 전투 보조 손실 기울기 전달 선택, 기본 직렬화 보존 / Gate 1 U1 캐릭터 어댑터 선택, 인코더 라우팅 및 U0 체크포인트 호환",
   "inventoried": true,
   "fields": [
    "code"
   ],
   "globals_diff": {},
   "record": {
-   "code": "ff5adef6490e823e7197873f9944d96f95f3d7f2885c3945309b01c2913d21a0",
+   "code": "73e27f52c135961e575c33e22f5359a935c9b5977cdd8f3e42f4fa89774e5f03",
    "ast": null,
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {
@@ -613,7 +613,7 @@
   }
  },
  "sts2rl.model:ModelConfig.__init__": {
-  "reason": "R2 후보 방 예측 기울기 전달 선택, 기본 직렬화 보존 + R3 전투 보조 손실 기울기 전달 선택, 기본 직렬화 보존",
+  "reason": "R2 후보 방 예측 기울기 전달 선택, 기본 직렬화 보존 + R3 전투 보조 손실 기울기 전달 선택, 기본 직렬화 보존 / Gate 1 U1 캐릭터 어댑터 선택, 인코더 라우팅 및 U0 체크포인트 호환",
   "inventoried": true,
   "fields": [
    "code",
@@ -621,40 +621,55 @@
   ],
   "globals_diff": {},
   "record": {
-   "code": "91cfd830c2f6c9e49e6037e83f9b3371adfb76246eb537e02a686afc348533a9",
+   "code": "ae8682ac2b5ebe6fc6dd11d23cd85b0b3745b22714a6c2212adf5bfe93a003df",
    "ast": null,
-   "defaults": "9f72244edc3bd89152da918dc60decbb8af569cf1c6da8114d51047279695de5",
+   "defaults": "438c1c447bacf0903ca07c617f1a9bc51d49c975201bb2380f05c4210e162617",
    "globals": {}
   }
  },
  "sts2rl.model:ModelConfig.__repr__": {
-  "reason": "R2 후보 방 예측 기울기 전달 선택, 기본 직렬화 보존 + R3 전투 보조 손실 기울기 전달 선택, 기본 직렬화 보존",
+  "reason": "R2 후보 방 예측 기울기 전달 선택, 기본 직렬화 보존 + R3 전투 보조 손실 기울기 전달 선택, 기본 직렬화 보존 / Gate 1 U1 캐릭터 어댑터 선택, 인코더 라우팅 및 U0 체크포인트 호환",
   "inventoried": true,
   "fields": [
    "code"
   ],
   "globals_diff": {},
   "record": {
-   "code": "9863658f894d22104e3a7ef161ca8c262e2b3fb3c4b31522a182f02da878c70f",
+   "code": "c93f7090b8017272f497c3880589464582171575c9934c4364a17d6f1a443ba4",
    "ast": null,
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {}
   }
  },
  "sts2rl.model:PolicyValueNet.__init__": {
-  "reason": "Gate 1 U0 전술 스키마 v2 생성·가중치 이식",
+  "reason": "Gate 1 U0 전술 스키마 v2 생성·가중치 이식 / Gate 1 U1 캐릭터 어댑터 선택, 인코더 라우팅 및 U0 체크포인트 호환",
   "inventoried": true,
   "fields": [
    "code",
-   "ast"
+   "ast",
+   "globals"
   ],
-  "globals_diff": {},
+  "globals_diff": {
+   "CharacterAdapter": [
+    null,
+    "class:CharacterAdapter"
+   ],
+   "character_lut": [
+    null,
+    "func:character_lut:a8eb9291ae84e412"
+   ],
+   "type": [
+    null,
+    "class:builtins.type"
+   ]
+  },
   "record": {
-   "code": "51740356bedc382ceaefaccd6b49a1d1409e37e6f6f12cdd68aa1d5c268e6a5c",
-   "ast": "e6e1b5091aca727280082a5775d6f41d0d27b59e8794f24ea3429da998a3cd4d",
+   "code": "74c77343214182db390fe8f9a5ca46b704ac802c1107cb4323726027dc70f3a2",
+   "ast": "d6a770b7e1ad0129c3e4a7f43542a53783fea7e4b0f1f676989ac6ee8dea3724",
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {
     "CandAttnBlock": "class:CandAttnBlock",
+    "CharacterAdapter": "class:CharacterAdapter",
     "FUT_CODES": "val:int:8e9a85ddb3acd334",
     "ID_ROLES": "val:tuple:8552b0c90bce1b2f",
     "N_POOLS": "val:int:166f829e016f2315",
@@ -683,6 +698,7 @@
     "_tc": "module:sts2rl.tactical_calc",
     "abs": "builtin:builtins.abs",
     "bool": "class:builtins.bool",
+    "character_lut": "func:character_lut:a8eb9291ae84e412",
     "content_table": "callable:_lru_cache_wrapper:sts2rl.content.content_table",
     "enumerate": "class:builtins.enumerate",
     "float": "class:builtins.float",
@@ -697,7 +713,87 @@
     "set": "class:builtins.set",
     "super": "class:builtins.super",
     "torch": "module:torch",
-    "tuple": "class:builtins.tuple"
+    "tuple": "class:builtins.tuple",
+    "type": "class:builtins.type"
+   }
+  }
+ },
+ "sts2rl.model:PolicyValueNet._attend_multi_uc": {
+  "reason": "Gate 1 U1 캐릭터 어댑터 선택, 인코더 라우팅 및 U0 체크포인트 호환",
+  "inventoried": true,
+  "fields": [
+   "code",
+   "ast"
+  ],
+  "globals_diff": {},
+  "record": {
+   "code": "30c024979ca7f851eb32953d630becb99775551985e12fe9962aed898856ab2b",
+   "ast": "deebae2f4dd582c7e19f2fce1ac5a77e09168a99ddb50410124d70163328de19",
+   "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
+   "globals": {
+    "N_POOLS": "val:int:166f829e016f2315",
+    "int": "class:builtins.int",
+    "torch": "module:torch"
+   }
+  }
+ },
+ "sts2rl.model:PolicyValueNet._attend_packed": {
+  "reason": "Gate 1 U1 캐릭터 어댑터 선택, 인코더 라우팅 및 U0 체크포인트 호환",
+  "inventoried": true,
+  "fields": [
+   "code",
+   "ast"
+  ],
+  "globals_diff": {},
+  "record": {
+   "code": "3bcbebbee3fdbeb30d0414003d223f60a68c5482cb129a90740e47acbc9cf0d3",
+   "ast": "b0dd734bc84c6ebe85b48cc245b53bebc177b3d6d877223fcb631cc5d349a35e",
+   "defaults": "7689cd8172f7b2e15617384320c2aa122d026bc62cb766d04e4032aa5fee0c5e",
+   "globals": {
+    "F": "module:torch.nn.functional",
+    "N_POOLS": "val:int:166f829e016f2315",
+    "enumerate": "class:builtins.enumerate",
+    "int": "class:builtins.int",
+    "len": "builtin:builtins.len",
+    "range": "class:builtins.range",
+    "torch": "module:torch"
+   }
+  }
+ },
+ "sts2rl.model:PolicyValueNet._attend_single_uc": {
+  "reason": "Gate 1 U1 캐릭터 어댑터 선택, 인코더 라우팅 및 U0 체크포인트 호환",
+  "inventoried": true,
+  "fields": [
+   "code",
+   "ast"
+  ],
+  "globals_diff": {},
+  "record": {
+   "code": "79d751decc87f69db9ca4118886efac71d7bcf7366663897040e4bc191a11236",
+   "ast": "65536b259c541d5f4c547930fe8bd6444e835210d9d6e36eeeedb37b87fa32f3",
+   "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
+   "globals": {
+    "N_POOLS": "val:int:166f829e016f2315",
+    "int": "class:builtins.int",
+    "torch": "module:torch"
+   }
+  }
+ },
+ "sts2rl.model:PolicyValueNet._run_encoder": {
+  "reason": "Gate 1 U1 캐릭터 어댑터 선택, 인코더 라우팅 및 U0 체크포인트 호환",
+  "inventoried": true,
+  "fields": [
+   "code",
+   "ast",
+   "defaults"
+  ],
+  "globals_diff": {},
+  "record": {
+   "code": "8c2ff36c0c474adfdd27e66bfdffd84c0ab0b78e275a3c6e2d2c68fde500691d",
+   "ast": "6957f7d39896c9a5540d6c3616da77de85b65c38e3b3dfa7ca3e08b7c5e4abe6",
+   "defaults": "7689cd8172f7b2e15617384320c2aa122d026bc62cb766d04e4032aa5fee0c5e",
+   "globals": {
+    "enumerate": "class:builtins.enumerate"
    }
   }
  },
@@ -729,7 +825,7 @@
   }
  },
  "sts2rl.model:load_state": {
-  "reason": "Gate 1 U0 전술 스키마 v2 생성·가중치 이식",
+  "reason": "Gate 1 U0 전술 스키마 v2 생성·가중치 이식 / Gate 1 U1 캐릭터 어댑터 선택, 인코더 라우팅 및 U0 체크포인트 호환",
   "inventoried": true,
   "fields": [
    "code",
@@ -737,6 +833,10 @@
    "globals"
   ],
   "globals_diff": {
+   "_NEW_HEADS": [
+    "val:dict:c3a32e56cd20cb6b",
+    "val:dict:877a2d6961294d8d"
+   ],
    "expand_tactical_state": [
     null,
     "func:expand_tactical_state:5ea01878ffc04b5e"
@@ -748,7 +848,7 @@
    "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
    "globals": {
     "RuntimeError": "class:builtins.RuntimeError",
-    "_NEW_HEADS": "val:dict:c3a32e56cd20cb6b",
+    "_NEW_HEADS": "val:dict:877a2d6961294d8d",
     "_REMAP_SEEN": "state:set",
     "any": "builtin:builtins.any",
     "checkpoint_content_names": "func:checkpoint_content_names:7b05ec6266fda7cb",
@@ -1126,20 +1226,26 @@
   "at": "sts2rl.advantage:fight_end_center"
  },
  "sts2rl.train:load_resume_weights": {
-  "reason": "Gate 1 U0 전술 스키마 v2 생성·가중치 이식",
+  "reason": "Gate 1 U0 전술 스키마 v2 생성·가중치 이식 / Gate 1 U1 캐릭터 어댑터 선택, 인코더 라우팅 및 U0 체크포인트 호환",
   "inventoried": true,
   "fields": [
+   "code",
+   "ast",
    "globals"
   ],
   "globals_diff": {
    "load_state": [
     "func:load_state:b89fa3923039f0cb",
     "func:load_state:59378a9d0ba99aab"
+   ],
+   "switch_groups_of": [
+    "func:switch_groups_of:c378b2b12238d449",
+    "func:switch_groups_of:47c77732f012870f"
    ]
   },
   "record": {
-   "code": "a864728136cf920a04b91be02fa42ecd86b26ffea033144102090dbfa3fcf5a8",
-   "ast": "6784776524d5a0b54091e40a10359f6fc9d80ccf742fd76b917b8f306c909f46",
+   "code": "2d5a3023979b8ede3b33401ddea1306f0e1574032b6577b5e412472fd476b29f",
+   "ast": "a0f4c36dddc9a22321c0f3150b7ad234010010aaddb506fa85f297a4ad2f772a",
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {
     "RuntimeError": "class:builtins.RuntimeError",
@@ -1150,7 +1256,7 @@
     "load_state": "func:load_state:59378a9d0ba99aab",
     "print": "builtin:builtins.print",
     "set": "class:builtins.set",
-    "switch_groups_of": "func:switch_groups_of:c378b2b12238d449"
+    "switch_groups_of": "func:switch_groups_of:47c77732f012870f"
    }
   },
   "at": "sts2rl.ckpt_io:load_resume_weights"
@@ -1475,6 +1581,36 @@
     "np": "module:numpy",
     "range": "class:builtins.range",
     "torch": "module:torch"
+   }
+  }
+ },
+ "sts2rl.train:switch_groups_of": {
+  "reason": "Gate 1 U1 캐릭터 어댑터 선택, 인코더 라우팅 및 U0 체크포인트 호환",
+  "inventoried": true,
+  "at": "sts2rl.optim_setup:switch_groups_of",
+  "fields": [
+   "code",
+   "ast",
+   "globals"
+  ],
+  "globals_diff": {
+   "TAIL_GROUPS": [
+    null,
+    "val:tuple:5a054bf06ee8f952"
+   ],
+   "V5_GROUPS": [
+    "val:tuple:0e8d3a2c60b0b84e",
+    null
+   ]
+  },
+  "record": {
+   "code": "47c77732f012870f536eef4ae598886cb401d5e61b78fd3b16842ee166792a75",
+   "ast": "942d93aae9c17b63abbb2449ca17c41780523c53f3397f1c2d35c64a7edaaade",
+   "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
+   "globals": {
+    "SWITCH_GROUPS": "val:tuple:8d6c6c296ae45bab",
+    "TAIL_GROUPS": "val:tuple:5a054bf06ee8f952",
+    "all": "builtin:builtins.all"
    }
   }
  },

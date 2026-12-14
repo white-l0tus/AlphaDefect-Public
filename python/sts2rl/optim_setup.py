@@ -69,6 +69,7 @@ SWITCH_GROUPS = (("fut", "future_content"), ("hl", "value_hl"), ("aux", "combat_
 
 
 V5_GROUPS = (("aux_v5", "combat_aux_v5", "value_aux_v5."), ("cand_room", "cand_room_head", "cand_room."))
+TAIL_GROUPS = V5_GROUPS + (("cx", "char_adapter", "cx."),)
 
 
 def switch_groups_of(model_cfg: dict) -> list[str]:
@@ -80,7 +81,7 @@ def switch_groups_of(model_cfg: dict) -> list[str]:
         groups.append("dc")
     if model_cfg.get("tactical_calc"):  # Rust 전술 계산기: dc 뒤 맨 끝(TC_GROUP). 이후에 추가하는 그룹도 항상 이 뒤여야 한다(재개 정렬 align_opt_groups)
         groups.append("tc")
-    groups.extend(name for name, flag, _ in V5_GROUPS if model_cfg.get(flag))
+    groups.extend(name for name, flag, _ in TAIL_GROUPS if model_cfg.get(flag))
     return groups
 
 
@@ -147,7 +148,7 @@ STEPPER_RULES = (
 # LEGACY_DUAL 의 phi_mlp 줄을 지운다(설계서 4.5절, 5.4절 W3-E).
 
 # Muon 이 모양 조건을 만족해도 Adam 에 남기는 Linear 모듈 경로(muon.select 의 제외 조건). STEPPER_RULES 의 접두사도 제외된다(muon_deny).
-MUON_DENY_PREFIX = ("ca_", "value_pub.", "value_pub_hl.", "dc.", "tc.", "value_aux_v5.", "cand_room.")       # dc.·tc.: 계산기의 0 초기화 사영(Adam 꼬리 그룹 "dc", "tc"; 폭 24·16 은 Muon 하한 64 미만이라 지금은 안 걸리지만 폭을 늘리는 날 조용한 소유권 이동을 막는다)
+MUON_DENY_PREFIX = ("ca_", "value_pub.", "value_pub_hl.", "dc.", "tc.", "value_aux_v5.", "cand_room.", "cx.")       # dc.·tc.: 계산기의 0 초기화 사영(Adam 꼬리 그룹 "dc", "tc"; 폭 24·16 은 Muon 하한 64 미만이라 지금은 안 걸리지만 폭을 늘리는 날 조용한 소유권 이동을 막는다)
 MUON_DENY_SUFFIX = ("_v29",)
 
 # 알려진 이중 소유(B-2): (접두사, 추가 소유자, 그 옵티마이저가 만들어지는 조건(cfg, rank)). 계획의 소유자는 MAIN·MUON 그대로이고
@@ -375,7 +376,7 @@ def plan_ownership(net, cfg, rank: int = 0) -> OwnershipPlan:
         take(DC_GROUP[0], DC_GROUP[1], False)
     if getattr(mc, "tactical_calc", 0):
         take(TC_GROUP[0], TC_GROUP[1], False)
-    for name, flag, prefix in V5_GROUPS:
+    for name, flag, prefix in TAIL_GROUPS:
         if getattr(mc, flag, False):
             take(name, (_prefix(prefix),), False)
     switch_layout = tuple(g for g, _ in groups[n_fixed:])
@@ -543,15 +544,34 @@ def finish_optimizers(net, opt, cfg, plan: OwnershipPlan, groups: list, ca_param
         sf_restart_tag = cfg.sf_restart
     if blob is not None and cfg.opt_warmup:
         old = switch_groups_of(blob.get("config", {}).get("model", {}))
+        if cfg.model.char_adapter and "cx" not in old:
+            opt.param_groups[-1]["cx_start"] = blob.get("version", 0)
         for name, group in zip(plan.group_names(), opt.param_groups):
             if name in ("aux_v5", "cand_room") and name not in old:
                 group["v5_start"] = blob.get("version", 0)
+    if cfg.model.char_adapter:
+        group = opt.param_groups[-1]  # TAIL_GROUPS의 마지막 그룹
+        base = (cfg.sf_lr or cfg.lr) if cfg.sf_adam else cfg.lr
+        group.update(name="cx", lr=base * cfg.cx_lr_mult, weight_decay=cfg.cx_weight_decay)
+        if not cfg.sf_adam:
+            group["decoupled_weight_decay"] = True
+        if cfg.opt_warmup and cfg.cx_start >= 0:
+            group["cx_start"] = cfg.cx_start
     return opt, muon, ca_group, sf_restart_tag
 
 
 def warmup_v5(opt, cfg, version, lr_now):
     """새 그룹의 시작 버전은 옵티마이저와 함께 저장한다."""
     for group in opt.param_groups:
+        if group.get("name") == "cx":
+            base = lr_now * ((cfg.sf_lr or cfg.lr) / cfg.lr if cfg.sf_adam else 1.0)
+            scale = 1.0
+            if "cx_start" in group and cfg.opt_warmup:
+                step = max(0, version - group["cx_start"])
+                scale = 0.1 + 0.9 * min(step / cfg.opt_warmup, 1.0)
+                if step >= cfg.opt_warmup:
+                    del group["cx_start"]
+            group["lr"] = base * cfg.cx_lr_mult * scale
         if "v5_start" in group:
             step = version - group["v5_start"] + 1
             base = lr_now * ((cfg.sf_lr or cfg.lr) / cfg.lr if cfg.sf_adam else 1.0)
@@ -585,7 +605,8 @@ def value_side_params(net) -> tuple:
     """(value_params, nonvalue_params, decay_params, decay_value): 只训价值时清掉其余参数的梯度、解耦权重衰减的对象. 옛 train.main() 의 네 식 그대로."""
     value_params = [p for n, p in net.named_parameters() if n.split(".")[0] in VALUE_SIDE]
     nonvalue_params = [p for n, p in net.named_parameters() if n.split(".")[0] not in VALUE_SIDE]
-    decay_params = [p for p in net.parameters() if p.dim() >= 2]
+    # cx는 자체 그룹의 학습률과 감쇠를 쓴다.
+    decay_params = [p for n, p in net.named_parameters() if p.dim() >= 2 and not n.startswith("cx.")]
     decay_value = [p for p in value_params if p.dim() >= 2]
     return value_params, nonvalue_params, decay_params, decay_value
 

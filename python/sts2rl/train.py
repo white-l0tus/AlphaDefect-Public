@@ -635,7 +635,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                     g["lr"] = lr_now * ((cfg.sf_lr or cfg.lr) / cfg.lr if cfg.sf_adam else 1.0) * mult     # 免调度的学习率按同样比例
                 if muon is not None:
                     muon.lr = (cfg.muon_lr or cfg.lr) * lr_now / cfg.lr
-            if cfg.model.combat_aux_v5 or cfg.model.cand_room_head:
+            if cfg.model.combat_aux_v5 or cfg.model.cand_room_head or cfg.model.char_adapter:
                 warmup_v5(opt, cfg, version, lr_now)
             t_learn = time.time()
             if prep_pipe is not None and total_steps + N < cfg.total_steps:      # 还有下一轮：下一批在这一批的 PPO 期间组好，按它实际入训的版本判过旧

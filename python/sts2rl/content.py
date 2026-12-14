@@ -19,7 +19,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .catalog import REPO
+from .catalog import Catalog, REPO
 
 from sts2env.gamever import GAME_VERSION
 
@@ -171,8 +171,25 @@ def remap_columns(t, old: tuple[str, ...], new: tuple[str, ...]):
     return out, len(pairs)
 
 
+# 체크포인트의 블록 순서. 슬롯 구성이나 어휘 ID 순서와 무관하다.
+CHARACTERS = ("IRONCLAD", "SILENT", "DEFECT", "REGENT", "NECROBINDER", "FOOL")
+
+
+def character_lut(vocab_size, version=CATALOG_VERSION):
+    import torch
+    entities = Catalog(version).entities
+    lut = torch.zeros(vocab_size, dtype=torch.long)
+    for cid, name in enumerate(CHARACTERS, 1):
+        vid = entities.get("CHARACTER." + name, {}).get("id", 0)
+        if 0 < vid < vocab_size:
+            lut[vid] = cid
+    return lut
+
+
 def with_catalog(net, version):
     """동결된 생성자 직후, 장치 이동·옵티마이저 생성 전에 대상 버전의 정적 표와 0 사영을 설치한다."""
+    if hasattr(net, "char_lut"):
+        net.char_lut.copy_(character_lut(net.cfg.vocab_size, version or CATALOG_VERSION))
     if not version or version == CATALOG_VERSION:
         return net
     import torch

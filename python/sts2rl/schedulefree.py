@@ -1,5 +1,5 @@
 """免调度 Adam（Schedule-Free，Defazio 等 2024，“The Road Less Scheduled”；照 facebookresearch/schedule_free 的
-AdamWScheduleFreeReference 写，不做权重衰减）。2026-11-15 用户：“关于 muon 的平均，既然没人验证过，那我们来验证，不过先验证 adam 那一块”。
+AdamWScheduleFreeReference 写，默认不做权重衰减）。2026-11-15 用户：“关于 muon 的平均，既然没人验证过，那我们来验证，不过先验证 adam 那一块”。
 
 三组参数：z 是用固定学习率更新的基础迭代（state["z"]），x 是 z 的加权平均（评测、发布用），y = (1−β1)·z + β1·x 是算梯度的点。
 模型参数里存的始终是 y，学习端的前向、反向都在 y 上做；x = (y − (1−β1)·z) / β1 只在导出时算（x_state），不来回切换参数。
@@ -55,13 +55,13 @@ class AdamScheduleFree(torch.optim.Optimizer):
                 st["n"] += 1
                 st["sf_steps"] = st.get("sf_steps", 0) + 1
                 merge = self.merge_groups if self.merge_groups is not None else p.device.type != "cpu"
-                b = buckets.get(key := (p.device, p.dtype, beta2, g["eps"], lr, ckp1, alpha_y, None if merge else gi))
+                b = buckets.get(key := (p.device, p.dtype, beta2, g["eps"], lr, ckp1, alpha_y, g.get("weight_decay", 0.0), None if merge else gi))
                 if b is None:
                     b = buckets[key] = ([], [], [], [], [])
                 b[0].append(p); b[1].append(p.grad); b[2].append(st["z"]); b[3].append(st["exp_avg_sq"])
                 b[4].append(1.0 - beta2 ** min(st["n"], 100_000))
             g["k"] = k + 1
-        for (_, _, beta2, eps, lr, ckp1, alpha_y, _), (ps, gs, zs, vs, bc2) in buckets.items():
+        for (_, _, beta2, eps, lr, ckp1, alpha_y, decay, _), (ps, gs, zs, vs, bc2) in buckets.items():
             torch._foreach_mul_(vs, beta2)
             torch._foreach_addcmul_(vs, gs, gs, value=1.0 - beta2)
             if all(c == 1.0 for c in bc2):        # 从 Adam 接过来的（n 记为很大）bc2 恰为 1.0：除以 1 不改变数值，省一次调用
@@ -72,6 +72,8 @@ class AdamScheduleFree(torch.optim.Optimizer):
             torch._foreach_add_(den, eps)
             gh = torch._foreach_div(gs, den)
             del den
+            if decay:  # SF-AdamW: y에서 평가한 감쇠를 정규화 뒤에 더해 모멘트에서 분리한다.
+                torch._foreach_add_(gh, ps, alpha=decay)
             torch._foreach_lerp_(ps, zs, ckp1)
             torch._foreach_add_(ps, gh, alpha=alpha_y)
             torch._foreach_sub_(zs, gh, alpha=lr)

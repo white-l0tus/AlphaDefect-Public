@@ -50,11 +50,12 @@
    "PolicyValueNet.__init__": {
     "qualname": "PolicyValueNet.__init__",
     "module": "sts2rl.model",
-    "code": "51740356bedc382ceaefaccd6b49a1d1409e37e6f6f12cdd68aa1d5c268e6a5c",
-    "ast": "e6e1b5091aca727280082a5775d6f41d0d27b59e8794f24ea3429da998a3cd4d",
+    "code": "74c77343214182db390fe8f9a5ca46b704ac802c1107cb4323726027dc70f3a2",
+    "ast": "d6a770b7e1ad0129c3e4a7f43542a53783fea7e4b0f1f676989ac6ee8dea3724",
     "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
     "globals": {
      "CandAttnBlock": "class:CandAttnBlock",
+     "CharacterAdapter": "class:CharacterAdapter",
      "FUT_CODES": "val:int:8e9a85ddb3acd334",
      "ID_ROLES": "val:tuple:8552b0c90bce1b2f",
      "N_POOLS": "val:int:166f829e016f2315",
@@ -83,6 +84,7 @@
      "_tc": "module:sts2rl.tactical_calc",
      "abs": "builtin:builtins.abs",
      "bool": "class:builtins.bool",
+     "character_lut": "func:character_lut:a8eb9291ae84e412",
      "content_table": "callable:_lru_cache_wrapper:sts2rl.content.content_table",
      "enumerate": "class:builtins.enumerate",
      "float": "class:builtins.float",
@@ -97,7 +99,8 @@
      "set": "class:builtins.set",
      "super": "class:builtins.super",
      "torch": "module:torch",
-     "tuple": "class:builtins.tuple"
+     "tuple": "class:builtins.tuple",
+     "type": "class:builtins.type"
     }
    },
    "PolicyValueNet._add_privileged_rows": {
@@ -124,8 +127,8 @@
    "PolicyValueNet._attend_multi_uc": {
     "qualname": "PolicyValueNet._attend_multi_uc",
     "module": "sts2rl.model",
-    "code": "a1e345fff2e40123c4f22aed174bee04995aeaf2962977e07d961a756513b8e0",
-    "ast": "fa4359aeed1f202ad8f949968a4cd8a313e97aa8f6032672ca73d21391c0c5b0",
+    "code": "30c024979ca7f851eb32953d630becb99775551985e12fe9962aed898856ab2b",
+    "ast": "deebae2f4dd582c7e19f2fce1ac5a77e09168a99ddb50410124d70163328de19",
     "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
     "globals": {
      "N_POOLS": "val:int:166f829e016f2315",
@@ -136,8 +139,8 @@
    "PolicyValueNet._attend_packed": {
     "qualname": "PolicyValueNet._attend_packed",
     "module": "sts2rl.model",
-    "code": "1d7ea6f79928cc3bcab8600b4307ca890f545c3a5728bd7c95ff1336635be7c1",
-    "ast": "5daa7128a82829a8ced41c9f70fe828640a67bc8aa0b6fa266975f5c330e0ce2",
+    "code": "3bcbebbee3fdbeb30d0414003d223f60a68c5482cb129a90740e47acbc9cf0d3",
+    "ast": "b0dd734bc84c6ebe85b48cc245b53bebc177b3d6d877223fcb631cc5d349a35e",
     "defaults": "7689cd8172f7b2e15617384320c2aa122d026bc62cb766d04e4032aa5fee0c5e",
     "globals": {
      "F": "module:torch.nn.functional",
@@ -152,8 +155,8 @@
    "PolicyValueNet._attend_single_uc": {
     "qualname": "PolicyValueNet._attend_single_uc",
     "module": "sts2rl.model",
-    "code": "4761ea6751f2d9402433284caa5db8cd0d03665b5b7dd98d6cb781f00a9eb7cc",
-    "ast": "2a5b9b3773b7eb0b8478ed920af5416b48cb78f4fc2b04f478337ecf86f6f009",
+    "code": "79d751decc87f69db9ca4118886efac71d7bcf7366663897040e4bc191a11236",
+    "ast": "65536b259c541d5f4c547930fe8bd6444e835210d9d6e36eeeedb37b87fa32f3",
     "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
     "globals": {
      "N_POOLS": "val:int:166f829e016f2315",
@@ -322,8 +325,8 @@
    "PolicyValueNet._encode": {
     "qualname": "PolicyValueNet._encode",
     "module": "sts2rl.model",
-    "code": "641fb5bf514a6d53c5305b62c432093b956ae04d579c237b314713b391d677ef",
-    "ast": "316c290ec17cb2f7414a18df8d2e0db3ec689a413342d7e625fbc6eee8b1818e",
+    "code": "99e346e45fedec99c26c288068d68363aa1bed115a94eb1709e12286bef68989",
+    "ast": "2d18be2d7b17eceb17068424315c126633736138e0ff59182907a887c08afbfd",
     "defaults": "7689cd8172f7b2e15617384320c2aa122d026bc62cb766d04e4032aa5fee0c5e",
     "globals": {
      "COMBAT_STAT": "val:int:8a09ba1d32f76bb7",
@@ -384,9 +387,9 @@
    "PolicyValueNet._run_encoder": {
     "qualname": "PolicyValueNet._run_encoder",
     "module": "sts2rl.model",
-    "code": "a40c5ad0820961d7f396ac00e37c8257b1d4c3a7bd2420ed571829ff59b49697",
-    "ast": "aa27f2ce867b94fde0082fc773acc9aa0aa0f6fdb73fb077af6cce10a1ecc492",
-    "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
+    "code": "8c2ff36c0c474adfdd27e66bfdffd84c0ab0b78e275a3c6e2d2c68fde500691d",
+    "ast": "6957f7d39896c9a5540d6c3616da77de85b65c38e3b3dfa7ca3e08b7c5e4abe6",
+    "defaults": "7689cd8172f7b2e15617384320c2aa122d026bc62cb766d04e4032aa5fee0c5e",
     "globals": {
      "enumerate": "class:builtins.enumerate"
     }
@@ -8053,7 +8056,7 @@
     [
      "model",
      "ModelConfig",
-     "factory:ModelConfig:c6a1dd68178b825c"
+     "factory:ModelConfig:e70ffa3fee89b102"
     ],
     [
      "actor_compile",
@@ -8204,6 +8207,26 @@
      "anchor_ckpts",
      "dict[str, str]",
      "factory:dict:44136fa355b3678a"
+    ],
+    [
+     "anchor_cache_epochs",
+     "bool",
+     "True"
+    ],
+    [
+     "cx_lr_mult",
+     "float",
+     "0.4"
+    ],
+    [
+     "cx_weight_decay",
+     "float",
+     "0.0"
+    ],
+    [
+     "cx_start",
+     "int",
+     "-1"
     ]
    ]
   },
@@ -8494,6 +8517,11 @@
      "combat_aux_v5_detach",
      "bool",
      "True"
+    ],
+    [
+     "char_adapter",
+     "int",
+     "0"
     ]
    ]
   },
@@ -8509,7 +8537,7 @@
    "sha256": "a9b36c68d5fc8d1c8503bf0df9f669bae54b7e25500529504ec7d7ef2647b96a"
   },
   "ModelConfig.asdict": {
-   "sha256": "92d68ca1ecf6965906e1fdaab9c54d9d4008ee0e2da131a304e1acee4a5fd56f"
+   "sha256": "ea5a2e68e6b056a67f58127904523b9096ba2747ac774f16c5915656f63d2589"
   },
   "TrainConfig.from_args(run10_v4a).to_dict": {
    "sha256": "50589cf729b5c60380b88da4f214559b6517499160c7d09a3aa64ace6bb95920",
@@ -8517,8 +8545,8 @@
    "top_keys_in_field_order": false
   },
   "counts": {
-   "TrainConfig": 331,
-   "ModelConfig": 57
+   "TrainConfig": 335,
+   "ModelConfig": 58
   }
  },
  "F0-d": {
@@ -8738,7 +8766,7 @@
     "Zone": "class:Zone",
     "_CA_EAGER": "state:list",
     "_CA_EAGER_LOCK": "state:lock",
-    "_NEW_HEADS": "val:dict:c3a32e56cd20cb6b",
+    "_NEW_HEADS": "val:dict:877a2d6961294d8d",
     "_REMAP_SEEN": "state:set",
     "_VOCAB_TABLES": "val:tuple:bbb7aefe633f2c4e",
     "_ca_groups_nocross": "func:_ca_groups_nocross:912e52c857ad52cc",

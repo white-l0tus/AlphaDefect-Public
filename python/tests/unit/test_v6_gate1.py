@@ -1,4 +1,4 @@
-"""Gate 1 U0의 스키마, 슬롯, 교사, 이식과 실제 학습기 회귀 검사."""
+"""Gate 1 U0·U1의 스키마, 슬롯, 교사, 이식과 실제 학습기 회귀 검사."""
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -128,7 +128,8 @@ def test_static_routing():
     assert counter.frame_count == 1
 
 
-def test_merge_and_ppo(tmp_path, monkeypatch):
+@pytest.mark.parametrize("width", [0, 32])
+def test_merge_and_ppo(tmp_path, monkeypatch, width):
     cfg = TrainConfig.from_args(["--config", str(CONFIG)])
     cfg.model = ModelConfig(d=32, heads=2, layers=1, unified_cand=True, shared_id_emb=True, shared_id_rows=2816,
                             future_content=True, survival_head=True, survival_mode="hazard", combat_aux_v5=True,
@@ -155,6 +156,7 @@ def test_merge_and_ppo(tmp_path, monkeypatch):
             assert torch.equal(merged["state"][k][ids], source[k][ids])
     assert (merged["state"]["content_proj.weight"][:, 0] == 1).all()
     cfg.model.tactical_calc = 2
+    cfg.model.char_adapter = width
     net = with_catalog(PolicyValueNet(cfg.model), cfg.game_version)
     load_state(net, state)
     assert not net.tc.gm.weight.any() and not net.tc.dom.weight[13].any()
@@ -174,6 +176,10 @@ def test_merge_and_ppo(tmp_path, monkeypatch):
         items = []
         for i in range(4):
             frames = attach_tc([synth.varied_frame(3, j) for j in range(8)], dom=13 if i < 2 else 0)
+            if width:
+                vid = cat.entities["CHARACTER." + cfg.slot_mix[i]["character"]]["id"]
+                for frame in frames:
+                    frame.tok_ints[frame.tok_ints[:, 0] == protocol.TokenKind.GLOBAL, 1] = vid
             item = dict(mode=0, slot=None, slot_id=i, game_mode_id=int(i < 2), stuck=0, win=True,
                         ragged=synth.Ragged.from_obs(frames, np.zeros(8, int)), macro=np.zeros(8, bool), hp_delta=-.2)
             synth._common(np.random.default_rng(49), item, 8, version, config.model.fh_dims)
@@ -202,7 +208,12 @@ def test_merge_and_ppo(tmp_path, monkeypatch):
     for row in logs:
         assert not row["nan_skipped"] and np.isfinite(row["anchor_kl"])
         assert [s["steps"] for s in row["slot_stats"].values()] == [8] * 4
-    assert all(t.isfinite().all() for t in torch.load(run / "latest.pt", weights_only=False)["state"].values())
+    saved = torch.load(run / "latest.pt", weights_only=False)
+    assert all(t.isfinite().all() for t in saved["state"].values())
+    if width:
+        assert saved["config"]["model"]["char_adapter"] == width
+        active = saved["state"]["cx.up.0.weight"].reshape(32, 6, width).ne(0).any((0, 2))
+        assert active.tolist() == [False, True, False, False, False, True]
 
 
 def test_actor_segments_and_summaries(tmp_path, monkeypatch):
