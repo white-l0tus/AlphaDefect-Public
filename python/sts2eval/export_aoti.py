@@ -15,7 +15,7 @@ from sts2rl.model import PolicyValueNet
 from .export_onnx import PublicExport
 from .policy import Precision, load_policy
 
-DEFAULT = "1:48:96:160:32,1:128:192:320:256,8:64:160:2048:48,32:80:256:10240:64,128:80:256:40960:64"
+DEFAULT = "1:48:96:160:32,1:128:192:320:256,1:160:512:768:512,8:64:160:2048:48,32:80:256:10240:64,128:80:256:40960:64"
 DTYPES = {torch.float32: "f32", torch.int64: "i64", torch.int32: "i32", torch.bool: "bool", torch.bfloat16: "bf16"}
 
 
