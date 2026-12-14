@@ -340,3 +340,41 @@ def restore_surv(net, opt_surv, blob):
             for v in opt_surv.state.get(p, {}).values():
                 if torch.is_tensor(v) and v.shape == p.shape:
                     v[4:].zero_()
+
+
+INFER_DROP_KEYS = frozenset({
+    "opt", "muon", "fh_opt", "opt_surv", "opt_phi", "opt_co", "opt_bv", "opt_wp",
+    "ema", "sf_x", "ema_state",
+})
+
+
+def extract_infer_checkpoint(blob: dict, weights: str = "sf_x", *, validate: bool = True) -> dict:
+    """풀 체크포인트(latest.pt / v*_full.pt)에서 추론 전용 체크포인트를 안전하게 추출한다.
+
+    옵티마이저·EMA 버퍼 키(INFER_DROP_KEYS)만 제거하고 config·obs_format·content_names·
+    catalog_version 등 평가 계약 메타데이터를 모두 보존하며, validate=True일 때
+    EvalContract.from_checkpoint로 즉시 계약 검증을 통과시킨다.
+    """
+    if "state" not in blob or not isinstance(blob["state"], dict):
+        raise KeyError("체크포인트에 state 딕셔너리가 없다")
+    if weights not in ("auto", "sf_x", "ema", "state"):
+        raise ValueError(f"지원하지 않는 weights={weights!r} (auto|sf_x|ema|state)")
+    net_sd = {k: (v.detach().cpu().clone() if torch.is_tensor(v) else v) for k, v in blob["state"].items()}
+    if weights == "auto":
+        src_key = "sf_x" if isinstance(blob.get("sf_x"), dict) else ("ema" if isinstance(blob.get("ema"), dict) else None)
+    elif weights in ("sf_x", "ema"):
+        if not isinstance(blob.get(weights), dict):
+            raise KeyError(f"요청한 weights={weights!r} 가 체크포인트에 없다")
+        src_key = weights
+    else:
+        src_key = None
+    if src_key is not None:
+        for k, v in blob[src_key].items():
+            if k in net_sd:
+                net_sd[k] = v.detach().cpu().clone() if torch.is_tensor(v) else v
+    out = {k: v for k, v in blob.items() if k not in INFER_DROP_KEYS and k != "state"}
+    out["state"] = net_sd
+    if validate:
+        from sts2eval.contract import EvalContract
+        EvalContract.from_checkpoint(out)
+    return out
