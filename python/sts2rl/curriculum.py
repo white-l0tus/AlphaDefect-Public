@@ -54,7 +54,12 @@ class CombatCurriculum:
         self.cfg = cfg or CurriculumConfig()
         self.rng = np.random.default_rng(seed)
         c = self.cfg
-        self.cards = {r: catalog.card_pool(c.pool, (r,)) for r in ("Common", "Uncommon", "Rare")}
+        # Solo combat curriculum must exclude multiplayer-only cards (Ironclad + Necrobinder MP-only/AnyAlly).
+        _mp_only = {
+            "BLAZE", "OUTRAGE", "MIDNIGHT",
+            "UNDERWORLD", "CACOPHONY", "SOULBOUND", "LEGION_OF_BONE", "GLIMPSE_BEYOND",
+        }
+        self.cards = {r: [cid for cid in catalog.card_pool(c.pool, (r,)) if cid not in _mp_only] for r in ("Common", "Uncommon", "Rare")}
         self.relics = {r: catalog.relic_pool(c.relic_pools, (r,)) for r in ("Common", "Uncommon", "Rare", "Shop")}
         self.potions = catalog.potion_pool(c.potion_pools, ("Common", "Uncommon", "Rare"))
         self.counter = 0
