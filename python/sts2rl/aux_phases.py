@@ -11,7 +11,7 @@ import torch
 import torch.nn.functional as F
 
 from .ddp_learner import public_hl_loss
-from .features import Ragged, collate_ragged
+from .features import Ragged, collate_ragged, macro_rows
 from .model import SURV_MILESTONES
 from .ppo_step import hl_target
 from .prep import pack_hazard
@@ -106,6 +106,17 @@ def phi_update(net, opt, items: list[dict], cfg, device):
     return z, y, l_phi, skip
 
 
+class _SurvClipTarget:
+    """surv_head와 선택적 surv_head_m 파라미터를 함께 클리핑하기 위한 경량 래퍼."""
+    def __init__(self, net):
+        self._params = list(net.surv_head.parameters()) + (
+            list(net.surv_head_m.parameters()) if hasattr(net, "surv_head_m") else []
+        )
+
+    def parameters(self):
+        return self._params
+
+
 def surv_update(net, opt_surv, buf: deque | list | dict, cfg, device, steps: int = 2, runs_per_step: int = 32) -> dict:
     """V4-E 생존 곡선 보조 헤드 전용 업데이트(rank 0, g.detach() + 전용 AdamW).
     softmax는 최근 완료 런을 추출하고 hazard는 현재 배치의 완료 런만 사용한다."""
@@ -122,6 +133,7 @@ def surv_update(net, opt_surv, buf: deque | list | dict, cfg, device, steps: int
     ms_sum, fl_sum, total_n, skipped = 0.0, 0.0, 0, 0
     was_fast = net.fast
     net.fast = False
+    clip_target = _SurvClipTarget(net)
     try:
         for _ in range(steps):
             pick = np.random.choice(len(buf), n_runs, replace=False)
@@ -132,14 +144,23 @@ def surv_update(net, opt_surv, buf: deque | list | dict, cfg, device, steps: int
                               dtype=torch.float32, device=device)
             sc = torch.tensor(np.concatenate([np.full(len(x[0]), x[2], np.int64) for x in items]),
                               dtype=torch.long, device=device)
+            has_w = any(len(x) > 3 for x in items)
+            sw = (torch.tensor(np.concatenate([np.full(len(x[0]), float(x[3]) if len(x) > 3 else 1.0, np.float32) for x in items]),
+                               dtype=torch.float32, device=device)
+                  if has_w else None)
             with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=cfg.learner_bf16 and device.type == "cuda"):
                 g = net.forward_all(vb)[3]["g"]
-            so = net.surv_head(g.detach().float())
-            l_sb = F.binary_cross_entropy_with_logits(so[:, :SURV_MILESTONES], sy)
-            l_sc = F.cross_entropy(so[:, SURV_MILESTONES:], sc)
+            so = net.surv_logits(g.detach().float(), vb["macro"])
+            if sw is None:
+                l_sb = F.binary_cross_entropy_with_logits(so[:, :SURV_MILESTONES], sy)
+                l_sc = F.cross_entropy(so[:, SURV_MILESTONES:], sc)
+            else:
+                w_norm = sw / sw.sum().clamp_min(1e-6)
+                l_sb = (F.binary_cross_entropy_with_logits(so[:, :SURV_MILESTONES], sy, reduction="none").mean(-1) * w_norm).sum()
+                l_sc = (F.cross_entropy(so[:, SURV_MILESTONES:], sc, reduction="none") * w_norm).sum()
             opt_surv.zero_grad(set_to_none=True)
             (l_sb + l_sc).backward()
-            bad = guarded_step(net.surv_head, opt_surv, cfg.max_grad_norm)
+            bad = guarded_step(clip_target, opt_surv, cfg.max_grad_norm)
             skip = int(guarded_step.last_bad_host if guarded_step.last_bad_host is not None else bad.item())
             skipped += skip
             if not skip:
@@ -242,8 +263,9 @@ def aux_steps(cfg, *,
     return AuxResult(ppg_stats, ppg_buf, phi_stats, phi_steps, wp_steps, wp_loss, wp_rounds, surv_stats, distill_stats)
 
 
-def hazard_loss(logits, floor, last, died):
-    """승리하면 이후 모든 층의 사망률은 0이다. 마지막 열은 승리 조건부 클리어 층을 예측한다."""
+def hazard_loss(logits, floor, last, died, weight=None):
+    """승리하면 이후 모든 층의 사망률은 0이다. 마지막 열은 승리 조건부 클리어 층을 예측한다.
+    weight가 주어지면 런 길이 역확률(IPS, w = L / k_s) 가중 평균으로 단명 패배런 과다 추출 편향을 제거한다."""
     x = logits[:, SURV_MILESTONES:-1].float()
     t = torch.arange(x.size(1), device=x.device)
     died_b = died[:, None].bool()
@@ -253,8 +275,14 @@ def hazard_loss(logits, floor, last, died):
     win_m = ~died.bool()
     y_cf = ((last.float() - 49.0) / 5.0).clamp(0.0, 1.0)
     cf = F.binary_cross_entropy_with_logits(logits[:, -1].float(), y_cf, reduction="none")
-    cf_loss = (cf * win_m).sum() / win_m.sum().clamp_min(1)
-    return (loss * mask).sum() / mask.sum().clamp_min(1) + 0.25 * cf_loss
+    if weight is None:
+        cf_loss = (cf * win_m).sum() / win_m.sum().clamp_min(1)
+        return (loss * mask).sum() / mask.sum().clamp_min(1) + 0.25 * cf_loss
+    w = weight.to(device=x.device, dtype=torch.float32)
+    wm = mask.float() * w[:, None]
+    ww = win_m.float() * w
+    cf_loss = (cf * ww).sum() / ww.sum().clamp_min(1e-6)
+    return (loss * wm).sum() / wm.sum().clamp_min(1e-6) + 0.25 * cf_loss
 
 
 @torch.no_grad()
@@ -308,23 +336,33 @@ def hazard_update(net, opt, buf, cfg, device, *, max_frames=2048):
     ends = np.repeat(buf["ends"], sizes, axis=0)
     lasts, deaths = torch.as_tensor(ends, device=device).T
     floors = torch.as_tensor(rag.header[:, 7], device=device)
+    raw_w = buf.get("weights")
+    weights = (torch.as_tensor(np.repeat(raw_w, sizes), device=device, dtype=torch.float32)
+               if raw_w is not None and not np.all(raw_w == 1.0) else None)
+    macro = torch.as_tensor(macro_rows(rag.header, rag.modes()), device=device) if net.cfg.survival_split_ooc else None
     features = buf.get("features")
     if features is None:
         features = _hazard_features(net, rag, cfg, device, max_frames, np.arange(len(rag)))
+    clip_target = _SurvClipTarget(net)
     total = count = start = 0
     sums = torch.zeros(2, device=device)
     for n in np.add.reduceat(sizes, np.arange(0, len(sizes), 32)).tolist():
         sl = slice(start, start + n)
         start += n
         y = targets[sl]
-        z = net.surv_head(features[sl])
+        w_sl = None if weights is None else weights[sl]
+        z = net.surv_logits(features[sl], None if macro is None else macro[sl])
         valid = y >= 0
         ms = F.binary_cross_entropy_with_logits(z[:, :4], y.clamp_min(0), reduction="none")
-        ms = (ms * valid).sum() / valid.sum().clamp_min(1)
-        fl = hazard_loss(z, floors[sl], lasts[sl], deaths[sl])
+        if w_sl is None:
+            ms = (ms * valid).sum() / valid.sum().clamp_min(1)
+        else:
+            vm = valid.float() * w_sl[:, None]
+            ms = (ms * vm).sum() / vm.sum().clamp_min(1e-6)
+        fl = hazard_loss(z, floors[sl], lasts[sl], deaths[sl], weight=w_sl)
         opt.zero_grad(set_to_none=True)
         (ms + fl).backward()
-        bad = guarded_step(net.surv_head, opt, cfg.max_grad_norm)
+        bad = guarded_step(clip_target, opt, cfg.max_grad_norm)
         if not int(guarded_step.last_bad_host if guarded_step.last_bad_host is not None else bad.item()):
             sums += torch.stack((ms.detach(), fl.detach()))
             count += 1

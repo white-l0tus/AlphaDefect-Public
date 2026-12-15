@@ -59,7 +59,7 @@ class BucketNet(CUDAGraphActorRunner):
             net = copy(net)
             net._modules = net._modules.copy()
             for name in ("value_mlp", "value_mlp_m", "value_pub", "value_pub_hl",
-                         "value_hl", "value_hl_m", "value_aux", "surv_head"):
+                         "value_hl", "value_hl_m", "value_aux", "surv_head", "surv_head_m"):
                 if name in net._modules:
                     setattr(net, name, _FP32Head(getattr(net, name)))
         super().__init__(net, buckets)

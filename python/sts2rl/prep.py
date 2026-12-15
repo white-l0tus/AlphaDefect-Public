@@ -262,10 +262,13 @@ def dedup_fix_actions(trajs: list[dict], data: Ragged, actions: np.ndarray, dd: 
 
 def pack_hazard(buf):
     """리스트는 준비 프로세스에서 통째로 직렬화된다. 연속 배열로 합쳐 기존 공유 메모리에 둔다."""
-    return dict(rag=Ragged.concat([x[0] for x in buf]),
-                sizes=np.array([len(x[0]) for x in buf], np.int64),
-                targets=np.array([x[1] if x[1] is not None else [-1.] * 4 for x in buf], np.float32),
-                ends=np.array([[x[2], int(x[3])] for x in buf], np.int64))
+    out = dict(rag=Ragged.concat([x[0] for x in buf]),
+               sizes=np.array([len(x[0]) for x in buf], np.int64),
+               targets=np.array([x[1] if x[1] is not None else [-1.] * 4 for x in buf], np.float32),
+               ends=np.array([[x[2], int(x[3])] for x in buf], np.int64))
+    if any(len(x) > 4 for x in buf):
+        out["weights"] = np.array([float(x[4]) if len(x) > 4 else 1.0 for x in buf], np.float32)
+    return out
 
 
 def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "off", run_dir: Path | None = None, want_wp: bool = False,
@@ -331,21 +334,24 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
         if item.get("phi_label"):
             phi_fresh.append(item["phi_label"])
         surv_rag = item.pop("surv_ragged", None)
-        if (cfg.model.survival_mode == "hazard" and cfg.model.survival_head and cfg.survival_coef > 0
-                and surv_rag is not None and len(surv_rag)):
-            # 중간 구간의 마지막 층은 생존이 확정되지 않았다. 완료 런의 균등 표본만 사용한다.
-            label = survival_label(item)
-            if label is not None:
-                y = label[0].copy()
-                start_act = int(item.get("start_act") or 0)
-                if start_act > 0:
-                    y[:start_act] = -1.0
-                last = int(item.get("floor", surv_rag.header[-1, 7]) or 0)
-                new_surv.append((surv_rag, y, max(0, min(last, SURV_BINS - 2)), not bool(item.get("win"))))
-        elif cfg.model.survival_mode != "hazard" and surv_rag is not None and cfg.model.survival_head and cfg.survival_coef > 0:
-            lb_s = survival_label(item)
-            if lb_s is not None:
-                new_surv.append((surv_rag, lb_s[0], lb_s[1]))
+        if surv_rag is not None and len(surv_rag) and cfg.model.survival_head and cfg.survival_coef > 0:
+            run_w = (min(float(max(int(item.get("run_len") or len(surv_rag)), len(surv_rag))) / len(surv_rag),
+                         float(cfg.survival_ips_cap))
+                     if cfg.survival_ips else 1.0)
+            if cfg.model.survival_mode == "hazard":
+                # 중간 구간의 마지막 층은 생존이 확정되지 않았다. 완료 런의 균등 표본만 사용한다.
+                label = survival_label(item)
+                if label is not None:
+                    y = label[0].copy()
+                    start_act = int(item.get("start_act") or 0)
+                    if start_act > 0:
+                        y[:start_act] = -1.0
+                    last = int(item.get("floor", surv_rag.header[-1, 7]) or 0)
+                    new_surv.append((surv_rag, y, max(0, min(last, SURV_BINS - 2)), not bool(item.get("win")), run_w))
+            else:
+                lb_s = survival_label(item)
+                if lb_s is not None:
+                    new_surv.append((surv_rag, lb_s[0], lb_s[1], run_w))
         # 版本差为负（回退之后作废时间线上的轨迹，版本号比现在大）也算过旧（决策记录 196）
         item["fresh"] = (version - item["vers"] >= 0) & (version - item["vers"] <= cfg.max_policy_lag)
         if cfg.long_keep_steps and item["len"] >= cfg.long_keep_steps:      # 超长局整份入训，不按过旧丢（用户，2026-11-07）

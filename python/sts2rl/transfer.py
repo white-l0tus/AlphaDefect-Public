@@ -68,6 +68,15 @@ def init_weights(net, cfg):
             state.update({k: target[k] for k in keys})
         else:
             heads[head] = "이식"
+    surv_m_keys = {k for k in target if k.startswith("surv_head_m.")}
+    if surv_m_keys:
+        if surv_m_keys.isdisjoint(state):
+            heads["surv_head_m"] = "surv_head에서 복제"
+            for k in surv_m_keys:
+                src_k = "surv_head." + k[len("surv_head_m."):]
+                state[k] = state[src_k].clone() if src_k in state else target[k]
+        else:
+            heads["surv_head_m"] = "이식"
     expand_tactical_state(state, target)
     net.load_state_dict(state, strict=True)
     if heads.get("surv_head") == "이식" and net.cfg.survival_mode == "hazard" and old and old.get("survival_mode", "softmax") == "softmax":

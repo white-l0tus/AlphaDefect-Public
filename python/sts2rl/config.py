@@ -122,6 +122,9 @@ class TrainConfig:
     pub_val_coef: float = 0.5
     # V4-E 생존 곡선 보조 손실 계수(model.survival_head): 마일스톤 BCE 평균 + 사망 층 CE, 결과를 아는 런(train.survival_label)의 단계만. 0이면 끔(헤드가 있어도 손실 없음)
     survival_coef: float = 0.0
+    # 완료 런 고정 k_s=24프레임 추출의 역길이(24/L) 편향을 Horvitz-Thompson 가중(w = min(L/k_s, cap))으로 제거한다.
+    survival_ips: bool = True
+    survival_ips_cap: float = 250.0
     vf_coef: float = 0.5
     max_grad_norm: float = 1.0
     # 只读价值诊断：独立哈希抽样，不消费训练 RNG，不改 loss/目标/优化器。
@@ -750,7 +753,7 @@ class TrainConfig:
                         else type(getattr(cfg.model, f.name)))
             p.add_argument("--model-" + f.name.replace("_", "-"), type=arg_type, default=None)
         p.add_argument("--survival-mode", dest="model_survival_mode", choices=("softmax", "hazard"))
-        for flag in ("combat_aux_v5", "cand_room_head", "cand_room_detach", "combat_aux_v5_detach"):
+        for flag in ("combat_aux_v5", "cand_room_head", "cand_room_detach", "combat_aux_v5_detach", "survival_split_ooc"):
             p.add_argument("--" + flag.replace("_", "-"), dest="model_" + flag, type=_parse_bool, nargs="?", const=True)
         p.add_argument("--public-value-hl", dest="model_public_value_hl", type=_parse_bool, nargs="?", const=True)
         p.add_argument("--engine")
@@ -862,7 +865,9 @@ class TrainConfig:
         out = dataclasses.asdict(self)
         if not self.model.char_adapter:
             del out["model"]["char_adapter"]
-        for key in ("cx_lr_mult", "cx_weight_decay", "cx_start"):
+        if not self.model.survival_split_ooc:
+            del out["model"]["survival_split_ooc"]
+        for key in ("cx_lr_mult", "cx_weight_decay", "cx_start", "survival_ips", "survival_ips_cap"):
             if out[key] == getattr(TrainConfig, key):
                 del out[key]
         for key in ("slot_mix", "anchor_ckpts"):

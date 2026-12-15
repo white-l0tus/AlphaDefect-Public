@@ -278,7 +278,7 @@ class PolicyRunner:
                     if "v_pub_hl" in want:
                         out["v_pub_hl"] = net.value_pub_hl(g).float().softmax(-1) @ net.hl_centers.float()
                     if "surv" in want:
-                        out["surv"] = net.surv_head(g)
+                        out["surv"] = net.surv_logits(g, bd["macro"])
             else:
                 out = {k: extra[k] for k in ("v_pub", "v_pub_hl", "surv", "aux") if k in extra}
                 out["v"] = v_priv

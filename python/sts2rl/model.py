@@ -165,6 +165,7 @@ class ModelConfig:
     # 켜고 막 올린 순간 출력이 꺼진 것과 같다. 학습 쪽은 dc 뒤 맨 끝 그룹 "tc", Muon 제외(optim_setup)
     tactical_calc: int = 0
     survival_mode: str = "softmax"
+    survival_split_ooc: bool = False  # True면 비전투(macro) 생존 예측을 전용 surv_head_m으로 분기한다.
     combat_aux_v5: bool = False
     cand_room_head: bool = False
     cand_room_detach: bool = True
@@ -859,13 +860,16 @@ class PolicyValueNet(nn.Module):
             raise ValueError(f"survival_mode={cfg.survival_mode!r}")
         if cfg.survival_head and cfg.survival_mode == "hazard":
             reset_hazard(self)
-        if cfg.combat_aux_v5 or cfg.cand_room_head:
+        if cfg.combat_aux_v5 or cfg.cand_room_head or (cfg.survival_head and cfg.survival_split_ooc):
             # 새 헤드 생성이 뒤에서 초기화되는 모듈의 난수열을 바꾸지 않게 한다.
             with torch.random.fork_rng(devices=[]):
                 if cfg.combat_aux_v5:
                     self.value_aux_v5 = _risk_head(d, 2)
                 if cfg.cand_room_head:
                     self.cand_room = _risk_head(2 * d, 4)
+                if cfg.survival_head and cfg.survival_split_ooc:
+                    self.surv_head_m = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, SURV_MILESTONES + SURV_BINS))
+                    self.surv_head_m.load_state_dict(self.surv_head.state_dict())
         _features.ATTEND = cfg.macro_attend
         _features.XMEM = cfg.xmem_attn
         _features.DOMAIN_CALC = cfg.domain_calc
@@ -1484,7 +1488,7 @@ class PolicyValueNet(nn.Module):
                 extra["cand_room"] = room
         if export_public:
             if self.cfg.survival_head and not skip_aux:
-                extra["surv"] = self.surv_head(g.detach())
+                extra["surv"] = self.surv_logits(g.detach(), b["macro"])
             return logits, self.value_pub(g).squeeze(-1), None, extra
 
         # 价值：全局表示 + 抽牌堆顶部的特权汇总（按真实位置加权，顶部权重大）
@@ -1521,13 +1525,20 @@ class PolicyValueNet(nn.Module):
         if fh is not None:
             extra["fh"] = fh        # [候选行, fh_dims]，行序同 cand_step / cand_slot
         if self.cfg.survival_head and not (ppo and self.cfg.survival_mode == "hazard"):  # [B, 4 + SURV_BINS] 앞 4개 마일스톤, 뒤는 사망 층 또는 조건부 위험률
-            extra["surv"] = self.surv_head(g.detach() if self.cfg.survival_mode == "hazard" else g)
+            extra["surv"] = self.surv_logits(g.detach() if self.cfg.survival_mode == "hazard" else g, b["macro"])
         extra["g"] = g      # 主干的全局表示（跳过稳赢战斗的结果头读它的 detach 副本，见 CombatOutcomeHeads）
         if rec is not None:
             extra["rcy_l1"] = rec["l1"]     # 第一遍的对数几率（学习端据此记“回灌改了多少”）
         if self.cfg.public_value_head and not self.training and not private_value:
             value = extra["v_pub"]
         return logits, value, self.phi_mlp(g).squeeze(-1), extra
+
+    def surv_logits(self, g: torch.Tensor, macro: torch.Tensor | None = None) -> torch.Tensor:
+        if self.cfg.survival_split_ooc:
+            if macro is None:
+                raise ValueError("survival_split_ooc=True에는 macro 마스크가 필요하다")
+            return _split(self.surv_head, self.surv_head_m, g, macro, SURV_MILESTONES + SURV_BINS)
+        return self.surv_head(g)
 
     def forward_infer(self, b: dict) -> tuple[torch.Tensor, torch.Tensor]:
         """推理专用的前向（搜索、评测；2026-11-16，tools/pimc_infer.py）：只算策略对数几率与价值，与 forward 的这两项逐位相同。
@@ -2017,3 +2028,6 @@ def decode_surv_softmax_renorm(surv_logits, floor):
 def reset_hazard(net):
     net.surv_head[-1].weight[SURV_MILESTONES:].zero_()
     net.surv_head[-1].bias[SURV_MILESTONES:].fill_(-4.6)
+    if hasattr(net, "surv_head_m"):
+        net.surv_head_m[-1].weight[SURV_MILESTONES:].zero_()
+        net.surv_head_m[-1].bias[SURV_MILESTONES:].fill_(-4.6)

@@ -87,9 +87,19 @@ def load_resume_weights(net, blob):
         for name, flag in (("value_aux_v5", "combat_aux_v5"), ("cand_room", "cand_room_head"), ("cx", "char_adapter")):
             if hasattr(net, name) and not old.get(flag):
                 expected.update(name + "." + k for k in getattr(net, name).state_dict())
+        clone_surv_ooc = False
+        if hasattr(net, "surv_head_m") and not any(k.startswith("surv_head_m.") for k in state):
+            expected |= {"surv_head_m." + k for k in net.surv_head_m.state_dict()}
+            clone_surv_ooc = True
+        elif not hasattr(net, "surv_head_m") and any(k.startswith("surv_head_m.") for k in state):
+            state = {k: v for k, v in state.items() if not k.startswith("surv_head_m.")}
+            print("재개: 망에 비전투 생존 헤드(survival_split_ooc)가 없어 검사점의 surv_head_m. 층을 버린다", flush=True)
         missing, unexpected = net.load_state_dict(state, strict=False)
         if set(missing) != expected or unexpected:
             raise RuntimeError(f"체크포인트 불일치: missing={missing}, unexpected={unexpected}")
+        if clone_surv_ooc:
+            net.surv_head_m.load_state_dict(net.surv_head.state_dict())
+            print("재개: survival_split_ooc 웜스타트 — surv_head 가중치를 surv_head_m으로 복제 초기화", flush=True)
     else:
         load_state(net, blob["state"], blob.get("content_names"))
     if hazard_transition(net, blob):
@@ -245,6 +255,12 @@ def load_resume(net, opt, groups: list, cfg, ckpt: Path, device, vocab_n: int) -
             name = "surv_head.2." + key
             if name in ema_loaded:
                 ema_loaded[name] = torch.cat((ema_loaded[name][:4], p.detach()[4:]))
+    if ema_loaded and hasattr(net, "surv_head_m") and not any(k.startswith("surv_head_m.") for k in ema_loaded):
+        ema_loaded = dict(ema_loaded)
+        for k in net.surv_head_m.state_dict():
+            src = "surv_head." + k
+            if src in ema_loaded:
+                ema_loaded["surv_head_m." + k] = ema_loaded[src].clone()
     if cn_remap is not None and ema_loaded is not None and "content_proj.weight" in ema_loaded:
         ema_loaded = {**ema_loaded, "content_proj.weight": cn_remap(ema_loaded["content_proj.weight"])}
         print("滑动平均权重：内容先验的列按特征名对齐", flush=True)
@@ -334,12 +350,31 @@ def hazard_transition(net, blob):
 def restore_surv(net, opt_surv, blob):
     if opt_surv is None or not blob or not blob.get("opt_surv"):
         return
-    opt_surv.load_state_dict(blob["opt_surv"])
+    saved = blob["opt_surv"]
+    saved_n = sum(len(g["params"]) for g in saved.get("param_groups", ()))
+    cur_n = sum(len(g["params"]) for g in opt_surv.param_groups)
+    if saved_n == cur_n:
+        opt_surv.load_state_dict(saved)
+    elif saved_n > 0 and cur_n > saved_n and len(saved.get("param_groups", ())) == 1 and len(opt_surv.param_groups) == 1:
+        # surv_head(4개) → surv_head + surv_head_m(8개) 확장 재개: 앞쪽 surv_head 옵티마이저 상태만 승계하고 새 헤드는 초기화한다.
+        params = opt_surv.param_groups[0]["params"]
+        for i in range(saved_n):
+            if i in saved["state"]:
+                opt_surv.state[params[i]] = {
+                    k: (v.to(params[i].device).clone() if torch.is_tensor(v) else v)
+                    for k, v in saved["state"][i].items()
+                }
+        print(f"opt_surv 확장 재개: 기존 {saved_n}개 상태 승계, 신규 {cur_n - saved_n}개 초기화", flush=True)
+    else:
+        print(f"opt_surv 파라미터 수 불일치({saved_n} → {cur_n}): opt_surv 상태를 새로 시작한다", flush=True)
+        return
     if hazard_transition(net, blob):
-        for p in net.surv_head[-1].parameters():
-            for v in opt_surv.state.get(p, {}).values():
-                if torch.is_tensor(v) and v.shape == p.shape:
-                    v[4:].zero_()
+        heads = [net.surv_head] + ([net.surv_head_m] if hasattr(net, "surv_head_m") else [])
+        for h in heads:
+            for p in h[-1].parameters():
+                for v in opt_surv.state.get(p, {}).values():
+                    if torch.is_tensor(v) and v.shape == p.shape:
+                        v[4:].zero_()
 
 
 INFER_DROP_KEYS = frozenset({

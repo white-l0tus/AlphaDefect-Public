@@ -143,6 +143,9 @@ STEPPER_RULES = (
     # 생존 헤드(model.survival_head): 형식 호환을 위해 주 그룹 surv 에 두되 주 스텝에서는 뺀다(opt.no_step_params, 부록 D.1).
     # 밟는 것은 rank 0 의 opt_surv(survival_coef > 0 일 때). survival_coef = 0 이거나 rank ≠ 0 이면 소유자는 NONE(아무도 밟지 않는다)
     StepperRule("surv_head.", SURV, lambda cfg: cfg.model.survival_head, lambda cfg, rank: rank == 0 and cfg.survival_coef > 0, True),
+    # 비전투 전용 생존 헤드(model.survival_split_ooc): 주 그룹 배열을 건드리지 않도록 in_layout=False, rank 0 의 opt_surv 전용 소유.
+    StepperRule("surv_head_m.", SURV, lambda cfg: cfg.model.survival_head and cfg.model.survival_split_ooc,
+                lambda cfg, rank: rank == 0 and cfg.survival_coef > 0, False),
 )
 # B-2 수정 뒤에는 StepperRule("phi_mlp.", PHI, lambda cfg: cfg.phi_detach and cfg.phi_coef > 0, ..., True) 가 여기에 들어오고
 # LEGACY_DUAL 의 phi_mlp 줄을 지운다(설계서 4.5절, 5.4절 W3-E).
@@ -163,6 +166,7 @@ LEGACY_DUAL = (
 # plan_ownership 이, 전용 옵티마이저가 없거나 그 파라미터를 갖지 않으면 verify_ownership 이 OwnershipError 를 낸다.
 DEDICATED = (
     ("surv_head.", SURV, lambda cfg, rank: bool(cfg.model.survival_head and cfg.survival_coef > 0 and rank == 0)),
+    ("surv_head_m.", SURV, lambda cfg, rank: bool(cfg.model.survival_head and cfg.model.survival_split_ooc and cfg.survival_coef > 0 and rank == 0)),
 )
 
 
@@ -223,7 +227,7 @@ SWITCH_SELECT = {
     "uc": (_prefix("uc_"),),                                                            # 아키텍처 1(uc_in 가중치는 Muon)
     "xm": (_prefix("xm_"),),
     "ts": (_prefix("ts_"),),
-    "surv": (_prefix("surv_"),),                                                        # 생존 헤드(소유자는 STEPPER_RULES)
+    "surv": (_prefix("surv_head."),),                                                   # 생존 헤드(소유자는 STEPPER_RULES; surv_head_m은 주 그룹 밖)
 }
 # 공개 가치 HL 헤드: 망에 value_pub_hl 이 있을 때 맨 끝 그룹. switch_groups_of 의 pub_hl 조건과 같은지는 시작 단언이 본다.
 PUB_HL = ("pub_hl", (_mods("value_pub_hl"),))

@@ -524,7 +524,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                       "fp32": torch.float32, "bf16": torch.bfloat16}[cfg.ddp_grad_dtype]
         # hazard는 PPO 손실과 무관하다. None 기울기 때문에 매번 flags.tolist()로 동기화하지 않는다.
         params = (p for name, p in net.named_parameters()
-                  if not (cfg.model.survival_mode == "hazard" and name.startswith("surv_head.")))
+                  if not (cfg.model.survival_mode == "hazard" and name.startswith(("surv_head.", "surv_head_m."))))
         sync = ddp.FlatGradSync(params, grad_dtype)
     if rank == 0:
         publish(net, weights_path, version, progress, shaping(), pub_extra())
