@@ -286,6 +286,9 @@ def side_updates(pipe, rank, net, opt, muon, device, full=False, phi=False, surv
     if surv and not full:
         for p in net.surv_head.parameters():
             dist.broadcast(p.detach(), 0)
+        if hasattr(net, "surv_head_m"):
+            for p in net.surv_head_m.parameters():
+                dist.broadcast(p.detach(), 0)
     if net.cfg.value_hl:
         dist.broadcast(net.hl_beta, 0)
 
