@@ -340,15 +340,23 @@ class V5BatchCounts(namedtuple("V5BatchCounts", (*BatchCounts._fields, "risk", "
     anchor = BatchCounts.anchor
 
 
-def batch_counts(b, device, *, v5=False):
-    layout = V5BatchCounts if v5 else BatchCounts
+class HpDistBatchCounts(namedtuple("HpDistBatchCounts", (*V5BatchCounts._fields, "hp_dist"))):
+    """combat_hp_dist 학습에서만 쓴다. V5 열 뒤에 종료 HP 라벨이 있는 행 수를 붙인다."""
+    __slots__ = ()
+    anchor = BatchCounts.anchor
+
+
+def batch_counts(b, device, *, v5=False, hp_dist=False):
+    layout = HpDistBatchCounts if hp_dist else V5BatchCounts if v5 else BatchCounts
     if b is None:
         counts = torch.zeros(len(layout._fields), device=device)
         dist.all_reduce(counts)
         return layout(*counts.unbind())
     weight = b["ppo_w"]
     extra = tuple((b[k][:, 0] > 0).sum() if k in b else weight.new_zeros(())
-                  for k in ("risk_y", "room_y")) if v5 else ()
+                  for k in ("risk_y", "room_y")) if v5 or hp_dist else ()
+    if hp_dist:
+        extra += ((b["hp_end_y"] >= 0).sum(),)
     counts = torch.stack(
         (
             weight.sum(),
@@ -377,9 +385,11 @@ def host_count_columns(data, per_step):
     cols = [per_step["ppo_w"], per_step["ppo_klw"], macro_rows(header, data.modes()),
             header[:, 1] == int(DecisionKind.MAP), per_step["aux_m"] if "aux_m" in per_step else np.zeros(n, np.float32),
             per_step["ppo_vw"] if "ppo_vw" in per_step else np.ones(n, np.float32)]
-    if "risk_y" in per_step or "room_y" in per_step:
+    if "risk_y" in per_step or "room_y" in per_step or "hp_end_y" in per_step:
         cols.extend(per_step[k][:, 0] > 0 if k in per_step else np.zeros(n, bool)
                     for k in ("risk_y", "room_y"))
+    if "hp_end_y" in per_step:
+        cols.append(per_step["hp_end_y"] >= 0)
     out = np.empty((n, len(cols)), np.float64)
     for j, c in enumerate(cols):
         c = np.asarray(c)

@@ -13,7 +13,7 @@ from .prep_worker import PrepProcessPipeline
 
 
 # 梯度分解（诊断）：主干 = 编码器与各类嵌入、汇总、绑定网络等策略和价值共用的部分；这些前缀是各个头与只进价值头的特权通道
-_HEAD_PREFIX = ("cand_mlp", "value_mlp", "value_hl", "value_aux", "value_pub", "surv_head", "phi_mlp", "fh_", "ca_", "priv_", "fut_", "act_emb", "cand_id_emb", "cand_feat", "none_ref", "cand_v19")
+_HEAD_PREFIX = ("cand_mlp", "value_mlp", "value_hl", "value_aux", "value_pub", "surv_head", "hp_dist_head", "phi_mlp", "fh_", "ca_", "priv_", "fut_", "act_emb", "cand_id_emb", "cand_feat", "none_ref", "cand_v19")
 
 
 def grad_decomp_step(net, terms: dict, acc: dict) -> None:

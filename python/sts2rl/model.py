@@ -171,6 +171,11 @@ class ModelConfig:
     cand_room_detach: bool = True
     combat_aux_v5_detach: bool = True
     char_adapter: int = 0  # 캐릭터별 병렬 어댑터 폭, 0이면 끔
+    # 전투 종료 HP 분포 헤드: 공개 전역 표현 g에서 이번 전투가 끝날 때의 HP를 1 HP 단위 범주로 예측한다.
+    # 0번 칸은 사망 전용이고 1번부터가 생존 HP다(마지막 칸은 그 이상 전부). detach=True면 트렁크를 건드리지 않는 탐침이 된다.
+    combat_hp_dist: bool = False
+    combat_hp_dist_detach: bool = False
+    hp_dist_bins: int = 256
 # ---------------------------------------------------------------- 동결 구역 부속 끝: ModelConfig
 
 
@@ -197,6 +202,7 @@ PLE_TOK_COLS = ((0, 1, 2, 16, 17, 18, 19, 3), (0, 1, 2, 6, 7, 8, 16, 17), (0, 5,
 PLE_CAND_COLS = ((4, 5, 6, 8, 9, 10, 11, 12), (0, 1, 2, 3, 4, 5, 6, 7))
 SURV_MILESTONES = 4                          # 1막 보스, 2막 보스, 3막 보스1, 최종 클리어
 SURV_BINS = 56                               # 사망 층 0–54 + 클리어(55)
+HP_DIST_BINS = 256                           # 전투 종료 HP: 사망(0) + 생존 HP 1–254 + 255 이상(255). hp_dist_bins의 기본값과 같다
 # ---------------------------------------------------------------- 동결 구역 부속 끝: 아키텍처 상수
 
 
@@ -860,7 +866,9 @@ class PolicyValueNet(nn.Module):
             raise ValueError(f"survival_mode={cfg.survival_mode!r}")
         if cfg.survival_head and cfg.survival_mode == "hazard":
             reset_hazard(self)
-        if cfg.combat_aux_v5 or cfg.cand_room_head or (cfg.survival_head and cfg.survival_split_ooc):
+        if cfg.combat_hp_dist and cfg.hp_dist_bins < 2:
+            raise ValueError(f"hp_dist_bins={cfg.hp_dist_bins}는 2 이상이어야 한다(사망 칸 + 생존 칸)")
+        if cfg.combat_aux_v5 or cfg.cand_room_head or (cfg.survival_head and cfg.survival_split_ooc) or cfg.combat_hp_dist:
             # 새 헤드 생성이 뒤에서 초기화되는 모듈의 난수열을 바꾸지 않게 한다.
             with torch.random.fork_rng(devices=[]):
                 if cfg.combat_aux_v5:
@@ -870,6 +878,8 @@ class PolicyValueNet(nn.Module):
                 if cfg.survival_head and cfg.survival_split_ooc:
                     self.surv_head_m = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, SURV_MILESTONES + SURV_BINS))
                     self.surv_head_m.load_state_dict(self.surv_head.state_dict())
+                if cfg.combat_hp_dist:
+                    self.hp_dist_head = _risk_head(d, cfg.hp_dist_bins)
         _features.ATTEND = cfg.macro_attend
         _features.XMEM = cfg.xmem_attn
         _features.DOMAIN_CALC = cfg.domain_calc
@@ -1486,6 +1496,8 @@ class PolicyValueNet(nn.Module):
                 if room_rows is not None and not feat.shape[0]:
                     room = room.sum(0).expand(B, -1)
                 extra["cand_room"] = room
+            if self.cfg.combat_hp_dist:     # 공개 표현 g만 읽는다(비공개 토큰을 섞지 않아 추론에서도 같은 값)
+                extra["hp_dist"] = self.hp_dist_head(g.detach() if self.cfg.combat_hp_dist_detach else g)
         if export_public:
             if self.cfg.survival_head and not skip_aux:
                 extra["surv"] = self.surv_logits(g.detach(), b["macro"])
@@ -2022,6 +2034,16 @@ def decode_surv_softmax_renorm(surv_logits, floor):
     f = _floor_indices(x, floor)
     p = x.masked_fill(torch.arange(x.size(-1), device=x.device) < f, -torch.inf).softmax(-1)
     return (p.gather(-1, f) * (f < SURV_BINS - 1)).squeeze(-1)
+
+
+def decode_hp_dist(logits):
+    """전투 종료 HP 분포 로짓 → (전투 사망 확률, 생존 조건부 기대 HP, 기대 HP 점수).
+    점수는 사망을 −100으로 친 기대값이다. 생존 질량은 1 − p_die와 같지만, p_die가 1에 가까울 때 float32 뺄셈이 유효숫자를 잃으므로 생존 칸을 직접 더한다."""
+    probs = logits.float().softmax(-1)
+    p_die = probs[..., 0]
+    exp_hp_all = (probs * torch.arange(probs.size(-1), device=probs.device, dtype=probs.dtype)).sum(-1)
+    exp_hp_surv = exp_hp_all / probs[..., 1:].sum(-1).clamp_min(1e-8)
+    return p_die, exp_hp_surv, -100.0 * p_die + exp_hp_all
 
 
 @torch.no_grad()

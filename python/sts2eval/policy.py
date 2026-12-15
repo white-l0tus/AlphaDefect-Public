@@ -161,7 +161,7 @@ def assert_not_bf16_grid(x: torch.Tensor, what: str, min_n: int = 32) -> bool:
 class PolicyOut:
     logits: np.ndarray              # float32 [N, W]. 무효·중복 후보는 -inf
     value: np.ndarray               # float32 [N]. 계약의 value_head
-    extras: dict = field(default_factory=dict)      # 요청한 것만: "v", "v_pub", "v_pub_hl", "surv", "aux", "probs", "g"
+    extras: dict = field(default_factory=dict)      # 요청한 것만: "v", "v_pub", "v_pub_hl", "surv", "aux", "probs", "g", "aux_v5", "cand_room", "hp_dist"(로짓 [N, 칸 수])
 
 
 class Greedy:
@@ -180,9 +180,9 @@ class Sample:
 
 GREEDY, MERGED = Greedy(), Merged()
 
-WANTS = ("v", "v_pub", "v_pub_hl", "surv", "aux", "probs", "g", "aux_v5", "cand_room")
+WANTS = ("v", "v_pub", "v_pub_hl", "surv", "aux", "probs", "g", "aux_v5", "cand_room", "hp_dist")
 _SCALARS = ("v", "v_pub", "v_pub_hl", "surv", "aux")
-_HEAD_OF = {name: name for name in (*_SCALARS, "aux_v5", "cand_room")}
+_HEAD_OF = {name: name for name in (*_SCALARS, "aux_v5", "cand_room", "hp_dist")}
 GRID_EVERY = 1000       # 첫 검사 뒤 이 배치마다 한 번 격자 검사
 
 
@@ -284,6 +284,9 @@ class PolicyRunner:
                 out["v"] = v_priv
             if need_risk:
                 out.update({k: extra[k] for k in ("aux_v5", "cand_room") if k in want})
+            if "hp_dist" in want:       # 분포 로짓은 정밀도와 관계없이 공개 표현 g에서 fp32로 계산한다
+                with torch.autocast(self.dev_type, enabled=False):
+                    out["hp_dist"] = net.hp_dist_head(extra["g"].float())
             value = out["v_pub"] if self.contract.value_head == "v_pub" else out["v"]
             self._grid_guard(value, {w: out[w] for w in want if w in _SCALARS})
             lg = logits.float()

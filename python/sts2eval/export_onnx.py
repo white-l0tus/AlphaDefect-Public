@@ -16,7 +16,7 @@ class PublicExport(torch.nn.Module):
         self.outputs = ["logits", "v_pub"]
         if not skip_aux:
             for name, enabled in (("surv", net.cfg.survival_head), ("aux_v5", net.cfg.combat_aux_v5),
-                                  ("cand_room", net.cfg.cand_room_head)):
+                                  ("cand_room", net.cfg.cand_room_head), ("hp_dist", net.cfg.combat_hp_dist)):
                 if enabled:
                     self.outputs.append(name)
 

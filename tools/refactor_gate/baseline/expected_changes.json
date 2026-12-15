@@ -152,7 +152,7 @@
   }
  },
  "sts2rl.actor:_finish": {
-  "reason": "설계서 4.4·5.3절 Wave 2B: _finish() 의 종국 정산(⑤ 퍼텐셜 종국 정산, 승리 보상, 마일스톤 환급, 연속 보스 연습·단판 전투 정산)을 문장 순서 그대로 actor_rewards.settle_terminal(cfg, t, final, win, t.mode == MODE_RUN) 한 줄로 바꿨다. 나머지 본문(생존 프레임 추출의 전역 np.random.choice 포함) 불변. F6 비트 동일. + Hard-case Slice B: hard-case·대체 런의 항목에만 hard_case / hc_fallback 키를 붙인다 / Gate 1 U0 슬롯 표지 전달·모드별 전투 종료 보정·슬롯별 집계",
+  "reason": "설계서 4.4·5.3절 Wave 2B: _finish() 의 종국 정산(⑤ 퍼텐셜 종국 정산, 승리 보상, 마일스톤 환급, 연속 보스 연습·단판 전투 정산)을 문장 순서 그대로 actor_rewards.settle_terminal(cfg, t, final, win, t.mode == MODE_RUN) 한 줄로 바꿨다. 나머지 본문(생존 프레임 추출의 전역 np.random.choice 포함) 불변. F6 비트 동일. + Hard-case Slice B: hard-case·대체 런의 항목에만 hard_case / hc_fallback 키를 붙인다 / Gate 1 U0 슬롯 표지 전달·모드별 전투 종료 보정·슬롯별 집계 / combat_hp_dist 전투 종료 HP 분포 헤드(라벨·계수·최적화 그룹), 끄면 기존 V5와 비트 동일",
   "inventoried": true,
   "fields": [
    "globals"
@@ -160,7 +160,7 @@
   "globals_diff": {
    "_steps": [
     "func:_steps:94a704049824e053",
-    "func:_steps:e5a0579e326a6b4f"
+    "func:_steps:440546e0e3ec95f4"
    ]
   },
   "record": {
@@ -174,7 +174,7 @@
     "Zone": "class:Zone",
     "_prof_key": "func:_prof_key:ed564a9e12ab2050",
     "_put": "func:_put:90e1a4aaf0a8be06",
-    "_steps": "func:_steps:e5a0579e326a6b4f",
+    "_steps": "func:_steps:440546e0e3ec95f4",
     "bool": "class:builtins.bool",
     "boss_score": "func:boss_score:6cad11b6185a8093",
     "dict": "class:builtins.dict",
@@ -192,7 +192,7 @@
   }
  },
  "sts2rl.actor:_steps": {
-  "reason": "Gate 1 U0 슬롯 표지 전달·모드별 전투 종료 보정·슬롯별 집계",
+  "reason": "Gate 1 U0 슬롯 표지 전달·모드별 전투 종료 보정·슬롯별 집계 / combat_hp_dist 전투 종료 HP 분포 헤드(라벨·계수·최적화 그룹), 끄면 기존 V5와 비트 동일",
   "inventoried": true,
   "fields": [
    "code",
@@ -200,8 +200,8 @@
   ],
   "globals_diff": {},
   "record": {
-   "code": "e5a0579e326a6b4fca96f9a76790e16f90a095b5ac3b1dd5ff515c5938ebdfc9",
-   "ast": "a2bb40d03b201d7b8d0a7f20b094046997e3c8eb031f4e898cb687984a07013e",
+   "code": "440546e0e3ec95f418318d870fba73757f4c0ee10be42815240a71be9a26f85c",
+   "ast": "b9a8cc93b410e196ae67f05d6b0dcf7dd3bd8d7af01d3bb8c674ab760df4a2f8",
    "defaults": "7689cd8172f7b2e15617384320c2aa122d026bc62cb766d04e4032aa5fee0c5e",
    "globals": {
     "MODE_RUN": "val:int:e79e418e48623569",
@@ -292,7 +292,7 @@
   }
  },
  "sts2rl.actor:send_segment": {
-  "reason": "Hard-case Slice B: hard-case 런의 중간 분할에만 start_act, hard_case 키를 붙인다 / Gate 1 U0 슬롯 표지 전달·모드별 전투 종료 보정·슬롯별 집계",
+  "reason": "Hard-case Slice B: hard-case 런의 중간 분할에만 start_act, hard_case 키를 붙인다 / Gate 1 U0 슬롯 표지 전달·모드별 전투 종료 보정·슬롯별 집계 / combat_hp_dist 전투 종료 HP 분포 헤드(라벨·계수·최적화 그룹), 끄면 기존 V5와 비트 동일",
   "inventoried": true,
   "fields": [
    "globals"
@@ -300,7 +300,7 @@
   "globals_diff": {
    "_steps": [
     "func:_steps:94a704049824e053",
-    "func:_steps:e5a0579e326a6b4f"
+    "func:_steps:440546e0e3ec95f4"
    ]
   },
   "record": {
@@ -310,7 +310,7 @@
    "globals": {
     "_prof_key": "func:_prof_key:ed564a9e12ab2050",
     "_put": "func:_put:90e1a4aaf0a8be06",
-    "_steps": "func:_steps:e5a0579e326a6b4f",
+    "_steps": "func:_steps:440546e0e3ec95f4",
     "float": "class:builtins.float",
     "len": "builtin:builtins.len"
    }
@@ -445,7 +445,7 @@
   }
  },
  "sts2rl.ddp:batch_counts": {
-  "reason": "v5 PPO 선택 후보 계산·전역 레이블 수 집계 및 생존 표본의 공유 메모리 전송·분산 인코딩",
+  "reason": "v5 PPO 선택 후보 계산·전역 레이블 수 집계 및 생존 표본의 공유 메모리 전송·분산 인코딩 / combat_hp_dist 전투 종료 HP 분포 헤드(라벨·계수·최적화 그룹), 끄면 기존 V5와 비트 동일",
   "inventoried": true,
   "fields": [
    "code",
@@ -454,6 +454,10 @@
    "globals"
   ],
   "globals_diff": {
+   "HpDistBatchCounts": [
+    null,
+    "class:HpDistBatchCounts"
+   ],
    "V5BatchCounts": [
     null,
     "class:V5BatchCounts"
@@ -464,12 +468,13 @@
    ]
   },
   "record": {
-   "code": "11a95748a10a12dad183c8d3fe65423d0ece16dc3b5125ea9e557ace83faf4b2",
-   "ast": "e41d390fee0119f0b39f361a7bb31ef76cf6b8f417e771120cadf960a85ed9b1",
-   "defaults": "1b5b5e3734daf5f319f4408196c8422f70ae3cc706c372f72952208edc93983a",
+   "code": "8ec88cc4ec9046c8720f93a16d3d788b84756be56a03f60850edeb8c94f3b296",
+   "ast": "5d267c38dd685b0152ce29b912c88f2f8dfd702813747b054dcb7f5d8bd5cccc",
+   "defaults": "3977a1d18466ac8da8979f01aca3ec571d0ad6291f211f7d6ba81f441801c9d2",
    "globals": {
     "BatchCounts": "class:BatchCounts",
     "DecisionKind": "class:DecisionKind",
+    "HpDistBatchCounts": "class:HpDistBatchCounts",
     "V5BatchCounts": "class:V5BatchCounts",
     "dist": "module:torch.distributed",
     "float": "class:builtins.float",
@@ -505,7 +510,7 @@
   }
  },
  "sts2rl.ddp:host_count_columns": {
-  "reason": "v5 PPO 선택 후보 계산·전역 레이블 수 집계 및 생존 표본의 공유 메모리 전송·분산 인코딩",
+  "reason": "v5 PPO 선택 후보 계산·전역 레이블 수 집계 및 생존 표본의 공유 메모리 전송·분산 인코딩 / combat_hp_dist 전투 종료 HP 분포 헤드(라벨·계수·최적화 그룹), 끄면 기존 V5와 비트 동일",
   "inventoried": true,
   "fields": [
    "code",
@@ -519,8 +524,8 @@
    ]
   },
   "record": {
-   "code": "cbce6dd75073878e695244597e1788d6e821b2f2754a0b2368a28fbe6a050399",
-   "ast": "128fea13328a5567f93ef63dce18f69f2c8303efe6c3f89134c3c09227ff3d54",
+   "code": "977874a4f04969f3f77db3577f5bad6a26cd90d7dd80c7c059497cf48e97548e",
+   "ast": "f552ac801e920de01f97117d4c90fc2b788ce125237353931b4a68c8b5dc8e32",
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {
     "DecisionKind": "class:DecisionKind",
@@ -825,8 +830,9 @@
   }
  },
  "sts2rl.model:load_state": {
-  "reason": "Gate 1 U0 전술 스키마 v2 생성·가중치 이식 / Gate 1 U1 캐릭터 어댑터 선택, 인코더 라우팅 및 U0 체크포인트 호환",
+  "reason": "Gate 1 U0 전술 스키마 v2 생성·가중치 이식 / Gate 1 U1 캐릭터 어댑터 선택, 인코더 라우팅 및 U0 체크포인트 호환 / combat_hp_dist 전투 종료 HP 분포 헤드(라벨·계수·최적화 그룹), 끄면 기존 V5와 비트 동일",
   "inventoried": true,
+  "at": "sts2rl.model_state:load_state",
   "fields": [
    "code",
    "ast",
@@ -835,7 +841,7 @@
   "globals_diff": {
    "_NEW_HEADS": [
     "val:dict:c3a32e56cd20cb6b",
-    "val:dict:877a2d6961294d8d"
+    "val:dict:9e5b3a97422966bb"
    ],
    "expand_tactical_state": [
     null,
@@ -848,7 +854,7 @@
    "defaults": "985724c7f290d926cab6af67e12a8fb95dc84b7a71f019e2f4468b37bfb5733e",
    "globals": {
     "RuntimeError": "class:builtins.RuntimeError",
-    "_NEW_HEADS": "val:dict:877a2d6961294d8d",
+    "_NEW_HEADS": "val:dict:9e5b3a97422966bb",
     "_REMAP_SEEN": "state:set",
     "any": "builtin:builtins.any",
     "checkpoint_content_names": "func:checkpoint_content_names:7b05ec6266fda7cb",
@@ -861,8 +867,7 @@
     "torch": "module:torch",
     "tuple": "class:builtins.tuple"
    }
-  },
-  "at": "sts2rl.model_state:load_state"
+  }
  },
  "sts2rl.muon:select": {
   "reason": "설계서 4.5절 ①·7절: muon.select 의 제외 접두사 인자화. deny=None 이면 optim_setup.muon_deny()(STEPPER_RULES 접두사 + MUON_DENY_PREFIX, MUON_DENY_SUFFIX)를 읽는다. 결과 집합·순서는 기준선과 같다(F3, test_optim_ownership.py). train 이름공간의 muon_select 정체성만 바뀐다.",
@@ -1064,6 +1069,53 @@
   },
   "at": "sts2rl.prep_worker:_prep_proc_main"
  },
+ "sts2rl.train:align_opt_groups": {
+  "reason": "combat_hp_dist 전투 종료 HP 분포 헤드(라벨·계수·최적화 그룹), 끄면 기존 V5와 비트 동일",
+  "inventoried": true,
+  "at": "sts2rl.optim_setup:align_opt_groups",
+  "fields": [
+   "code",
+   "ast",
+   "globals"
+  ],
+  "globals_diff": {
+   "V5_GROUPS": [
+    null,
+    "val:tuple:000108dc438f9d40"
+   ],
+   "any": [
+    null,
+    "builtin:builtins.any"
+   ],
+   "enumerate": [
+    null,
+    "class:builtins.enumerate"
+   ],
+   "set": [
+    null,
+    "class:builtins.set"
+   ]
+  },
+  "record": {
+   "code": "42eea649e4882dd9ebb9db54ecf643214e1a3a215cce18ec186bd53fb311c042",
+   "ast": "b981e534d74ac59a3763a8b7dd149b8c4605737e40e38f657b6fcbd5ee93417d",
+   "defaults": "f66a4d735cb6f7e61b6a5febea9e5a7c1c58349d00b17eade21f7bc15f675d8c",
+   "globals": {
+    "SystemExit": "class:builtins.SystemExit",
+    "V5_GROUPS": "val:tuple:000108dc438f9d40",
+    "any": "builtin:builtins.any",
+    "dict": "class:builtins.dict",
+    "enumerate": "class:builtins.enumerate",
+    "len": "builtin:builtins.len",
+    "list": "class:builtins.list",
+    "print": "builtin:builtins.print",
+    "range": "class:builtins.range",
+    "set": "class:builtins.set",
+    "sum": "builtin:builtins.sum",
+    "zip": "class:builtins.zip"
+   }
+  }
+ },
  "sts2rl.train:build_teacher": {
   "reason": "Gate 1 U0 슬롯별 교사와 선형 KL 감쇠·통계 기록",
   "inventoried": true,
@@ -1224,6 +1276,32 @@
    }
   },
   "at": "sts2rl.advantage:fight_end_center"
+ },
+ "sts2rl.train:grad_decomp_step": {
+  "reason": "combat_hp_dist 전투 종료 HP 분포 헤드(라벨·계수·최적화 그룹), 끄면 기존 V5와 비트 동일",
+  "inventoried": true,
+  "at": "sts2rl.train_stats:grad_decomp_step",
+  "fields": [
+   "globals"
+  ],
+  "globals_diff": {
+   "_HEAD_PREFIX": [
+    "val:tuple:e4cbe6f8ea188f74",
+    "val:tuple:c6a4ab2a1dfa8657"
+   ]
+  },
+  "record": {
+   "code": "2e471b8379e83f2d39830a3ab469813717df65556f1158d2890ced5e6ace9a71",
+   "ast": "666db178581562df1f10375719a5074de3c06d341760dd4bf235bc99c28098ad",
+   "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
+   "globals": {
+    "F": "module:torch.nn.functional",
+    "_HEAD_PREFIX": "val:tuple:c6a4ab2a1dfa8657",
+    "float": "class:builtins.float",
+    "torch": "module:torch",
+    "zip": "class:builtins.zip"
+   }
+  }
  },
  "sts2rl.train:load_resume_weights": {
   "reason": "Gate 1 U0 전술 스키마 v2 생성·가중치 이식 / Gate 1 U1 캐릭터 어댑터 선택, 인코더 라우팅 및 U0 체크포인트 호환",
@@ -1585,7 +1663,7 @@
   }
  },
  "sts2rl.train:switch_groups_of": {
-  "reason": "Gate 1 U1 캐릭터 어댑터 선택, 인코더 라우팅 및 U0 체크포인트 호환",
+  "reason": "Gate 1 U1 캐릭터 어댑터 선택, 인코더 라우팅 및 U0 체크포인트 호환 / combat_hp_dist 전투 종료 HP 분포 헤드(라벨·계수·최적화 그룹), 끄면 기존 V5와 비트 동일",
   "inventoried": true,
   "at": "sts2rl.optim_setup:switch_groups_of",
   "fields": [
@@ -1596,7 +1674,7 @@
   "globals_diff": {
    "TAIL_GROUPS": [
     null,
-    "val:tuple:5a054bf06ee8f952"
+    "val:tuple:a21c59737bc0bd32"
    ],
    "V5_GROUPS": [
     "val:tuple:0e8d3a2c60b0b84e",
@@ -1609,7 +1687,7 @@
    "defaults": "c6054df016ae44ce4871c972ec8790aa928c4f2deea3d38f9c3b1ffb8577b2f2",
    "globals": {
     "SWITCH_GROUPS": "val:tuple:8d6c6c296ae45bab",
-    "TAIL_GROUPS": "val:tuple:5a054bf06ee8f952",
+    "TAIL_GROUPS": "val:tuple:a21c59737bc0bd32",
     "all": "builtin:builtins.all"
    }
   }

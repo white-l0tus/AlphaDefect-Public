@@ -123,8 +123,8 @@ def _reference(net, cfg, rank: int) -> dict:
         dc = [p for n, p in net.named_parameters() if n.startswith("dc.")]
         ids = {id(p) for p in dc}
         ns["groups"] = [[p for p in ns["groups"][0] if id(p) not in ids]] + list(ns["groups"][1:]) + [dc]
-    # v5의 두 독립 헤드만 주 그룹에서 빼 꼬리·별도 클립 그룹으로 옮긴다.
-    for prefix in ("value_aux_v5.", "cand_room."):
+    # v5의 독립 헤드(hp_dist 포함)만 주 그룹에서 빼 꼬리·별도 클립 그룹으로 옮긴다.
+    for prefix in ("value_aux_v5.", "cand_room.", "hp_dist_head."):
         tail = [p for n, p in net.named_parameters() if n.startswith(prefix)]
         if tail:
             ids = {id(p) for p in tail}

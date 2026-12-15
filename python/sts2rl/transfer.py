@@ -59,7 +59,8 @@ def init_weights(net, cfg):
 
     heads = {}
     old = blob.get("config", {}).get("model", {})
-    for head, flag in (("surv_head", "survival_head"), ("value_aux_v5", "combat_aux_v5"), ("cand_room", "cand_room_head"), ("cx", "char_adapter")):
+    for head, flag in (("surv_head", "survival_head"), ("value_aux_v5", "combat_aux_v5"), ("cand_room", "cand_room_head"),
+                       ("hp_dist_head", "combat_hp_dist"), ("cx", "char_adapter")):
         keys = {k for k in target if k.startswith(head + ".")}
         if not keys:
             continue

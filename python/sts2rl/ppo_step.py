@@ -4,6 +4,8 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
+from .model import decode_hp_dist
+
 
 def hl_consts(edges: torch.Tensor) -> tuple[float, float, float]:
     """hl_target 要的三个主机常数 (下端, 上端, 桶宽)。edges 是建网时定好、训练中不变的缓冲（model.hl_edges）：
@@ -84,6 +86,38 @@ def risk_loss(pred, labels, normalizer=None):
         loss = loss + F.smooth_l1_loss(pred[:, 1], hp, beta=0.05, reduction="none")
         loss = loss + F.binary_cross_entropy_with_logits(pred[:, 3], labels[:, 3], reduction="none")
     return (loss * mask).sum() / (mask.sum().clamp_min(1) if normalizer is None else normalizer)
+
+
+def hp_dist_target(y, bins: int = 256, sigma: float = 1.0):
+    """전투 종료 HP 라벨 → 범주 분포 [..., bins].
+
+    y == 0(사망)은 0번 칸의 원-핫이다. y ≥ 1(생존)은 1..bins−1번 칸 안에서만 절단한 HL-Gauss(경계 0.5, 1.5, …)이고 sigma ≤ 0이면 원-핫이다.
+    두 사건은 서로의 칸에 질량을 주지 않는다. y < 0(라벨 없음)인 행은 전부 0이다."""
+    y = y.long().clamp(max=bins - 1)
+    hard = F.one_hot(y.clamp_min(0), bins).float()
+    if sigma <= 0:
+        return hard * (y >= 0)[..., None]
+    edges = torch.arange(bins, device=y.device, dtype=torch.float32) + 0.5
+    cdf = torch.erf((edges - y[..., None].float()) / (sigma * 2 ** 0.5))
+    mass = cdf[..., 1:] - cdf[..., :-1]
+    soft = F.pad(mass / mass.sum(-1, keepdim=True).clamp_min(1e-12), (1, 0))
+    return torch.where((y >= 1)[..., None], soft, hard * (y == 0)[..., None])
+
+
+def hp_dist_loss(logits, y, denom=None, sigma: float = 1.0):
+    """라벨이 있는 행(y ≥ 0)의 교차 엔트로피 합 / denom. denom은 risk_loss의 normalizer와 같다: 분산 학습은 전역 라벨 수 / 랭크 수,
+    None이면 이 배치의 라벨 수. 라벨이 하나도 없는 샤드에서도 그래디언트 연결은 유지한다."""
+    ce = -(hp_dist_target(y, logits.size(-1), sigma) * F.log_softmax(logits.float(), dim=-1)).sum(-1)
+    m = (y >= 0).float()
+    return (ce * m).sum() / (m.sum().clamp_min(1) if denom is None else denom)
+
+
+@torch.no_grad()
+def hp_dist_stats(logits, y, loss_sum):
+    """기록용 합계 [라벨 행 수, 교차 엔트로피 합, 생존 행 수, 생존 HP 절대 오차 합, 예측 사망 확률 합, 실제 사망 수]."""
+    p_die, hp, _ = decode_hp_dist(logits)
+    m, alive = (y >= 0).float(), (y >= 1).float()
+    return torch.stack((m.sum(), loss_sum, alive.sum(), ((hp - y).abs() * alive).sum(), (p_die * m).sum(), (y == 0).float().sum()))
 
 
 def room_predictions(pred, b, actions, *, selected_rows=None):

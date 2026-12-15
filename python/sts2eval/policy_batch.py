@@ -46,7 +46,7 @@ class BucketNet(CUDAGraphActorRunner):
         has_surv = bool(getattr(net.cfg, "survival_head", False))
         if surv and not has_surv:
             raise ValueError("surv=True: 이 체크포인트에는 생존 헤드(model.survival_head)가 없습니다")
-        self.skip_v5 = bool(getattr(net.cfg, "combat_aux_v5", False) or getattr(net.cfg, "cand_room_head", False))
+        self.skip_v5 = any(getattr(net.cfg, k, False) for k in ("combat_aux_v5", "cand_room_head", "combat_hp_dist"))
         self.surv = has_surv if surv is None else bool(surv)
         self.bf16 = policy.precision == Precision.BF16_TRUNK
         self.value_mode = policy.contract.value_head if value_mode == "contract" else value_mode

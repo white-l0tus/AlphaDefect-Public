@@ -11,7 +11,7 @@ import torch.nn as nn
 from .content import legacy_content_names, remap_columns
 
 # 新增的头 → 旧检查点没有它时从哪个头复制（None 为保持随机初始化）
-_NEW_HEADS = {"cx.": None, "value_aux_v5.": None, "cand_room.": None, "rcy_": None, "feat_v29.": None, "cand_v29.": None, "phi_mlp.": None, "cand_mlp_m.": "cand_mlp.", "value_mlp_m.": "value_mlp.", "boss_emb.": None, "move_in.": None, "move_out.": None,
+_NEW_HEADS = {"cx.": None, "value_aux_v5.": None, "cand_room.": None, "hp_dist_head.": None, "rcy_": None, "feat_v29.": None, "cand_v29.": None, "phi_mlp.": None, "cand_mlp_m.": "cand_mlp.", "value_mlp_m.": "value_mlp.", "boss_emb.": None, "move_in.": None, "move_out.": None,
               "feat_x.": None, "cand_feat_x.": None, "content_proj.": None, "feat_c.": None, "pool_n": None,
               "priv_enc.": None, "priv_roll.": None, "feat_v11.": None,
               "feat_v13.": None, "bind_pw_in.": None, "bind_pw_out.": None, "bind_pool_in.": None, "bind_pool_out.": None,

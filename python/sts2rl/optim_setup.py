@@ -68,7 +68,8 @@ SWITCH_GROUPS = (("fut", "future_content"), ("hl", "value_hl"), ("aux", "combat_
                  ("uc", "unified_cand"), ("xm", "xmem_attn"), ("ts", "typed_stem"), ("surv", "survival_head"))
 
 
-V5_GROUPS = (("aux_v5", "combat_aux_v5", "value_aux_v5."), ("cand_room", "cand_room_head", "cand_room."))
+V5_GROUPS = (("aux_v5", "combat_aux_v5", "value_aux_v5."), ("cand_room", "cand_room_head", "cand_room."),
+             ("hp_dist", "combat_hp_dist", "hp_dist_head."))
 TAIL_GROUPS = V5_GROUPS + (("cx", "char_adapter", "cx."),)
 
 
@@ -94,7 +95,17 @@ def align_opt_groups(sd: dict, old_x: list[str], new_x: list[str], sizes: list[i
         names = [f"b{i}" for i in range(nb)] + old_x
         byname = dict(zip(names, sd["param_groups"]))
         pgs, state, nid = [], {}, 0
-        for n in [f"b{i}" for i in range(nb)] + [x for x in new_x if x in byname]:
+        kept = [x for x in new_x if x in byname]
+        # V5 보조 헤드 그룹은 마지막 cx 앞에 끼어든다(cx가 있는 검사점에서 새 V5 헤드를 켤 때). 그 자리에 빈 상태의 그룹을 만든다
+        mid = {x for i, x in enumerate(new_x) if x not in byname and any(y in byname for y in new_x[i + 1:])}
+        if not mid <= {n for n, _, _ in V5_GROUPS}:
+            mid = set()
+        for n, size in zip([f"b{i}" for i in range(nb)] + new_x, sizes):
+            if n in mid:
+                pgs.append({**byname["b0"], "params": list(range(nid, nid + size)), **(fresh or {})}); nid += size
+                continue
+            if n not in byname:
+                continue
             g = dict(byname[n]); ids = []
             for pid in g["params"]:
                 if pid in sd["state"]:
@@ -104,8 +115,7 @@ def align_opt_groups(sd: dict, old_x: list[str], new_x: list[str], sizes: list[i
         sd = {"state": state, "param_groups": pgs}
         print(f"{tag or '优化器'}：可开关参数组 {old_x} → {new_x}，状态按名字对齐（去掉 {[x for x in old_x if x not in new_x]}）", flush=True)
         # 新开的组若排在保留的组之前，要等补组后按新顺序排：只有 new_x 里新开的都排在保留的之后时才能直接补在末尾
-        kept = [x for x in new_x if x in byname]
-        if new_x[:len(kept)] != kept:
+        if [x for x in new_x if x not in mid][:len(kept)] != kept:
             raise SystemExit(f"可开关参数组的新顺序 {new_x} 不能在保留的 {kept} 之后直接补齐，需要手工迁移优化器状态")
     else:
         sd = {"state": dict(sd["state"]), "param_groups": [dict(g) for g in sd["param_groups"]]}
@@ -151,7 +161,7 @@ STEPPER_RULES = (
 # LEGACY_DUAL 의 phi_mlp 줄을 지운다(설계서 4.5절, 5.4절 W3-E).
 
 # Muon 이 모양 조건을 만족해도 Adam 에 남기는 Linear 모듈 경로(muon.select 의 제외 조건). STEPPER_RULES 의 접두사도 제외된다(muon_deny).
-MUON_DENY_PREFIX = ("ca_", "value_pub.", "value_pub_hl.", "dc.", "tc.", "value_aux_v5.", "cand_room.", "cx.")       # dc.·tc.: 계산기의 0 초기화 사영(Adam 꼬리 그룹 "dc", "tc"; 폭 24·16 은 Muon 하한 64 미만이라 지금은 안 걸리지만 폭을 늘리는 날 조용한 소유권 이동을 막는다)
+MUON_DENY_PREFIX = ("ca_", "value_pub.", "value_pub_hl.", "dc.", "tc.", "value_aux_v5.", "cand_room.", "hp_dist_head.", "cx.")       # dc.·tc.: 계산기의 0 초기화 사영(Adam 꼬리 그룹 "dc", "tc"; 폭 24·16 은 Muon 하한 64 미만이라 지금은 안 걸리지만 폭을 늘리는 날 조용한 소유권 이동을 막는다)
 MUON_DENY_SUFFIX = ("_v29",)
 
 # 알려진 이중 소유(B-2): (접두사, 추가 소유자, 그 옵티마이저가 만들어지는 조건(cfg, rank)). 계획의 소유자는 MAIN·MUON 그대로이고
@@ -246,6 +256,7 @@ OWN_CLIP = (
     # 분리된 헤드의 큰 기울기가 전역 클리핑으로 정책 업데이트를 줄이지 않게 한다.
     ("group", "aux_v5", lambda cfg: cfg.model.combat_aux_v5, False),
     ("group", "cand_room", lambda cfg: cfg.model.cand_room_head, False),
+    ("group", "hp_dist", lambda cfg: cfg.model.combat_hp_dist, False),
 )
 
 if tuple(SWITCH_SELECT) != tuple(n for n, _ in SWITCH_GROUPS):     # 표끼리의 일치는 임포트 때 확정
@@ -551,7 +562,7 @@ def finish_optimizers(net, opt, cfg, plan: OwnershipPlan, groups: list, ca_param
         if cfg.model.char_adapter and "cx" not in old:
             opt.param_groups[-1]["cx_start"] = blob.get("version", 0)
         for name, group in zip(plan.group_names(), opt.param_groups):
-            if name in ("aux_v5", "cand_room") and name not in old:
+            if name in ("aux_v5", "cand_room", "hp_dist") and name not in old:
                 group["v5_start"] = blob.get("version", 0)
     if cfg.model.char_adapter:
         group = opt.param_groups[-1]  # TAIL_GROUPS의 마지막 그룹

@@ -1262,6 +1262,9 @@ def _steps(t: Trajectory, boot: float, after=None, model=None) -> dict:
     if model and (model.combat_aux_v5 or model.cand_room_head):
         from .actor_labels import risk_labels
         co.update(risk_labels(t.obs[s:], after, model.combat_aux_v5, model.cand_room_head and t.mode == MODE_RUN))
+    if model and model.combat_hp_dist:
+        from .actor_labels import hp_dist_labels
+        co["hp_end_y"] = hp_dist_labels(t.obs[s:], after)
     return {**t.slot_tags, **co, "aux_m": aux_m, "aux_win": aux_win, "aux_hp": aux_hp, "mode": t.mode, "macro": np.array([t.mode == MODE_RUN and is_macro(o) for o in t.obs[s:]], bool),
             "phi": np.array(t.phi[s:], np.float32), "ragged": Ragged.from_obs(t.obs[s:], np.full(len(t.obs) - s, t.mode)),
             "actions": np.array(t.actions[s:], np.int64), "logp": np.array(t.logp[s:], np.float32),

@@ -198,6 +198,7 @@ class EvalContract:
         heads |= {"aux"} if mc.combat_aux else set()
         heads |= {"aux_v5"} if mc.combat_aux_v5 else set()
         heads |= {"cand_room"} if mc.cand_room_head else set()
+        heads |= {"hp_dist"} if mc.combat_hp_dist else set()
         steps_fight = _cfg_get(cfg, "max_steps_fight")
         vals = dict(character=str(character), game_version=blob.get("catalog_version"), obs_format=int(blob["obs_format"]),
                     route_summary=bool(_cfg_get(cfg, "route_summary")), loop_cut=bool(_cfg_get(cfg, "loop_cut")),

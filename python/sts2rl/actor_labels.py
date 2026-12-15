@@ -5,7 +5,7 @@ from collections import Counter
 import numpy as np
 
 from .actor_obs import _enemy_left
-from .model import CO_POT_SLOTS, held_potion_ids
+from .model import CO_POT_SLOTS, HP_DIST_BINS, held_potion_ids
 
 
 def combat_aux_labels(obs: list, after) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -174,3 +174,30 @@ def risk_labels(obs, after, combat=True, room=True):
     if room:
         rooms[start:, 0] = -1
     return out
+
+
+def hp_dist_labels(obs, after) -> np.ndarray:
+    """전투 종료 HP 분포 헤드(model.combat_hp_dist)의 스텝별 라벨 hp_end_y(int16, 스텝당 2바이트).
+    -1 라벨 없음(비전투, 막힘, 끝을 모르는 전투), 0 전투 사망, 1–255 전투가 끝났을 때의 HP(255 이상은 255).
+    전투 경계와 유효 조건은 risk_labels와 같다."""
+    n = len(obs)
+    y = np.full(n, -1, np.int16)
+    i = 0
+    while i < n:
+        if not obs[i].header[11]:
+            i += 1
+            continue
+        key = obs[i].header[7], obs[i].header[23]
+        j = i + 1
+        while j < n and obs[j].header[11] and (obs[j].header[7], obs[j].header[23]) == key:
+            j += 1
+        end = obs[j] if j < n else after
+        if (end is not None and not end.stuck and end.hp is not None
+                and (end.done or not end.header[11] or (end.header[7], end.header[23]) != key)):
+            if end.done and not end.victory:
+                y[i:j] = 0
+            else:       # 최종 승리 프레임의 hp는 연출상 0이라 마지막 결정 프레임의 hp를 쓴다
+                hp = obs[j - 1].hp if end.done else end.hp
+                y[i:j] = min(HP_DIST_BINS - 1, max(1, int(hp)))
+        i = j
+    return y

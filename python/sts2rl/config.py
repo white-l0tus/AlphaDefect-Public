@@ -675,6 +675,9 @@ class TrainConfig:
     acting_weights: str = "y"
     combat_aux_v5_coef: float = 0.05
     cand_room_coef: float = 0.1
+    # 전투 종료 HP 분포 헤드(model.combat_hp_dist): 교차 엔트로피 계수, HL-Gauss 표준편차(HP 단위, 0 이하면 원-핫)
+    combat_hp_dist_coef: float = 0.05
+    combat_hp_dist_sigma: float = 1.0
     obs_format: int = 0
     game_version: str = "v0.114.0"
     init_weights_from: str = ""
@@ -753,7 +756,8 @@ class TrainConfig:
                         else type(getattr(cfg.model, f.name)))
             p.add_argument("--model-" + f.name.replace("_", "-"), type=arg_type, default=None)
         p.add_argument("--survival-mode", dest="model_survival_mode", choices=("softmax", "hazard"))
-        for flag in ("combat_aux_v5", "cand_room_head", "cand_room_detach", "combat_aux_v5_detach", "survival_split_ooc"):
+        for flag in ("combat_aux_v5", "cand_room_head", "cand_room_detach", "combat_aux_v5_detach", "survival_split_ooc",
+                     "combat_hp_dist", "combat_hp_dist_detach"):
             p.add_argument("--" + flag.replace("_", "-"), dest="model_" + flag, type=_parse_bool, nargs="?", const=True)
         p.add_argument("--public-value-hl", dest="model_public_value_hl", type=_parse_bool, nargs="?", const=True)
         p.add_argument("--engine")
@@ -873,6 +877,13 @@ class TrainConfig:
         for key in ("slot_mix", "anchor_ckpts"):
             if not out[key]:
                 del out[key]
+        if not self.model.combat_hp_dist:      # 켠 실행은 계수·칸 수까지 그대로 남긴다
+            for key in ("combat_hp_dist", "combat_hp_dist_detach", "hp_dist_bins"):
+                if out["model"][key] == getattr(ModelConfig, key):
+                    del out["model"][key]
+            for key in ("combat_hp_dist_coef", "combat_hp_dist_sigma"):
+                if out[key] == getattr(TrainConfig, key):
+                    del out[key]
         if self.model.cand_room_detach:
             del out["model"]["cand_room_detach"]
         if self.model.combat_aux_v5_detach:

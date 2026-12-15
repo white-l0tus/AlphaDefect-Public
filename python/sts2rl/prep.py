@@ -508,6 +508,8 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
     for key, enabled, width in (("risk_y", cfg.model.combat_aux_v5, 3), ("room_y", cfg.model.cand_room_head, 4)):
         if enabled:
             per_step[key] = np.concatenate([t[key] if key in t else np.zeros((t["len"], width), np.float32) for t in trajs])
+    if cfg.model.combat_hp_dist:     # 전투 종료 HP 라벨. 비전투 지연 궤적과 옛 수집기에는 없으므로 -1(라벨 없음)
+        per_step["hp_end_y"] = np.concatenate([t["hp_end_y"] if "hp_end_y" in t else np.full(t["len"], -1, np.int16) for t in trajs])
     if want_fh:      # 候选未来读数头的标签：旧采集端、局外步没有，按没有标签算
         fh_get = lambda t, k, shape, dt: (t[k] if t.get(k) is not None and len(t[k]) == t["len"] else np.zeros((t["len"],) + shape, dt))
         per_step["fh_m"] = np.concatenate([fh_get(t, "fh_m", (), bool) for t in trajs]).astype(np.float32) * (~macro)

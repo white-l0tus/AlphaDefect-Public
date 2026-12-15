@@ -68,7 +68,7 @@ from .prep_worker import (  # noqa: F401
     unpack_batch,
 )
 from .ppo_step import (  # noqa: F401
-    TeacherLogitCache, anchor_loss, chosen_cand_rows, future_label_stats, hl_consts, hl_target,
+    TeacherLogitCache, anchor_loss, chosen_cand_rows, future_label_stats, hl_consts, hl_target, hp_dist_loss, hp_dist_stats,
     risk_loss, room_predictions, update_future_scale,
 )
 from .train_stats import _HEAD_PREFIX, _health_groups, grad_decomp_report, grad_decomp_step, macro_diag  # noqa: F401
@@ -635,7 +635,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                     g["lr"] = lr_now * ((cfg.sf_lr or cfg.lr) / cfg.lr if cfg.sf_adam else 1.0) * mult     # 免调度的学习率按同样比例
                 if muon is not None:
                     muon.lr = (cfg.muon_lr or cfg.lr) * lr_now / cfg.lr
-            if cfg.model.combat_aux_v5 or cfg.model.cand_room_head or cfg.model.char_adapter:
+            if cfg.model.combat_aux_v5 or cfg.model.cand_room_head or cfg.model.combat_hp_dist or cfg.model.char_adapter:
                 warmup_v5(opt, cfg, version, lr_now)
             t_learn = time.time()
             if prep_pipe is not None and total_steps + N < cfg.total_steps:      # 还有下一轮：下一批在这一批的 PPO 期间组好，按它实际入训的版本判过旧
@@ -648,6 +648,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
             epochs_done = 0; timing = {}
             co_acc = torch.zeros(4, device=device)    # 结果头：血量交叉熵之和、药水交叉熵之和、训了的小批数、药水标签数
             fh_acc = torch.zeros(2, device=device)    # 未来读数头：归一化均方误差之和、有标签的小批数
+            hp_acc = torch.zeros(6, device=device) if cfg.model.combat_hp_dist else None     # 전투 종료 HP 분포(ppo_step.hp_dist_stats)
             rcy_acc = torch.zeros(3, device=device)   # 回灌（第 26 条）：第二遍对第一遍的 KL 之和、首选相同的比例之和、小批数
             hl_beta_cur = float(net.hl_beta) if cfg.model.value_hl else 0.0
             # 分类头交叉熵的系数（决策记录 261 补记四）：hl_coef_from 给出时从那一版起用 hl_coef_ramp 版从 0 线性升到 hl_coef；
@@ -690,7 +691,8 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
             # L1-e：batch_counts 的计数在主机上按全局下标求和（各进程用同一份数据，判定一致：要么都走主机、要么都 all_reduce）
             v5_counts = cfg.model.combat_aux_v5 or cfg.model.cand_room_head
             if distributed:
-                count_layout = ddp.V5BatchCounts if v5_counts else ddp.BatchCounts
+                count_layout = (ddp.HpDistBatchCounts if cfg.model.combat_hp_dist else
+                                ddp.V5BatchCounts if v5_counts else ddp.BatchCounts)
             host_cols = ddp.host_count_columns(data, per_step) if distributed else None
             # L1-d：只训价值、搜索 KL（另一批也过 gain_gate）时不用主机判定，照原来读 flags；梯度累积时按微批按位 OR 合并掩码
             gain_any = (per_step.get("gain_any") if distributed and gain_gate is not None and not value_only and skl is None
@@ -759,7 +761,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                         if host_cols is not None:       # L1-e：主机算好、随批拷上来的计数（空分片不需要：下面直接跳过）
                             counts = count_layout(*b.pop("_counts").unbind()) if b is not None else None
                         else:
-                            counts = ddp.batch_counts(b, device, v5=v5_counts)
+                            counts = ddp.batch_counts(b, device, v5=v5_counts, hp_dist=cfg.model.combat_hp_dist)
                         if gain_any is not None:
                             gm_mb = b.pop("_gain_mask", None) if b is not None else ddp.gain_rank_mask(gain_any, global_idx, world_size)
                             mb_host["gain"] = (mb_host["gain"] | gm_mb) if (mb_host["gain"] is not None and gm_mb is not None) else None
@@ -843,6 +845,11 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                         pred, labels = room_predictions(ex["cand_room"].float(), b, a, selected_rows=rows)
                         den = counts.room.clamp_min(1) / world_size if distributed else None
                         loss = loss + cfg.cand_room_coef * risk_loss(pred, labels, den)
+                    if cfg.model.combat_hp_dist:
+                        hp_z, hp_y = ex["hp_dist"].float(), b["hp_end_y"]
+                        hp_den = (counts.hp_dist if distributed else (hp_y >= 0).sum()).clamp_min(1) * inv
+                        l_hp = hp_dist_loss(hp_z, hp_y, hp_den, cfg.combat_hp_dist_sigma)
+                        loss = loss + cfg.combat_hp_dist_coef * l_hp
                     if fh_opt is not None:
                         fm_ = b["fh_m"]
                         fm_ = fm_ * (rows >= 0).float()
@@ -956,6 +963,8 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                                 hc_pub_metrics += torch.where(bad > 0, 0.0, torch.stack(((sq * reg_m).sum(), reg_m.sum(), (sq * hc_m).sum(), hc_m.sum())))
                         mb_kl_buf.append(kl_buf_val)
                         acc += row_masked
+                        if hp_acc is not None:
+                            hp_acc += torch.where(bad > 0, 0.0, hp_dist_stats(hp_z.detach(), hp_y, l_hp.detach() * hp_den))
                         if cfg.model.value_hl or cfg.model.combat_aux:
                             acc2 += aux_hl_stats_fn(
                                 bad, R, b["macro"].float(), macro_den, float(row_scale), float(sample_count),
@@ -1001,6 +1010,8 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                     ddp.dist.all_reduce(pub_metrics)
                 if hc_pub_metrics is not None:
                     ddp.dist.all_reduce(hc_pub_metrics)
+                if hp_acc is not None:
+                    ddp.dist.all_reduce(hp_acc)
                 if mb_kls is not None:
                     ddp.dist.all_reduce(mb_kls)
                     mb_kls.mul_(inv)
@@ -1071,6 +1082,10 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                 stats["cand_room_n"] = int((per_step["room_y"][use, 0] > 0).sum())
             if cfg.model.combat_aux_v5:
                 stats["aux_v5_n"] = int((per_step["risk_y"][use, 0] > 0).sum())
+            if hp_acc is not None:      # 전투 종료 HP 분포: 라벨 행 평균 교차 엔트로피, 생존 행의 기대 HP 절대 오차(HP), 예측·실제 사망률
+                n_, ce_, alive_, err_, p_, d_ = hp_acc.tolist()
+                stats |= {"hp_dist_n": int((per_step["hp_end_y"][use] >= 0).sum()), "loss_hp_dist": ce_ / max(n_, 1),
+                          "hp_dist_mae": err_ / max(alive_, 1), "hp_dist_die_p": p_ / max(n_, 1), "hp_dist_die_y": d_ / max(n_, 1)}
             if cfg.model.combat_aux:    # 战斗辅助头：输赢交叉熵、剩余掉血均方误差、平均标签（打赢比例）与平均预测，按有标签的小批平均
                 na_ = max(a2[10], 1)
                 stats |= {"aux_win_loss": a2[6] / na_, "aux_hp_loss": a2[7] / na_, "aux_win_y": a2[8] / na_, "aux_win_p": a2[9] / na_,
