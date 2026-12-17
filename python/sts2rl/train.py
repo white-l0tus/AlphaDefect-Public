@@ -284,6 +284,10 @@ def build_side_models(cfg, net, blob, ema_loaded, device, rank: int) -> SideMode
         raise SystemExit("co_heads는 net.id_emb를 직접 읽는다: 공유 ID 표(shared_id_emb)와 함께 쓸 수 없다")
     if cfg.survival_coef > 0 and not cfg.model.survival_head:
         raise SystemExit("survival_coef > 0에는 model.survival_head=True가 필요하다")
+    try:
+        cfg.check_surv_det()
+    except ValueError as e:
+        raise SystemExit(str(e))
     if rank == 0 and cfg.co_heads:
         co = CombatOutcomeHeads(cfg.model.d).to(device)
         co_opt = torch.optim.Adam(co.parameters(), lr=cfg.co_lr)
@@ -1131,8 +1135,8 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
             post_t0 = time.perf_counter()
             if distributed:
                 cached = distributed_hazard_features(net, mapped.get("new_surv"), cfg, device, rank, world_size)
-                if cached is not None:
-                    surv_buf = dict(surv_buf, features=cached)
+                if cached is not None:      # surv_det_coef > 0이고 쌍이 있으면 {"features", "det_features"}
+                    surv_buf = dict(surv_buf, **(cached if isinstance(cached, dict) else {"features": cached}))
                 del cached
             (ppg_stats, ppg_buf, phi_stats, phi_steps, wp_steps, wp_loss, wp_rounds, surv_stats, distill_stats) = aux_steps(   # M12(aux_phases.py)
                 cfg,

@@ -38,7 +38,7 @@ _HDR = struct.Struct("<4sIQQ")      # 매직, 대역 외 배열 수, 뼈대 바�
 ALIGN = 64                          # 본문 안에서 각 배열의 시작 정렬(받는 쪽 버퍼도 이 경계에 맞춘다)
 MAX_BODY = 1 << 36                  # 이보다 큰 본문은 프로토콜 오류로 본다
 POLL = 0.25                         # 받는 쪽이 정지 신호를 확인하는 주기(초)
-INBAND_KEYS = ("wp", "phi_label", "surv_ragged")
+INBAND_KEYS = ("wp", "phi_label", "surv_ragged", "surv_det")
 _PAD = bytes(ALIGN)
 IOV_MAX = 512                       # sendmsg 한 번에 넘기는 조각 수(리눅스 한도 1024)
 # 대역 외로 보내는 배열의 dtype(고정 표의 번호로 싣는다). 그 밖의 dtype·3 차원 이상·0 차원·빈 배열·C 연속이 아닌 배열·ndarray 의 하위 클래스는

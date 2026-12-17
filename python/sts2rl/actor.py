@@ -1310,16 +1310,20 @@ def _finish(cfg, t: Trajectory, final, out_queue, rank: int) -> bool:
                            else cfg.phi_dmg_weight * ((t.stage2 is not None)
                                                       + (boss_score(t, False, 1.0, first=t.stage2 or 0) if (t.stage2 or 0) < len(t.obs) else 0.0)) / 2),
                      "probe": bool(t.spec.get("probe"))}
-    surv_ragged = None
+    surv_ragged = surv_det = None
     if (t.mode == MODE_RUN and not final.stuck and cfg.model.survival_head and cfg.survival_coef > 0
             and (not t.spec.get("start_act") or cfg.model.survival_mode == "hazard")):
         # V4-E 생존 곡선: 완료된 정규 런 전체(1–3막, 전투+비전투)에서 균등 무작위 최대 24프레임 추출(선택·지연 편향 제거)
         k_s = min(len(t.obs), 24)
         idx_s = np.sort(np.random.choice(len(t.obs), k_s, replace=False))
         surv_ragged = Ragged.from_obs([t.obs[i] for i in idx_s], np.full(k_s, MODE_RUN))
+        if cfg.surv_det_coef > 0:       # L_det: 체인 분류는 연속 프레임이 있는 여기서만 할 수 있다. 난수는 국 번호로 만든 전용 생성기
+            from . import det_chain
+            surv_det = det_chain.run_payload(t.obs, t.actions, cfg.surv_det_pairs_per_run, cfg.surv_det_scope, int(t.gid, 16))
     _put(out_queue, ("traj", rank, {
         **_steps(t, 0.0, final, cfg.model),
         "surv_ragged": surv_ragged,
+        **({"surv_det": surv_det} if surv_det is not None else {}),
         "shaped": t.shaped, "phi_label": phi_label, "hp_shaped": t.hp_shaped, "choices": dict(t.choices),
         "pot_wasted": t.pot_wasted, "deck_shaped": t.deck_shaped,
         "dmg_shaped": t.dmg_shaped, "pot_cost": t.pot_cost, "skip_cost": t.skip_cost, "relic_shaped": t.relic_shaped,

@@ -505,7 +505,7 @@ def build_fh_opt(net, cfg, plan: OwnershipPlan, device):
 def build_opt_surv(net, plan: OwnershipPlan):
     """생존 헤드 전용 AdamW(소유자 SURV, rank 0, survival_coef > 0). 계획에 SURV 가 없으면 None."""
     sv = plan.params(net, SURV)
-    return torch.optim.AdamW(sv, lr=3e-4, weight_decay=0.0) if sv else None
+    return torch.optim.AdamW(sv, lr=3e-4, weight_decay=1e-4) if sv else None
 
 
 def finish_optimizers(net, opt, cfg, plan: OwnershipPlan, groups: list, ca_params: list, blob: dict | None, cn_remap=None) -> tuple:

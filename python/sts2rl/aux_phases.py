@@ -304,13 +304,26 @@ def _hazard_features(net, rag, cfg, device, max_frames, indices):
 
 @torch.no_grad()
 def distributed_hazard_features(net, buf, cfg, device, rank, world_size, max_frames=2048):
-    """모든 랭크가 PPO를 마친 뒤 원래 프레임 순서로 수집한다. 중간에 인코더가 바뀔 수 있으면 로컬로 처리한다."""
+    """모든 랭크가 PPO를 마친 뒤 원래 프레임 순서로 수집한다. 중간에 인코더가 바뀔 수 있으면 로컬로 처리한다.
+    랭크 0은 buf["rag"]의 특징을 돌려준다. surv_det_coef > 0이고 buf에 쌍 프레임(det_rag)이 있으면 그것도 이어서 따로 수집해
+    {"features", "det_features"}로 돌려준다. 수집 여부는 모든 랭크가 똑같이 받는 buf와 cfg로만 정하므로 집합 통신 횟수가 랭크 간에 같고,
+    쌍 프레임이 랭크 수보다 적어 몫이 0인 랭크도 0 행으로 참여한다."""
     if not isinstance(buf, dict) or cfg.ppg_every > 0 or cfg.phi_coef > 0:
         return None
     rag = buf["rag"]
-    n = len(rag)
-    if n < world_size:
+    if len(rag) < world_size:
         return None
+    features = _gather_frames(net, rag, cfg, device, rank, world_size, max_frames)
+    det_rag = buf.get("det_rag")
+    if det_rag is None or getattr(cfg, "surv_det_coef", 0.0) <= 0:
+        return features
+    det_features = _gather_frames(net, det_rag, cfg, device, rank, world_size, max_frames)
+    return {"features": features, "det_features": det_features} if rank == 0 else None
+
+
+@torch.no_grad()
+def _gather_frames(net, rag, cfg, device, rank, world_size, max_frames):
+    n = len(rag)
     # 연속 구간을 배분하고 마지막 조각만 패딩한다. 패딩은 인코더와 손실에 들어가지 않는다.
     width = (n + world_size - 1) // world_size
     start = rank * width
@@ -321,6 +334,72 @@ def distributed_hazard_features(net, buf, cfg, device, rank, world_size, max_fra
     gathered = local.new_empty(world_size * width, net.cfg.d)
     torch.distributed.all_gather_into_tensor(gathered, local)
     return gathered[:n] if rank == 0 else None
+
+
+SURV_DET_HUBER_DELTA = 0.5      # 파일럿 M3(experiments/det_bellman/train_eval.py)의 값
+SURV_DET_EMA_DECAY = 0.95
+
+
+class _DetConsistency:
+    """결정론적 체인 Bellman 일관성 손실(파일럿 M3): Huber_δ=0.5(z(s_t) − sg(z_ema(s_end))), 쌍(와 z4면 열)에 대한 평균.
+
+    z_ema는 surv_head(와 surv_head_m)의 EMA로, 옵티마이저 스텝이 실제로 일어날 때마다 따라간다. 모듈에 등록하지 않고 opt_surv 객체에 매달아
+    버전 사이에 유지하므로 모델 파라미터·state_dict·체크포인트 형식은 그대로다. 저장하지 않는다: 재개하면 복원된 헤드의 복사본에서 다시 시작한다."""
+
+    def __init__(self, net, opt, buf, cfg, device, max_frames):
+        self.net = net
+        self.cols = slice(3, 4) if cfg.surv_det_target == "z3" else slice(0, SURV_MILESTONES)
+        self.heads = [net.surv_head] + ([net.surv_head_m] if net.cfg.survival_split_ooc else [])
+        ema = getattr(opt, "_surv_det_ema", None)
+        if ema is None:
+            ema = opt._surv_det_ema = [{k: p.detach().clone() for k, p in h.named_parameters()} for h in self.heads]
+        self.ema = ema
+        self.pairs = None
+        rag = buf.get("det_rag")
+        if rag is not None:
+            self.pairs = torch.as_tensor(np.array(buf["det_pairs"], np.int64), device=device)
+            self.run = np.asarray(buf["det_run"])
+            self.macro = torch.as_tensor(macro_rows(rag.header, rag.modes()), device=device) if net.cfg.survival_split_ooc else None
+            self.features = buf.get("det_features")
+            if self.features is None:
+                self.features = _hazard_features(net, rag, cfg, device, max_frames, np.arange(len(rag)))
+        self.sum = torch.zeros((), device=device)
+        self.n = 0
+
+    def loss(self, run0: int, run1: int):
+        """런 [run0, run1)에 속한 쌍의 평균 손실과 쌍 수. 쌍이 없으면 (None, 0): 그 스텝에는 항 자체를 더하지 않는다."""
+        if self.pairs is None:
+            return None, 0
+        lo, hi = np.searchsorted(self.run, (run0, run1)).tolist()
+        if lo == hi:
+            return None, 0
+        src, end = self.pairs[lo:hi].unbind(1)
+        m = self.macro
+        z = self.net.surv_logits(self.features[src], None if m is None else m[src])[:, self.cols]
+        with torch.no_grad():
+            g = self.features[end]
+            out = [torch.func.functional_call(h, p, (g,)) for h, p in zip(self.heads, self.ema)]
+            target = (out[0] if m is None else torch.where(m[end][:, None], out[1], out[0]))[:, self.cols]
+        # 확률 공간 Bernoulli KL(p_e ‖ σ(z)): 로짓 공간 Huber 의 불안정(L_det B+ 안정화)을 피한다
+        p_e = torch.sigmoid(target).clamp(1e-6, 1.0 - 1e-6)
+        ent_e = -(p_e * p_e.log() + (1.0 - p_e) * (1.0 - p_e).log())
+        kl = F.binary_cross_entropy_with_logits(z, p_e, reduction="none") - ent_e
+        return kl.clamp_min(0.0).mean(), hi - lo
+
+    @torch.no_grad()
+    def stepped(self, loss, pairs: int):
+        for h, ema in zip(self.heads, self.ema):
+            for k, p in h.named_parameters():
+                ema[k].lerp_(p.detach(), 1.0 - SURV_DET_EMA_DECAY)
+        if pairs:
+            self.sum += loss.detach() * pairs
+            self.n += pairs
+
+    def stats(self) -> dict:
+        out = {"surv_det_pairs": self.n}
+        if self.n:      # 쌍이 없던 버전에 0을 적으면 완전히 일관적인 것처럼 보인다
+            out["loss_surv_det"] = float(self.sum) / self.n
+        return out
 
 
 def hazard_update(net, opt, buf, cfg, device, *, max_frames=2048):
@@ -343,10 +422,12 @@ def hazard_update(net, opt, buf, cfg, device, *, max_frames=2048):
     features = buf.get("features")
     if features is None:
         features = _hazard_features(net, rag, cfg, device, max_frames, np.arange(len(rag)))
+    det_coef = getattr(cfg, "surv_det_coef", 0.0)
+    det = _DetConsistency(net, opt, buf, cfg, device, max_frames) if det_coef > 0 else None
     clip_target = _SurvClipTarget(net)
     total = count = start = 0
     sums = torch.zeros(2, device=device)
-    for n in np.add.reduceat(sizes, np.arange(0, len(sizes), 32)).tolist():
+    for chunk, n in enumerate(np.add.reduceat(sizes, np.arange(0, len(sizes), 32)).tolist()):
         sl = slice(start, start + n)
         start += n
         y = targets[sl]
@@ -360,14 +441,21 @@ def hazard_update(net, opt, buf, cfg, device, *, max_frames=2048):
             vm = valid.float() * w_sl[:, None]
             ms = (ms * vm).sum() / vm.sum().clamp_min(1e-6)
         fl = hazard_loss(z, floors[sl], lasts[sl], deaths[sl], weight=w_sl)
+        loss = ms + fl
+        if det is not None:
+            l_det, n_pairs = det.loss(32 * chunk, 32 * chunk + 32)
+            if l_det is not None:
+                loss = loss + det_coef * l_det
         opt.zero_grad(set_to_none=True)
-        (ms + fl).backward()
+        loss.backward()
         bad = guarded_step(clip_target, opt, cfg.max_grad_norm)
         if not int(guarded_step.last_bad_host if guarded_step.last_bad_host is not None else bad.item()):
+            if det is not None:
+                det.stepped(l_det, n_pairs)
             sums += torch.stack((ms.detach(), fl.detach()))
             count += 1
             total += n
     if not count:
         return {}
     ms, fl = (sums / count).tolist()
-    return {"loss_surv_ms": ms, "loss_surv_floor": fl, "surv_n": total, "surv_buf": len(sizes)}
+    return {"loss_surv_ms": ms, "loss_surv_floor": fl, "surv_n": total, "surv_buf": len(sizes), **(det.stats() if det is not None else {})}

@@ -261,13 +261,23 @@ def dedup_fix_actions(trajs: list[dict], data: Ragged, actions: np.ndarray, dd: 
 
 
 def pack_hazard(buf):
-    """리스트는 준비 프로세스에서 통째로 직렬화된다. 연속 배열로 합쳐 기존 공유 메모리에 둔다."""
+    """리스트는 준비 프로세스에서 통째로 직렬화된다. 연속 배열로 합쳐 기존 공유 메모리에 둔다.
+    항목의 6번째 값(있을 때)은 det_chain.run_payload: det_rag(쌍 프레임), det_pairs[P, 2](det_rag 안의 src·end 행),
+    det_run[P](쌍이 속한 항목 번호, 오름차순)로 합친다. 쌍이 하나도 없으면 세 키 모두 없다."""
     out = dict(rag=Ragged.concat([x[0] for x in buf]),
                sizes=np.array([len(x[0]) for x in buf], np.int64),
                targets=np.array([x[1] if x[1] is not None else [-1.] * 4 for x in buf], np.float32),
                ends=np.array([[x[2], int(x[3])] for x in buf], np.int64))
     if any(len(x) > 4 for x in buf):
         out["weights"] = np.array([float(x[4]) if len(x) > 4 else 1.0 for x in buf], np.float32)
+    det = [(i, x[5]) for i, x in enumerate(buf) if len(x) > 5]
+    if det:
+        out["det_rag"] = Ragged.concat([d["rag"] for _, d in det])
+        base = np.cumsum([0] + [len(d["rag"]) for _, d in det[:-1]])
+        counts = [len(d["src"]) for _, d in det]
+        out["det_pairs"] = (np.stack([np.concatenate([d["src"] for _, d in det]), np.concatenate([d["end"] for _, d in det])], 1)
+                            + np.repeat(base, counts)[:, None])
+        out["det_run"] = np.repeat(np.array([i for i, _ in det], np.int64), counts)
     return out
 
 
@@ -334,6 +344,7 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
         if item.get("phi_label"):
             phi_fresh.append(item["phi_label"])
         surv_rag = item.pop("surv_ragged", None)
+        surv_det = item.pop("surv_det", None)
         if surv_rag is not None and len(surv_rag) and cfg.model.survival_head and cfg.survival_coef > 0:
             run_w = (min(float(max(int(item.get("run_len") or len(surv_rag)), len(surv_rag))) / len(surv_rag),
                          float(cfg.survival_ips_cap))
@@ -347,7 +358,8 @@ def collect_and_prep(st: PrepState, src, version_ref: int, cfg, *, dd: str = "of
                     if start_act > 0:
                         y[:start_act] = -1.0
                     last = int(item.get("floor", surv_rag.header[-1, 7]) or 0)
-                    new_surv.append((surv_rag, y, max(0, min(last, SURV_BINS - 2)), not bool(item.get("win")), run_w))
+                    det_x = (surv_det,) if surv_det is not None and cfg.surv_det_coef > 0 else ()
+                    new_surv.append((surv_rag, y, max(0, min(last, SURV_BINS - 2)), not bool(item.get("win")), run_w) + det_x)
             else:
                 lb_s = survival_label(item)
                 if lb_s is not None:

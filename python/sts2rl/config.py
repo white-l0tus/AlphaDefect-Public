@@ -125,6 +125,15 @@ class TrainConfig:
     # 완료 런 고정 k_s=24프레임 추출의 역길이(24/L) 편향을 Horvitz-Thompson 가중(w = min(L/k_s, cap))으로 제거한다.
     survival_ips: bool = True
     survival_ips_cap: float = 250.0
+    # 결정론적 체인 Bellman 일관성 손실 L_det(파일럿 M3, sts2rl/det_chain.py·aux_phases.hazard_update). hazard 생존 헤드 학습에만 더한다:
+    #   surv_det_coef × Huber_δ=0.5(z(s_t) − sg(z_ema(s_end))), s_end 는 s_t 가 속한 결정론 체인의 마지막 프레임, z_ema 는 생존 헤드의 EMA(decay 0.95).
+    # 0이면 끔(기본; 쌍 추출·전송·손실 모두 기존과 비트 동일). 켤 때 권장값 5.0.
+    # scope "ooc" 는 비전투 체인만, "all" 은 전투 체인 포함(파일럿 수치는 "all"로 학습한 것). target "z3" 는 런 승리 로짓 surv[:, 3], "z4" 는 마일스톤 surv[:, :4].
+    # surv_det_pairs_per_run: 완료 런 하나에서 균등 추출하는 (s_t, s_end) 쌍의 상한
+    surv_det_coef: float = 0.0
+    surv_det_scope: str = "ooc"
+    surv_det_target: str = "z3"
+    surv_det_pairs_per_run: int = 8
     vf_coef: float = 0.5
     max_grad_norm: float = 1.0
     # 只读价值诊断：独立哈希抽样，不消费训练 RNG，不改 loss/目标/优化器。
@@ -805,6 +814,10 @@ class TrainConfig:
                 p.error("--hard-case-frac > 0 cannot be combined with non-default --run-start-probs")
         if cfg.model.survival_mode not in ("softmax", "hazard"):
             p.error("--survival-mode must be softmax or hazard")
+        try:
+            cfg.check_surv_det()
+        except ValueError as e:
+            p.error(str(e))
         if cfg.model.tactical_calc not in (0, 1, 2, 3):
             p.error("--model-tactical-calc must be 0, 1, 2 or 3")
         if not 1 <= cfg.tactical_calc_cap <= 1 << 16:
@@ -849,6 +862,21 @@ class TrainConfig:
             p.error(str(e))
         return cfg
 
+    def check_surv_det(self) -> None:
+        """surv_det_* 설정 검증(from_args와 train.main에서 호출)."""
+        import math
+        coef, k = self.surv_det_coef, self.surv_det_pairs_per_run
+        if type(coef) not in (int, float) or not math.isfinite(coef) or coef < 0:
+            raise ValueError(f"surv_det_coef는 0 이상의 유한한 수여야 한다: {coef!r}")
+        if self.surv_det_scope not in ("ooc", "all"):
+            raise ValueError(f"surv_det_scope는 ooc 또는 all이어야 한다: {self.surv_det_scope!r}")
+        if self.surv_det_target not in ("z3", "z4"):
+            raise ValueError(f"surv_det_target은 z3 또는 z4여야 한다: {self.surv_det_target!r}")
+        if type(k) is not int or k < 1:
+            raise ValueError(f"surv_det_pairs_per_run은 1 이상의 정수여야 한다: {k!r}")
+        if coef > 0 and not (self.model.survival_head and self.survival_coef > 0 and self.model.survival_mode == "hazard"):
+            raise ValueError("surv_det_coef > 0에는 model.survival_head=True, survival_coef > 0, model.survival_mode=hazard가 필요하다")
+
     def check_confident(self) -> None:
         """confident_keep 설정 검증(시작 시 from_args와 train.main에서 호출). 꺼짐(1.0)이면 아무것도 보지 않는다."""
         from .confident_keep import validate_confident
@@ -884,6 +912,10 @@ class TrainConfig:
         for key in ("slot_mix", "anchor_ckpts"):
             if not out[key]:
                 del out[key]
+        if not self.surv_det_coef:      # 켠 실행은 scope·target·쌍 수까지 그대로 남긴다
+            for key in ("surv_det_coef", "surv_det_scope", "surv_det_target", "surv_det_pairs_per_run"):
+                if out[key] == getattr(TrainConfig, key):
+                    del out[key]
         if not self.model.combat_hp_dist:      # 켠 실행은 계수·칸 수까지 그대로 남긴다
             for key in ("combat_hp_dist", "combat_hp_dist_detach", "hp_dist_bins"):
                 if out["model"][key] == getattr(ModelConfig, key):
