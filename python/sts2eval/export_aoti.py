@@ -82,7 +82,7 @@ def frame_bytes(contract, *, macro=False, minimal=False):
     buf = b"".join(x.tobytes() for x in (h, np.array(tokens, "<i4"), tf, np.zeros((n, 2), "<f4"),
                                          np.array(candidates, "<i4"), cf)) + struct.pack("<I", 0)
     if contract.tactical_calc:
-        tac = dict(ver=contract.tactical_calc, g=(np.arange(p.TAC_GLOB)/32).tolist(), c=[(np.arange(p.TAC_CAND)/16).tolist()]*m)
+        tac = dict(ver=contract.tactical_calc, g=(np.arange(p.TAC_GLOB)/32).tolist(), c=[(np.arange(p.tac_cand_width(contract.tactical_calc))/16).tolist()]*m)
         extra = json.dumps({"tac": tac}).encode()
         buf += struct.pack("<I", len(extra)) + extra
     return buf
@@ -154,6 +154,8 @@ def _export(policy, out_dir, buckets, precision, skip_aux, fixture, device):
     contract = {"tactical_calc": False} | policy.contract.collate_kwargs()
     manifest = dict(schema_version=1, obs_format=int(policy.contract.obs_format), tactical_calc=policy.contract.tactical_calc, checkpoint_sha256=policy.provenance["sha256"], device=device.type,
                     precision=precision, skip_aux=skip_aux, contract=contract, buckets=[])
+    if policy.contract.tactical_calc_cap:        # 스키마 v3 만: run_eval 이 이 노드 상한으로 탐색한다
+        manifest["tactical_calc_cap"] = policy.contract.tactical_calc_cap
     for i, dims in enumerate(buckets):
         frames, batch, stage = example(policy.contract, dims, device)
         wrapper = PublicExport(net, stage.inputs, skip_aux=skip_aux).eval()

@@ -74,6 +74,27 @@ TOK_INTS, TOK_FEATS, TOK_PRIV = 5, 30, 2
 # Gate 0-d/Track B 전술 계산기 확장 블록(설계서 3.2절): 프레임 바이트와 별개인 선택형 구획. 폭 (24, 16), 스키마 버전 1
 TAC_GLOB, TAC_CAND, TAC_VER = 24, 16, 1
 TAC_TAG = b"TAC1"
+# 스키마 v3(턴 탐색): 후보 블록 끝에 3열이 더 붙는다(태그는 같고 폭만 (24, 19)). 16 = 전열 유지 조건의 피해 후회(regret), 17 = 다른 후보는 이번 턴에
+# 이기는데 이 후보는 못 이김, 18 = 낭비 방어도. 탐색 노드 상한은 프로토콜의 tactical_calc_cap(기본 1024, 1–65536)
+TAC_VERS = (1, 2, 3)
+TAC_VER_TURN, TAC_CAND_TURN = 3, 19
+TAC_CAP, TAC_CAP_MAX = 1024, 1 << 16
+
+
+def tac_cand_width(ver: int) -> int:
+    """전술 확장 블록 스키마 ver 의 후보 열 수: v1·v2 는 16, v3 는 19. 모르는 판은 ValueError."""
+    if ver not in TAC_VERS:
+        raise ValueError(f"전술 확장 블록 스키마 {ver!r} 을(를) 모른다({TAC_VERS})")
+    return TAC_CAND_TURN if ver >= TAC_VER_TURN else TAC_CAND
+
+
+def check_tac_cap(cap: int) -> int:
+    """턴 탐색 노드 상한 검증(Rust 와 같은 범위)."""
+    if isinstance(cap, bool) or int(cap) != cap or not 1 <= cap <= TAC_CAP_MAX:
+        raise ValueError(f"tactical_calc_cap 은 1–{TAC_CAP_MAX} 의 정수여야 한다(받은 값 {cap!r})")
+    return int(cap)
+
+
 TOK_FEATS_V28 = 22      # 版本 27、28 每条记录 22 个特征（版本 29 加了 22–29）
 TOK_FEATS_V26 = 20      # 版本 26 及以前每条记录 20 个特征（版本 27 加了 20、21：手牌的标黄、标红）
 
@@ -182,7 +203,7 @@ class Obs:
     extra: dict | None = None     # 整局 reset 带 snapshots 时：选路线帧有 "snapshot"（玩家快照 JSON 文本），战斗开始帧有 "combat"
     # 전술 계산기 확장 블록(reset 옵션 tactical_calc=true일 때만 Rust가 낸다; 아니면 None): 프레임 옆의 공개 정보 수치
     tac_glob: np.ndarray | None = None      # float32[24]
-    tac_cand: np.ndarray | None = None      # float32[m, 16]
+    tac_cand: np.ndarray | None = None      # float32[m, 16](v3 는 [m, 19])
 
     def __post_init__(self):
         # 꺼진 설정(None)에서는 인스턴스 __dict__ 를 예전과 똑같이 둔다(클래스 기본값 None 으로 읽힌다): vars() 로 값을 해시하는 리팩터 게이트·직렬화가 바이트 단위로 같다
@@ -263,11 +284,12 @@ def parse(buf: bytes, tactical_calc_ver: int = TAC_VER) -> Obs:
 
 
 def parse_tac(tac: dict, m: int, ver: int = TAC_VER) -> tuple[np.ndarray, np.ndarray]:
-    """단일 프레임 extra 의 "tac" 객체 → (glob float32[24], cand float32[m, 16]). 버전·폭·행 수가 다르면 즉시 실패한다(조용히 0으로 채우지 않는다)."""
-    if ver not in (1, 2) or not isinstance(tac, dict) or int(tac.get("ver", -1)) != ver:
+    """단일 프레임 extra 의 "tac" 객체 → (glob float32[24], cand float32[m, 16], v3 는 [m, 19]). 버전·폭·행 수가 다르면 즉시 실패한다(조용히 0으로 채우지 않는다)."""
+    if ver not in TAC_VERS or not isinstance(tac, dict) or int(tac.get("ver", -1)) != ver:
         raise ValueError(f"전술 확장 블록 tac_ver 불일치: 기대 {ver}, 받음 {tac.get('ver') if isinstance(tac, dict) else tac!r}")
     g = np.asarray(tac["g"], np.float32)
-    c = np.asarray(tac["c"], np.float32).reshape(-1, TAC_CAND) if len(tac["c"]) else np.zeros((0, TAC_CAND), np.float32)
-    if g.shape != (TAC_GLOB,) or c.shape != (m, TAC_CAND):
-        raise ValueError(f"전술 확장 블록 폭·행 수 불일치: g {g.shape}(기대 ({TAC_GLOB},)), c {c.shape}(기대 ({m}, {TAC_CAND}))")
+    w = tac_cand_width(ver)
+    c = np.asarray(tac["c"], np.float32) if len(tac["c"]) else np.zeros((0, w), np.float32)
+    if g.shape != (TAC_GLOB,) or c.shape != (m, w):
+        raise ValueError(f"전술 확장 블록 폭·행 수 불일치: g {g.shape}(기대 ({TAC_GLOB},)), c {c.shape}(기대 ({m}, {w}))")
     return g, c

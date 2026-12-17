@@ -11,7 +11,7 @@ import pytest
 import torch
 
 ROOT = Path(__file__).resolve().parents[3]
-from sts2env.protocol import TAC_CAND, TAC_GLOB  # noqa: E402
+from sts2env.protocol import TAC_CAND, TAC_GLOB, tac_cand_width  # noqa: E402
 from sts2rl import features as FEAT  # noqa: E402
 from sts2rl.config import TrainConfig  # noqa: E402
 from sts2rl.model import ModelConfig, PolicyValueNet  # noqa: E402
@@ -30,7 +30,7 @@ def _restore_globals():
 
 # ================================================================ 합성 블록·배치 도우미
 
-def attach_tc(frames, seed=0, dom=None):
+def attach_tc(frames, seed=0, dom=None, ver=1):
     """프레임마다 유한한 합성 블록(범위 [−1, 2], valid=1, 23열 권능 번호)을 붙인다."""
     rng = np.random.default_rng(seed)
     out = []
@@ -38,7 +38,7 @@ def attach_tc(frames, seed=0, dom=None):
         g = rng.uniform(-1, 2, TAC_GLOB).astype(np.float32)
         g[0] = 1.0
         g[23] = float(rng.integers(0, 13) if dom is None else dom)
-        c = rng.uniform(-1, 2, (len(o.cand_ints), TAC_CAND)).astype(np.float32)
+        c = rng.uniform(-1, 2, (len(o.cand_ints), tac_cand_width(ver))).astype(np.float32)
         c[:, 0] = 1.0
         out.append(dataclasses.replace(o, tac_glob=g, tac_cand=c))
     return out
@@ -76,9 +76,9 @@ def same(a: dict, b: dict, bytewise=False):
 
 # ================================================================ 5. 평가 계약·ADINFER2
 
-def _blob(dc=False, tc=0, character=None):
+def _blob(dc=False, tc=0, character=None, **cfg_kw):
     mc = ModelConfig(**{**SMALL, **RUN9, "domain_calc": dc, "tactical_calc": tc})
-    cfg = TrainConfig(model=mc).to_dict()
+    cfg = TrainConfig(model=mc, **cfg_kw).to_dict()
     if character:
         cfg["character"] = character
     return {"config": cfg, "obs_format": 27, "version": 1}

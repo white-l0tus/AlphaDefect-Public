@@ -138,7 +138,7 @@ def test_param_count_zero_init_and_rng_preserved():
     assert keys[-3:] == ["tc.glob.weight", "tc.cand.weight", "tc.dom.weight"] and keys.index("dc.glob.weight") < keys.index("tc.glob.weight")
     assert [k for k in keys if k.startswith("dc.")] == ["dc.glob.weight", "dc.cand.weight"]
     with pytest.raises(ValueError, match="tactical_calc"):
-        PolicyValueNet(mcfg(tc=3))
+        PolicyValueNet(mcfg(tc=4))
 
 
 @pytest.mark.integration

@@ -92,7 +92,7 @@ class FrameGuard:
                 and not bool((obs.tok_ints[:, 0] == int(P.TokenKind.ROUTE_SUMMARY)).any())):
             raise FrameGuardError("경로 요약 토큰이 없는 지도 결정 프레임: reset에 route_summary가 빠졌다(S4)")
         if self.tactical_calc and (obs.tac_glob is None or obs.tac_cand is None or obs.tac_glob.shape != (P.TAC_GLOB,)
-                                   or obs.tac_cand.shape != (len(obs.cand_ints), P.TAC_CAND)):
+                                   or obs.tac_cand.shape != (len(obs.cand_ints), P.tac_cand_width(self.tactical_calc))):
             raise FrameGuardError("tactical_calc 계약인데 프레임의 전술 확장 블록이 없거나 폭·행 수가 다르다")
         if self._priv_left > 0:
             self._priv_left -= 1
@@ -224,7 +224,7 @@ def _decode_envd(body: bytes, expected: set[int], tactical_calc: int = 0) -> lis
         if n_ext != 1:
             raise EngineError(f"fool-envd 확장 구획 {n_ext}개: 전술 블록이 없다(옛 바이너리?)")
         from sts2env.rust_collector import read_tac_section
-        tac_g, tac_c, off = read_tac_section(body, off, n, nc)
+        tac_g, tac_c, off = read_tac_section(body, off, n, nc, int(tactical_calc))
     elif n_ext:
         raise EngineError("fool-envd 배치 끝 파손")
     if off != len(body):
@@ -246,7 +246,7 @@ def _decode_envd(body: bytes, expected: set[int], tactical_calc: int = 0) -> lis
 class _Envd:
     """`fool-envd` 프로세스 하나(프로세스당 환경 여러 개, 스레드 1)."""
 
-    def __init__(self, binary: str, envs: int, game_version: str, log: Any, tactical_calc: int = 0):
+    def __init__(self, binary: str, envs: int, game_version: str, log: Any, tactical_calc: int = 0, tac_request: dict | None = None):
         self.p = subprocess.Popen([binary, "multi"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0)
         self.tactical_calc = int(tactical_calc)
         self.queue: dict[int, dict] = {}        # 아직 쓰지 않은 요청(로컬 슬롯 → 요청)
@@ -258,7 +258,7 @@ class _Envd:
         self.write({"op": "hello"})
         cfg_req = {"op": "configure", "envs": envs, "threads": 1, "config": {"expected": expected}}
         if self.tactical_calc:
-            cfg_req["defaults"] = {"tactical_calc": True}
+            cfg_req["defaults"] = dict(tac_request or {"tactical_calc": True})
         self.write(cfg_req)
         self.p.stdin.flush()
         self.hello = json.loads(self.read())
@@ -322,7 +322,8 @@ class RustEnvPool(_PoolBase):
     def _spawn(self, k: int) -> _Envd:
         # 엔진 악수는 이 작업 공간의 게임 버전(engine/game_version.txt, rust_collector와 같다)을 기대한다.
         # contract.game_version은 체크포인트가 학습된 카탈로그 버전(기록용)이라 이전 버전 체크포인트에서 어긋난다
-        return _Envd(self.binary, min(self.per, self.n - k * self.per), GAME_VERSION, self._log, int(getattr(self.contract, "tactical_calc", 0)))
+        return _Envd(self.binary, min(self.per, self.n - k * self.per), GAME_VERSION, self._log,
+                     int(getattr(self.contract, "tactical_calc", 0)), self.contract.tactical_request())
 
     def __len__(self) -> int:
         return self.n

@@ -662,6 +662,9 @@ class TrainConfig:
     # (valid 포함)를 0으로 만든다. 액터 추론과 저장되는 궤적이 같은 0 블록을 보므로 PPO 비율은 정확히 온폴리시다. 실게임에서 Rust 재구성이 실패해 0 블록이 올 때의
     # 분포 이탈 대비 + 0-마스킹 절제가 분포 안 입력이 되게 한다. 0이면 끔(기본; Arm T 는 0.05). tactical_calc 가 꺼져 있으면 의미 없음
     tac_drop_p: float = 0.0
+    # 전술 계산기 v3(model.tactical_calc=3) 턴 탐색의 노드 상한(1–65536). 열 값이 상한에 따라 달라지므로 학습·평가가 같은 값을 써야 한다: 체크포인트 config →
+    # 평가 계약 → fool-envd·run_eval 로 전해진다. 기본값이면 to_dict 에서 빠진다(기존 config 와 동일). v3 가 아니면 의미 없음
+    tactical_calc_cap: int = 1024
     # 제안 5 K 암(confident_keep, 설계 2.1–2.4): 전투 행 중 pmax >= confident_tau 인 적격 행(OOC·forced·det·legacy·pmax 없음은 면제)을 prep에서 확률 confident_keep로 솎고
     # 남긴 행에 1/confident_keep 역확률 가중(ipw)을 준다. confident_keep == 1.0(기본)이면 꺼짐: 배치·손실·그래디언트가 기존과 비트 동일.
     # < 1.0이면 1/k(k >= 2 정수)만 허용. confident_mode "ipw_all": 정책·엔트로피·가치·V_pub·HL·보조·fh·co·KL 모든 행별 손실에 같은 ipw를 곱하고 Σipw로 정규화 → 기댓값이 대조군과 같음.
@@ -802,8 +805,12 @@ class TrainConfig:
                 p.error("--hard-case-frac > 0 cannot be combined with non-default --run-start-probs")
         if cfg.model.survival_mode not in ("softmax", "hazard"):
             p.error("--survival-mode must be softmax or hazard")
-        if cfg.model.tactical_calc not in (0, 1, 2):
-            p.error("--model-tactical-calc must be 0, 1 or 2")
+        if cfg.model.tactical_calc not in (0, 1, 2, 3):
+            p.error("--model-tactical-calc must be 0, 1, 2 or 3")
+        if not 1 <= cfg.tactical_calc_cap <= 1 << 16:
+            p.error("--tactical-calc-cap must be in [1, 65536]")
+        if cfg.tactical_calc_cap != TrainConfig.tactical_calc_cap and cfg.model.tactical_calc != 3:
+            p.error("--tactical-calc-cap requires --model-tactical-calc 3 (only schema version 3 runs the turn search)")
         if cfg.model.tactical_calc and cfg.env_backend != "rust":
             p.error("--model-tactical-calc requires --env-backend rust (only fool-envd emits the tactical block)")
         if cfg.model.tactical_calc and cfg.eval_runs > 0 and not cfg.slot_mix:
@@ -811,7 +818,7 @@ class TrainConfig:
         if not 0.0 <= cfg.tac_drop_p < 1.0:
             p.error("--tac-drop-p must be in [0.0, 1.0)")
         if cfg.tac_drop_p > 0 and not cfg.model.tactical_calc:
-            p.error("--tac-drop-p > 0 requires --model-tactical-calc 1 or 2")
+            p.error("--tac-drop-p > 0 requires --model-tactical-calc 1, 2 or 3")
         if not (0.0 < cfg.combat_temperature <= 10.0):
             p.error("--combat-temperature must be in (0.0, 10.0]")
         if cfg.combat_temp_ramp < 0:
@@ -871,7 +878,7 @@ class TrainConfig:
             del out["model"]["char_adapter"]
         if not self.model.survival_split_ooc:
             del out["model"]["survival_split_ooc"]
-        for key in ("cx_lr_mult", "cx_weight_decay", "cx_start", "survival_ips", "survival_ips_cap"):
+        for key in ("cx_lr_mult", "cx_weight_decay", "cx_start", "survival_ips", "survival_ips_cap", "tactical_calc_cap"):
             if out[key] == getattr(TrainConfig, key):
                 del out[key]
         for key in ("slot_mix", "anchor_ckpts"):

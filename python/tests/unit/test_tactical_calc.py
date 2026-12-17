@@ -277,7 +277,7 @@ def test_train_config_flags_and_teacher():
     for argv in (["--model-tactical-calc", "1", "--eval-runs", "0"],                       # C# 백엔드에는 블록이 없다
                  ["--env-backend", "rust", "--model-tactical-calc", "1"],                  # 학습 중 평가기는 C# 엔진: 블록이 없다
                  base + ["--tac-drop-p", "0.05"],                                           # 블록 없는 망에는 드롭이 무의미
-                 base + ["--model-tactical-calc", "3"],
+                 base + ["--model-tactical-calc", "4"],
                  base + ["--model-tactical-calc", "1", "--tac-drop-p", "1.0"]):
         with pytest.raises(SystemExit):
             TrainConfig.from_args(argv)

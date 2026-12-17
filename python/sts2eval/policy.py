@@ -27,7 +27,7 @@ from typing import Sequence
 import numpy as np
 import torch
 
-from sts2env.protocol import TAC_CAND, TAC_GLOB, DecisionKind, Obs, TokenKind
+from sts2env.protocol import TAC_GLOB, DecisionKind, Obs, TokenKind, tac_cand_width
 from sts2rl.features import Ragged, collate_ragged
 
 from .contract import ContractError, EvalContract, EpisodeKind
@@ -243,8 +243,8 @@ class PolicyRunner:
             if c.tactical_calc:     # 전술 확장 블록: 유무·폭·행 수를 본다(tac_ver 는 수집·소켓 계층이 이미 대조했다). 없으면 reset 에 tactical_calc 가 빠진 것이다
                 if o.tac_glob is None or o.tac_cand is None:
                     raise FrameError("tactical_calc 계약인데 프레임에 전술 확장 블록(tac_glob·tac_cand)이 없다: reset 의 tactical_calc 또는 백엔드를 확인한다")
-                if o.tac_glob.shape != (TAC_GLOB,) or o.tac_cand.shape != (len(o.cand_ints), TAC_CAND):
-                    raise FrameError(f"전술 확장 블록 폭·행 수가 다르다: tac_glob {o.tac_glob.shape}, tac_cand {o.tac_cand.shape}(후보 {len(o.cand_ints)}개, 기대 폭 ({TAC_GLOB}, {TAC_CAND}))")
+                if o.tac_glob.shape != (TAC_GLOB,) or o.tac_cand.shape != (len(o.cand_ints), tac_cand_width(c.tactical_calc)):
+                    raise FrameError(f"전술 확장 블록 폭·행 수가 다르다: tac_glob {o.tac_glob.shape}, tac_cand {o.tac_cand.shape}(후보 {len(o.cand_ints)}개, 기대 폭 ({TAC_GLOB}, {tac_cand_width(c.tactical_calc)}))")
 
     def forward(self, frames: Sequence[Obs], kinds: Sequence[EpisodeKind], want: tuple = ()) -> PolicyOut:
         frames, kinds, want = list(frames), list(kinds), tuple(want)

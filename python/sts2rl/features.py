@@ -313,7 +313,7 @@ class Batch:
     # Proposal 3 도메인 계산기(domain_calc=True일 때만; 아니면 None): 전역 기록(glob_tok 순서)별 32열, 후보(cand_* 순서)별 8열
     glob_dc: np.ndarray | None = None
     cand_dc: np.ndarray | None = None
-    # Rust 전술 계산기(tactical_calc=True일 때만; 아니면 None): 전역 기록(glob_tok 순서)별 24열, 후보(cand_* 순서, 중복 제거 시 대표 행)별 16열
+    # Rust 전술 계산기(tactical_calc=True일 때만; 아니면 None): 전역 기록(glob_tok 순서)별 24열, 후보(cand_* 순서, 중복 제거 시 대표 행)별 16열(v3 는 19열)
     glob_tc: np.ndarray | None = None
     cand_tc: np.ndarray | None = None
 
@@ -347,7 +347,7 @@ class Ragged:
     mode: np.ndarray | None = None   # [N] 对局模式：0 战斗课程，1 整局（由采集进程填写）
     # Rust 전술 계산기 확장 블록(Obs.tac_glob·tac_cand 를 이은 것; 꺼져 있으면 None). 단계 수준·후보 수준 모두 tok_priv 와 같이 다룬다
     tac_glob: np.ndarray | None = None   # [N, 24]
-    tac_cand: np.ndarray | None = None   # [ΣM, 16]
+    tac_cand: np.ndarray | None = None   # [ΣM, 16](v3 는 [ΣM, 19])
 
     def __post_init__(self):
         # 꺼진 설정(None)에서는 인스턴스 __dict__ 를 예전과 똑같이 둔다(클래스 기본값 None 으로 읽힌다): vars() 로 값을 해시하는 리팩터 게이트·직렬화가 비트 단위로 같다
@@ -563,7 +563,7 @@ def collate_ragged(r: Ragged, attend: bool | None = None, dedup: str | None = No
     if tactical_calc:   # 블록은 Rust 가 낸 값 그대로: 프레임 행을 전역 기록 순서로 펼치고 후보 행은 중복 제거의 keep 으로 거른다. 없으면 즉시 실패
         if r.tac_glob is None or r.tac_cand is None:
             raise ValueError("tactical_calc 인데 Ragged 에 전술 확장 블록(tac_glob·tac_cand)이 없다: 수집·평가 경로가 블록을 실어 나르지 않았다")
-        if r.tac_glob.shape != (N, 24) or r.tac_cand.shape != (len(r.cand_ints), 16):
+        if r.tac_glob.shape != (N, 24) or r.tac_cand.shape not in ((len(r.cand_ints), 16), (len(r.cand_ints), 19)):    # 19: 스키마 v3
             raise ValueError(f"전술 확장 블록 모양 불일치: tac_glob {r.tac_glob.shape}, tac_cand {r.tac_cand.shape}")
         tg, tcn = r.tac_glob[step_t[glob_tok]], r.tac_cand if keep is None else r.tac_cand[keep]
         if tc_zero:

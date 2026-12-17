@@ -145,20 +145,20 @@ class BatchPolicy:
             features = rng.normal(size=(1, p.TOK_FEATS)).astype(np.float32)
             frame = (header, token, features, None, np.array([[0, -1, -1, 0, 0]], np.int32), np.zeros((1, p.CAND_FEATS), np.float32))
             if self.policy.contract.tactical_calc:      # 영 블록(valid=0): 기동 표본은 블록 값을 요구하지 않는다
-                frame += (np.zeros(p.TAC_GLOB, np.float32), np.zeros((1, p.TAC_CAND), np.float32))
+                frame += (np.zeros(p.TAC_GLOB, np.float32), np.zeros((1, p.tac_cand_width(self.policy.contract.tactical_calc)), np.float32))
             frames.append(frame)
         self.collect(self.submit(frames))
         if self.runner.bf16 and self.next_check <= self.batches:
             raise PrecisionError("기동 표본에 격자 검사용 유한·비영 공개 가치가 부족합니다")
 
     def submit(self, frames):
-        # 프레임 튜플: 6개(ADINFER1) 또는 8개(ADINFER2: 끝에 전역 블록 f32[24], 후보 블록 f32[C, 16]). 섞이면 오류
+        # 프레임 튜플: 6개(ADINFER1) 또는 8개(ADINFER2: 끝에 전역 블록 f32[24], 후보 블록 f32[C, 16 또는 19]). 섞이면 오류
         if len({len(fr) for fr in frames}) != 1 or len(frames[0]) not in (6, 8):
             raise ValueError("프레임 튜플은 모두 6개(ADINFER1) 또는 모두 8개(ADINFER2) 요소여야 합니다")
-        obs = []
+        obs, width = [], p.tac_cand_width(self.policy.contract.tactical_calc or p.TAC_VER)
         for fr in frames:
             h, t, f, priv, c, a = fr[:6]
-            tac = {} if len(fr) == 6 else dict(tac_glob=np.asarray(fr[6], np.float32), tac_cand=np.asarray(fr[7], np.float32).reshape(-1, p.TAC_CAND))
+            tac = {} if len(fr) == 6 else dict(tac_glob=np.asarray(fr[6], np.float32), tac_cand=np.asarray(fr[7], np.float32).reshape(-1, width))
             obs.append(p.Obs(h, t, _pad(f, p.TOK_FEATS), priv if priv is not None else np.zeros((len(t), 2), np.float32),
                              c, _pad(a, p.CAND_FEATS), **tac))
         self.policy._check_frames(obs, [EpisodeKind.RUN] * len(obs))

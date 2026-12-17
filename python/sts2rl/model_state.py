@@ -8,6 +8,8 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
+from sts2env.protocol import TAC_CAND, TAC_CAND_TURN
+
 from .content import legacy_content_names, remap_columns
 
 # 新增的头 → 旧检查点没有它时从哪个头复制（None 为保持随机初始化）
@@ -112,11 +114,15 @@ def checkpoint_content_names(net: nn.Module, w, content_names=None) -> tuple[str
 
 
 def expand_tactical_state(state: dict, target: dict) -> None:
-    """v1 → v2 가중치 이식만 허용한다. 나머지 형상 오류는 엄격 적재에서 검출한다."""
+    """낮은 전술 스키마의 가중치를 높은 스키마 망에 이식한다(v1 → v2·v3, v2 → v3). 새 열·행은 0이라 출력이 원본과 비트 단위로 같다.
+    나머지 형상 오류(높은 판 → 낮은 판 포함)는 엄격 적재에서 검출한다."""
     name = "tc.dom.weight"
     if name in state and "tc.gm.weight" in target and state[name].shape == (13, target[name].size(1)):
         state[name] = torch.nn.functional.pad(state[name], (0, 0, 0, 1))
         state.setdefault("tc.gm.weight", torch.zeros_like(target["tc.gm.weight"]))
+    name = "tc.cand.weight"
+    if name in state and name in target and target[name].shape[1] == TAC_CAND_TURN and state[name].shape == (target[name].shape[0], TAC_CAND):
+        state[name] = torch.nn.functional.pad(state[name], (0, TAC_CAND_TURN - TAC_CAND))
 
 
 def load_state(net: nn.Module, state: dict, content_names=None) -> None:

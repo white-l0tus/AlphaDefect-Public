@@ -70,7 +70,7 @@ def main():
                   np.array([[0, -1, -1, 0, 0]], np.int32), np.zeros((1, p.CAND_FEATS), np.float32))
     if policy.contract.tactical_calc:
         frame.tac_glob = np.zeros(p.TAC_GLOB, np.float32)
-        frame.tac_cand = np.zeros((1, p.TAC_CAND), np.float32)
+        frame.tac_cand = np.zeros((1, p.tac_cand_width(policy.contract.tactical_calc)), np.float32)
     batch = collate_ragged(Ragged.from_obs([frame], np.ones(1, np.int64)), **policy.contract.collate_kwargs()).to("cpu")
     static = StaticBatch(batch, tuple(args.bucket), torch.device("cpu"))
     static.copy(batch)

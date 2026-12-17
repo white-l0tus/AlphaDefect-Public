@@ -13,9 +13,9 @@ from .runtime import RUST_TARGET, find_rust_envd
 DEFAULT_BIN = RUST_TARGET / "release" / "fool-envd"      # 테스트가 참조. 실행 파일은 find_rust_envd가 찾는다
 
 
-def read_tac_section(body, offset, n_slots, n_cands):
+def read_tac_section(body, offset, n_slots, n_cands, ver=p.TAC_VER):
     """전술 확장 구획(설계서 3.3절) 해석. offset 은 "확장 구획 수" u32(= 1) 바로 뒤. 구획 = u32 태그 "TAC1", u32 바이트 수(이 필드 다음부터 구획 끝까지),
-    u32 24, u32 16, f32[n_slots × 24], f32[n_cands × 16]. (전역 블록, 후보 블록, 구획 끝 offset)을 돌려준다. 어긋나면 EngineError."""
+    u32 24, u32 W, f32[n_slots × 24], f32[n_cands × W](W 는 스키마 ver 의 후보 폭: v1·v2 16, v3 19). (전역 블록, 후보 블록, 구획 끝 offset)을 돌려준다. 어긋나면 EngineError."""
     def take(dtype, rows, cols=1):
         nonlocal offset
         if offset + rows * cols * np.dtype(dtype).itemsize > len(body):
@@ -28,8 +28,8 @@ def read_tac_section(body, offset, n_slots, n_cands):
     nbytes = int(take("<u4", 1)[0])
     start = offset
     wg, wc = (int(x) for x in take("<u4", 2))
-    if (wg, wc) != (p.TAC_GLOB, p.TAC_CAND):
-        raise EngineError(f"tactical block width mismatch: ({wg}, {wc}) != ({p.TAC_GLOB}, {p.TAC_CAND})")
+    if (wg, wc) != (p.TAC_GLOB, p.tac_cand_width(ver)):
+        raise EngineError(f"tactical block width mismatch: ({wg}, {wc}) != ({p.TAC_GLOB}, {p.tac_cand_width(ver)})")
     if nbytes != 8 + 4 * (n_slots * wg + n_cands * wc):
         raise EngineError("tactical block byte count mismatch")
     tac_g = take("<f4", n_slots, wg)
@@ -46,8 +46,8 @@ def supports_obs_format(character, obs_format):
 
 def decode_batch(body, expected, tactical_calc=False, obs_format=p.FORMAT_FOOL4):
     """poll 응답 본문 해석. 끝의 u32 는 "확장 구획 수"(설계서 3.3절): 꺼짐 = 0(형식 27 본문과 바이트 동일, 예전과 같은 검사), 켜짐 = 1이고
-    뒤에 u32 태그 "TAC1", u32 바이트 수(이 필드 다음부터 구획 끝까지), u32 24, u32 16, f32[n × 24], f32[ΣC × 16](슬롯 순서 = ids 순서)이 온다.
-    tactical_calc=True 인데 구획이 없거나 폭·태그·바이트 수가 다르면, False 인데 구획이 있으면 즉시 EngineError."""
+    뒤에 u32 태그 "TAC1", u32 바이트 수(이 필드 다음부터 구획 끝까지), u32 24, u32 16, f32[n × 24], f32[ΣC × 16](슬롯 순서 = ids 순서)이 온다. tactical_calc 는 스키마 판(True 는 1)이고 3이면 16 대신 19다.
+    켰는데 구획이 없거나 폭·태그·바이트 수가 다르면, False 인데 구획이 있으면 즉시 EngineError."""
     offset = 0
 
     def take(dtype, rows, cols=1):
@@ -91,7 +91,7 @@ def decode_batch(body, expected, tactical_calc=False, obs_format=p.FORMAT_FOOL4)
     if tactical_calc:
         if n_ext != 1:
             raise EngineError(f"Rust poll has {n_ext} extension sections, expected the tactical block (old fool-envd without tactical_calc?)")
-        tac_g, tac_c, offset = read_tac_section(body, offset, n, nc)
+        tac_g, tac_c, offset = read_tac_section(body, offset, n, nc, int(tactical_calc))
     elif n_ext:
         raise EngineError(f"invalid Rust format {obs_format} batch")
     if offset != len(body) or np.any(headers[:, 0] != obs_format):
@@ -121,6 +121,8 @@ class RustCollector:
         self.pending = {}
         self.seq = [0] * cfg.envs_per_actor
         self.tactical_calc = int(getattr(getattr(cfg, "model", None), "tactical_calc", 0))
+        # v3 의 턴 탐색 노드 상한. v1·v2 요청에는 아예 싣지 않는다(예전과 바이트 동일)
+        self.tac_cap = p.check_tac_cap(getattr(cfg, "tactical_calc_cap", p.TAC_CAP)) if self.tactical_calc >= p.TAC_VER_TURN else None
         # 학습 수집의 프레임 단위 블록 드롭(TrainConfig.tac_drop_p, 설계서 3.7절). 난수는 이 수집기 전용이라 액터의 다른 난수열을 건드리지 않는다
         self.tac_drop_p = float(getattr(cfg, "tac_drop_p", 0.0)) if self.tactical_calc else 0.0
         self.tac_rng = np.random.default_rng([int(getattr(cfg, "seed", 0)), 0x7AC, os.getpid()]) if self.tac_drop_p > 0 else None
@@ -132,13 +134,17 @@ class RustCollector:
                 config["expected"]["tactical_calc_ver"] = self.tactical_calc
             req = dict(op="configure", envs=len(self.seq), threads=cfg.rust_env_threads, config=config)
             if self.tactical_calc:
-                req["defaults"] = {"tactical_calc": True}
+                req["defaults"] = self._tac_req()
             self.write(req)
             if json.loads(self.read()) != {}:
                 raise EngineError("unexpected Rust configure reply")
         except BaseException:
             self.close()
             raise
+
+    def _tac_req(self):
+        """전술 블록을 켜는 요청 필드(configure 의 defaults 와 모든 reset 에 같다)."""
+        return {"tactical_calc": True} | ({} if self.tac_cap is None else {"tactical_calc_cap": self.tac_cap})
 
     def write(self, req):
         self.process.stdin.write((json.dumps(req) + "\n").encode())
@@ -163,7 +169,7 @@ class RustCollector:
         if self.obs_format:
             self.pending[i]["obs_format"] = self.obs_format
         if self.tactical_calc:      # 모든 reset(런·전투·하드케이스)에 같은 스위치를 건다. 꺼짐이면 요청이 예전과 같다
-            self.pending[i]["tactical_calc"] = True
+            self.pending[i].update(self._tac_req())
         self.seq[i] = 0
 
     def send_step(self, i, action):
@@ -183,10 +189,10 @@ class RustCollector:
             self.write(dict(op="step", steps=steps))
         self.write(dict(op="poll"))
         results = decode_batch(self.read(), set(self.pending), self.tactical_calc, self.obs_format or p.FORMAT_FOOL4)
-        if self.tac_rng is not None:    # v2는 권능·모드 열을 유지한다. 액터 추론과 궤적 저장이 같은 값을 본다
+        if self.tac_rng is not None:    # v2·v3는 권능·모드 열을 유지한다. 액터 추론과 궤적 저장이 같은 값을 본다
             for _, obs in results:
                 if self.tac_rng.random() < self.tac_drop_p:
-                    obs.tac_glob[:23 if self.tactical_calc == 2 else None] = 0
+                    obs.tac_glob[:23 if self.tactical_calc >= 2 else None] = 0
                     obs.tac_cand = np.zeros_like(obs.tac_cand)
         self.pending.clear()
         return results

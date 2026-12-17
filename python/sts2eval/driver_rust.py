@@ -132,7 +132,7 @@ class RustEvalDriver:
         if tc_zero:     # 전술 블록 입력 절제(평가 전용, tactical_calc.BLOCKS 이름)
             cmd += ["--tc-zero", ",".join(tc_zero)]
         # 체크포인트가 tactical_calc 를 켰으면 서버는 ADINFER2 로 뜬다(꺼짐·읽을 수 없는 파일은 예전과 같은 ADINFER1)
-        expected_hello = adinfer.hello(adinfer.checkpoint_tactical_calc(checkpoint))
+        expected_hello = adinfer.checkpoint_hello(checkpoint)
         magic = expected_hello[:8].decode()
         process = None
         bound_socket = None

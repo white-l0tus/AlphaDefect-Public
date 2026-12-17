@@ -161,7 +161,8 @@ class ModelConfig:
     # 임베딩에 더한다. 켜고 막 올린 순간 출력이 꺼진 것과 같다. 학습 쪽은 pub_hl 뒤 맨 끝 그룹 "dc", Muon 제외(optim_setup)
     domain_calc: bool = False
     # Rust 결정적 전술 계산기(2026-12-10 설계서 트랙 B, sts2rl/tactical_calc.py): Rust 어댑터가 프레임 옆에 붙이는 확장 블록 glob_tc [G, 24]·cand_tc [C, 16]을
-    # 0 초기화한 편향 없는 사영(self.tc: 선형 23열 + 권능 임베딩 13행 + 후보 선형 16열)으로 전역 기록 임베딩·후보 행동 임베딩에 더한다. 0 꺼짐, 1 스키마 v1.
+    # 0 초기화한 편향 없는 사영(self.tc: 선형 23열 + 권능 임베딩 13행 + 후보 선형 16열)으로 전역 기록 임베딩·후보 행동 임베딩에 더한다. 0 꺼짐, 1 스키마 v1, 2 공포 공통 임베딩(v2),
+    # 3 턴 탐색 3열(v3: cand_tc [C, 19], 후보 선형 19열).
     # 켜고 막 올린 순간 출력이 꺼진 것과 같다. 학습 쪽은 dc 뒤 맨 끝 그룹 "tc", Muon 제외(optim_setup)
     tactical_calc: int = 0
     survival_mode: str = "softmax"
@@ -859,8 +860,8 @@ class PolicyValueNet(nn.Module):
         if cfg.domain_calc:         # Proposal 3 도메인 계산기(맨 끝 등록, 0 초기화, 생성 중 난수 상태 보존)
             self.dc = _dc.DomainCalcProj(d)
         if cfg.tactical_calc:       # Rust 전술 계산기(dc 뒤 맨 끝 등록: state_dict 키 순서 보존, 0 초기화, 생성 중 난수 상태 보존)
-            if cfg.tactical_calc not in (1, 2):
-                raise ValueError(f"tactical_calc 는 0(꺼짐) 또는 1(스키마 v1) 이다(받은 값 {cfg.tactical_calc!r})")
+            if cfg.tactical_calc not in (1, 2, 3):
+                raise ValueError(f"tactical_calc 는 0(꺼짐) 또는 스키마 1·2·3 이다(받은 값 {cfg.tactical_calc!r})")
             self.tc = _tc.TacticalCalcProj(d, ver=cfg.tactical_calc)
         if cfg.survival_mode not in ("softmax", "hazard"):
             raise ValueError(f"survival_mode={cfg.survival_mode!r}")

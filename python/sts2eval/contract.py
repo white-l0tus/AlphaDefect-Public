@@ -17,7 +17,7 @@ import json
 from dataclasses import dataclass, field
 from enum import IntEnum
 
-from sts2env.protocol import format_for
+from sts2env.protocol import TAC_VER_TURN, check_tac_cap, format_for
 
 VOCAB_N_LEGACY = 1873       # train.py·ability_test.py와 같은 규칙: vocab_n을 기록하기 전 체크포인트의 어휘 크기
 GAME_MODES = ("standard", "dread")
@@ -112,10 +112,10 @@ class ResetSpec:
 
 
 _FIELDS = ("character", "game_version", "obs_format", "route_summary", "loop_cut", "stall_turns", "auto_gold",
-           "dedup", "attend", "xmem", "value_head", "heads", "vocab_n", "limits", "domain_calc", "tactical_calc", "tc_zero")
+           "dedup", "attend", "xmem", "value_head", "heads", "vocab_n", "limits", "domain_calc", "tactical_calc", "tactical_calc_cap", "tc_zero")
 # 켜졌을 때만 as_dict·지문에 싣는 필드(꺼진 값 = 그 필드가 생기기 전 계약): 기존 체크포인트의 계약 지문이 그대로다
-# tactical_calc: 망 구조(ModelConfig.tactical_calc, 0 꺼짐·1 스키마 v1)에서 유도. tc_zero: 입력 절제 블록 이름 튜플(tactical_calc.BLOCKS; 평가 전용 재정의)
-_OPT_IN = {"domain_calc": False, "tactical_calc": 0, "tc_zero": ()}
+# tactical_calc: 망 구조(ModelConfig.tactical_calc, 0 꺼짐, 1·2·3 스키마 판)에서 유도. tactical_calc_cap: v3 턴 탐색의 노드 상한(v3 가 아니면 0). tc_zero: 입력 절제 블록 이름 튜플(tactical_calc.BLOCKS; 평가 전용 재정의)
+_OPT_IN = {"domain_calc": False, "tactical_calc": 0, "tactical_calc_cap": 0, "tc_zero": ()}
 
 
 def _cfg_get(cfg: dict, key: str):
@@ -155,6 +155,7 @@ class EvalContract:
     limits: Limits
     domain_calc: bool = False       # Proposal 3 도메인 계산기(조립에서 glob_dc·cand_dc). 망 구조(ModelConfig.domain_calc)에서 유도
     tactical_calc: int = 0          # Rust 전술 계산기(Rust가 내는 확장 블록 glob_tc·cand_tc). 망 구조(ModelConfig.tactical_calc)에서 유도. 켜면 Cap.TACTICAL_CALC 필요
+    tactical_calc_cap: int = 0      # 스키마 v3 턴 탐색의 노드 상한(TrainConfig.tactical_calc_cap). v3 가 아니면 0
     tc_zero: tuple = ()             # 전술 블록 입력 절제(설계서 6.4절): 0으로 가릴 블록 이름들. 체크포인트에서 유도하지 않고 with_override 로만 바꾼다
     overrides: tuple = ()           # ((필드, 값, 사유), ...)
     _base: tuple = field(default=(), repr=False, compare=False)     # from_checkpoint가 유도한 원본 ((필드, 값), ...)
@@ -208,7 +209,8 @@ class EvalContract:
                     limits=Limits(run_steps=int(_cfg_get(cfg, "max_steps_run")), combat_steps=int(_cfg_get(cfg, "max_steps_combat")),
                                   fight_steps=None if steps_fight is None else int(steps_fight),
                                   time_s=float(_cfg_get(cfg, "eval_time_cap"))),
-                    domain_calc=bool(mc.domain_calc), tactical_calc=int(mc.tactical_calc), tc_zero=())
+                    domain_calc=bool(mc.domain_calc), tactical_calc=int(mc.tactical_calc),
+                    tactical_calc_cap=check_tac_cap(_cfg_get(cfg, "tactical_calc_cap")) if int(mc.tactical_calc) >= TAC_VER_TURN else 0, tc_zero=())
         return cls(**vals, _base=tuple(vals.items()))
 
     def with_override(self, *, reason: str, **fields) -> "EvalContract":
@@ -235,6 +237,13 @@ class EvalContract:
                 raise ContractError(str(exc)) from None
             if fields["tc_zero"] and not self.tactical_calc:
                 raise ContractError("tc_zero 는 tactical_calc 체크포인트에서만 의미가 있다")
+        if "tactical_calc_cap" in fields:
+            if self.tactical_calc < TAC_VER_TURN:
+                raise ContractError("tactical_calc_cap 은 tactical_calc=3 체크포인트에서만 의미가 있다")
+            try:
+                fields["tactical_calc_cap"] = check_tac_cap(fields["tactical_calc_cap"])
+            except (TypeError, ValueError) as exc:
+                raise ContractError(str(exc)) from None
         ov = self.overrides + tuple((k, fields[k], reason) for k in sorted(fields))
         return dataclasses.replace(self, **fields, overrides=ov)
 
@@ -246,6 +255,12 @@ class EvalContract:
             if self.tc_zero:
                 kw["tc_zero"] = tuple(self.tc_zero)
         return kw
+
+    def tactical_request(self) -> dict:
+        """전술 블록을 켜는 요청 필드(reset, fool-envd configure 의 defaults). 꺼져 있으면 빈 사전, 노드 상한은 v3 에서만 싣는다."""
+        if not self.tactical_calc:
+            return {}
+        return {"tactical_calc": True} | ({"tactical_calc_cap": self.tactical_calc_cap} if self.tactical_calc_cap else {})
 
     def reset_request(self, spec: ResetSpec, caps: frozenset) -> dict:
         """reset 요청(`op` 제외)을 만드는 유일한 곳. 런 요청은 `evaluator.py`의 평가 요청과 같은 키를 쓴다."""
@@ -284,7 +299,7 @@ class EvalContract:
                 need(Cap.SNAPSHOTS, "snapshots"); req["snapshots"] = True
         req.update(cuts)
         if self.tactical_calc:
-            req["tactical_calc"] = True
+            req.update(self.tactical_request())
         if spec.game_mode != "standard":
             need(Cap.DREAD, f"game_mode={spec.game_mode}"); req["game_mode"] = spec.game_mode
         if spec.replay:
