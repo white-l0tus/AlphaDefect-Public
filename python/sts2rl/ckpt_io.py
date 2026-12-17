@@ -160,6 +160,8 @@ def build_teacher(tb: dict, student_mcfg: ModelConfig, device) -> PolicyValueNet
     t_state = {**(tb.get("state") or tb.get("model") or {}), **(ema or {})}
     if not t_state:
         raise ValueError("교사 가중치 누락")
+    expected_keys = set(teacher.state_dict().keys())
+    t_state = {k: v for k, v in t_state.items() if k in expected_keys or not k.startswith(("surv_head_m.", "hp_dist_head."))}
     load_state(teacher, t_state, tb.get("content_names"))
     return teacher.to(device).eval()
 
@@ -201,14 +203,16 @@ def build_slot_teachers(cfg, fast, device):
     for path in paths:
         if path is None or path in indices:
             continue
-        blob = torch.load(path, map_location="cpu", weights_only=True)
+        blob = torch.load(path, map_location="cpu", weights_only=False)
         teacher = build_teacher(blob, cfg.model, device)
         teacher.fast = fast
         teacher.requires_grad_(False)
         indices[path] = len(teachers)
         teachers.append(teacher)
         del blob
-    compile_each = bool(getattr(cfg, "learner_compile", False) and torch.device(device).type == "cuda")
+    # 6개 다중 교사를 3-GPU DDP에서 개별 torch.compile(dynamic=True)하면 랭크별 비동기 재컴파일 폭풍이 발생하므로,
+    # 다중 교사(len > 1)는 eager bf16 + FlashAttention(fast=True) + TeacherLogitCache로 실행한다.
+    compile_each = bool(len(teachers) == 1 and getattr(cfg, "learner_compile", False) and torch.device(device).type == "cuda")
     return SlotTeachers(teachers, [indices.get(p, -1) for p in paths], compile_each=compile_each).to(device).eval().requires_grad_(False)
 
 

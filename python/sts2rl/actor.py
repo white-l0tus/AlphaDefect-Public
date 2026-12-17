@@ -537,6 +537,14 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
         hc_rng = np.random.default_rng(cfg.seed * 1000 + rank + 3_000_017)
         hc_bank = hard_case.HardCaseBank.for_config(cfg)
         print(f"采集进程 {rank}：hard-case 은행 {len(hc_bank)}건, 비율 {cfg.hard_case_frac}", flush=True)
+    pkg_rng = None
+    pkg_inject_fn = None
+    if getattr(cfg, "combat_pkg_frac", 0.0) > 0:
+        from .pkg_inject import maybe_inject_combat_package
+        pkg_rng = np.random.default_rng(cfg.seed * 1000 + rank + 5_000_029)
+        pkg_inject_fn = maybe_inject_combat_package
+        if rank == 0:
+            print(f"采集进程 {rank}：Layer-1 combat package injection ON ({cfg.combat_pkg_set}, frac={cfg.combat_pkg_frac})", flush=True)
 
     def start(i: int):
         if i < n_run:
@@ -600,9 +608,16 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
                               cfg.second_boss_share, cfg.boss_chain_share)
             view = spec.pop("_view", None)
             pv = spec.pop("_pv", None)
+            pkg_name = None
+            if (pkg_rng is not None and spec.get("player_snapshot")
+                    and not spec.get("probe") and not spec.get("cert")
+                    and pkg_rng.random() < cfg.combat_pkg_frac):
+                pkg_name = pkg_inject_fn(spec, cfg.combat_pkg_set, cfg.character, pkg_rng)
             trajs[i] = Trajectory(MODE_COMBAT, version, spec, slot_tags)
-            trajs[i].label_view = view
-            trajs[i].pq_v = pv
+            trajs[i].label_view = None if pkg_name else view
+            trajs[i].pq_v = None if pkg_name else pv
+            if pkg_name:
+                trajs[i].choices[f"PKG_{pkg_name}"] += 1
             trajs[i].req = {"op": "reset", "mode": "combat", "spec": spec, "privileged": True, **cfg.cut_flags(), **bonus_flags, **mode_flags}
             if value_probe:
                 value_probe.begin(trajs[i])
@@ -626,14 +641,15 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, env=No
             value_probe.finish(t, final)
         if t.tape and not final.stuck:
             save_run_replay(tape_dir, cfg.run_replay_keep, t, win, final, tape_rng)
-        if t.mode == MODE_COMBAT and t.spec.get("player_snapshot") and not final.stuck and t.hp_start is not None and room_log.sample():
+        is_pkg = any(k.startswith("PKG_") for k in t.choices)
+        if t.mode == MODE_COMBAT and t.spec.get("player_snapshot") and not is_pkg and not final.stuck and t.hp_start is not None and room_log.sample():
             room_log.write({"src": "practice", "v": t.version, "slot": t.spec.get("slot"), "act": t.spec.get("act"), "room": t.spec.get("room"),
                             "enc": t.spec.get("encounter"), "probe": bool(t.spec.get("probe")), "snap": t.spec["player_snapshot"],
                             "hp0": int(t.hp_start), "max0": int(t.max_hp), "hp1": int(final.hp), "win": bool(win), "pots_used": int(t.potions),
                             "steps": len(t.obs)})
         if t.spec.get("cert"):
             solver.record(t.spec["cert"], win)
-        if t.mode == MODE_COMBAT and not final.stuck:      # 各幕 Boss 真实快照按输率加权（决策记录 187；扩展至 1/2 幕及第 3 幕单打）
+        if t.mode == MODE_COMBAT and not final.stuck and not is_pkg:      # 各幕 Boss 真实快照按输率加权（决策记录 187；扩展至 1/2 幕及第 3 幕单打）
             if t.spec.get("next_encounter"):
                 cur.record(("chain", t.spec["encounter"], t.spec["next_encounter"]), win)
                 if cfg.boss_pq_weight and getattr(t, "pq_v", None) is not None:     # 按学习潜力选题的校准数据（决策记录 226）

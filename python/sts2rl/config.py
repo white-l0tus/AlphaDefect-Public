@@ -468,6 +468,8 @@ class TrainConfig:
     macro_only_pi: bool = False
     combat_value_frac: float = 1.0
     combat_anchor_coef: float = 0.0
+    combat_anchor_floor: float = 0.0
+    ppo_pi_coef: float = 1.0
     combat_anchor_ckpt: str = ""
     # 搜索标签的 KL 辅助损失（2026-11-17 训练中用搜索的试点，sts2rl/search_kl.py；标签由 tools/future/search_stream.py 产出）：search_kl_coef > 0 时
     # 每个 PPO 小批另取 search_kl_batch 个搜索过的局面，损失加 search_kl_coef × KL(搜索改进后的分布 ‖ 当前策略)。标签从 search_kl_dir 下的 labels_*.jsonl 持续读入，
@@ -659,6 +661,10 @@ class TrainConfig:
     # 상한 0.5(전체 런의 절반 이상은 항상 새 시드). 0이면 요청·큐 항목·난수 소비가 이전과 같다. rust 백엔드 전용
     hard_case_frac: float = 0.0
     hard_case_bank: str = ""        # 은행 .jsonl 경로(상대 경로는 run_dir 기준). hard_case_frac > 0이면 필수
+    # 목표 B Layer-1 전투 연습 패키지 주입(sts2rl/pkg_inject.py): MODE_COMBAT 실제 스냅샷 중 이 비율에 한해
+    # 필러 3-4장을 지정 아키타입 패키지로 치환해 전투 실행·시퀀싱을 학습한다. MODE_RUN 드롭률에는 일절 관여하지 않으며 0.0이면 비트 동일
+    combat_pkg_frac: float = 0.0
+    combat_pkg_set: str = "necro_3pkg"
     # 전투 표본화 온도(제안 2): 1.0이 아니면 비매크로(런 내 전투·전투 연습) 로짓에 1/T를 곱해 표본화하고 학습기 PPO 비율도 같은 1/T로 계산한다.
     # 매크로(OOC)는 항상 1.0. combat_temp_ramp > 0이면 combat_temp_from(None이면 재개 시작 버전)부터 선형 램프. 1.0이면 기존과 비트 동일
     combat_temperature: float = 1.0
@@ -805,6 +811,8 @@ class TrainConfig:
             p.error("--game-mode dread requires --env-backend csharp or rust")
         if not 0.0 <= cfg.hard_case_frac <= 0.5:
             p.error("--hard-case-frac must be in [0.0, 0.5]")
+        if not 0.0 <= cfg.combat_pkg_frac <= 0.5:
+            p.error("--combat-pkg-frac must be in [0.0, 0.5]")
         if cfg.hard_case_frac > 0:
             if not cfg.hard_case_bank:
                 p.error("--hard-case-frac > 0 requires --hard-case-bank")
@@ -928,7 +936,8 @@ class TrainConfig:
         if self.model.combat_aux_v5_detach:
             del out["model"]["combat_aux_v5_detach"]
         # 기존 설정과 configure 요청은 바이트 단위로 유지한다.
-        for key in ("obs_format", "game_version", "init_weights_from", "init_zero_char_emb", "anchor_cache_epochs"):
+        for key in ("obs_format", "game_version", "init_weights_from", "init_zero_char_emb", "anchor_cache_epochs",
+                    "combat_anchor_floor", "ppo_pi_coef", "combat_pkg_frac", "combat_pkg_set"):
             if out[key] == getattr(TrainConfig, key):
                 del out[key]
         # v4 설정·체크포인트의 직렬화도 보존한다.

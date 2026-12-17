@@ -97,8 +97,11 @@ def fight_end_center(trajs, advs, rets, cuts, gl: float, min_n: int = 32) -> dic
             # At each fight end, use the latest cut only if it lies inside this fight.
             last_cut = np.maximum.accumulate(np.where(cuts[k], np.arange(len(cuts[k])), -1))
             spans.extend((k, max(s, int(last_cut[last])), last, act) for s, last, act in fights)
+    mixed_slot = len({t.get("slot_id", 0) for t in trajs}) > 1
     mixed = len({t.get("game_mode_id", 0) for t in trajs}) > 1
-    if mixed:
+    if mixed_slot:
+        spans = [(k, s, last, (trajs[k].get("slot_id", 0), act)) for k, s, last, act in spans]
+    elif mixed:
         spans = [(k, s, last, (trajs[k]["game_mode_id"], act)) for k, s, last, act in spans]
     by = {}
     for k, s, last, act in spans:
@@ -116,7 +119,7 @@ def fight_end_center(trajs, advs, rets, cuts, gl: float, min_n: int = 32) -> dic
             weights[key] = w
         advs[k][s:last + 1] -= w
         rets[k][s:last + 1] -= w
-    return {(f"{a[0]}:{a[1]}" if mixed else int(a)): [len(v), round(float(np.mean(v)), 4)] for a, v in sorted(by.items())}
+    return {(f"{a[0]}:{a[1]}" if (mixed_slot or mixed) else int(a)): [len(v), round(float(np.mean(v)), 4)] for a, v in sorted(by.items())}
 
 
 def gae_macro(values: np.ndarray, rewards: np.ndarray, macro: np.ndarray, lam: float, adv: np.ndarray, ret: np.ndarray, cut: np.ndarray | None = None,

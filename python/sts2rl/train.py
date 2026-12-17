@@ -599,7 +599,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                 t_collect, t_prep = B.t_collect, B.t_prep
                 # 专项日程（决策记录 287）：学习率线性衰减、锚定系数线性降到 0、开头只训价值一侧
                 lr_now = cfg.scheduled_lr(version)
-                anc_coef = cfg.combat_anchor_coef * (max(0.0, 1.0 - version / cfg.combat_anchor_until) if cfg.combat_anchor_until else 1.0)
+                anc_coef = (cfg.combat_anchor_floor + (cfg.combat_anchor_coef - cfg.combat_anchor_floor) * max(0.0, 1.0 - version / cfg.combat_anchor_until)) if cfg.combat_anchor_until else cfg.combat_anchor_coef
                 teacher_on = teacher is not None and anc_coef > 0
                 value_only = version < cfg.value_warmup_until
                 # 제안 5 K 암(설계 2.6): 솎은 만큼 미니배치를 줄여 버전당 옵티마이저 스텝 수를 대조군과 같게 둔다(꺼짐이면 cfg.minibatch 그대로)
@@ -827,7 +827,7 @@ def main(argv=None, *, cfg=None, device=None, rank=0, pipe=None):
                     if cfg.combat_only_pi:      # 战斗阶段（决策记录 270）：局外步不要熵奖励
                         ent_w = torch.where(b["macro"], 0.0, ent_w)
                     ent_term = (ent_w * ent_all).mean() if ipw is None else vmean(ent_w * ent_all)
-                    loss = l_pi + (cfg.vf_coef * (cfg.ppg_pi_vf if cfg.ppg_every > 0 else 1.0) * l_vt) * vrs - ent_term * vrs
+                    loss = cfg.ppo_pi_coef * l_pi + (cfg.vf_coef * (cfg.ppg_pi_vf if cfg.ppg_every > 0 else 1.0) * l_vt) * vrs - ent_term * vrs
                     if cfg.model.public_value_head:
                         public = ex["v_pub"].float()
                         loss = loss + cfg.pub_val_coef * (F.mse_loss(public, R) if ipw is None else vmean((public - R).square())) * vrs
